@@ -1,9 +1,10 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { useState } from 'react';
+import { AccountNotice } from '../components/AccountNotice';
 import { DataTable, type Column } from '../components/DataTable';
 import { StockLink } from '../components/StockLink';
+import { accountQuery, type Order } from '../lib/account';
 import { count, moment, money, sentence } from '../lib/format';
-import { ordersQuery, type Order } from '../lib/queries';
 
 const optionalMoney = (value: number | null) => (value === null ? '–' : money(value));
 
@@ -29,10 +30,13 @@ const columns: Column<Order>[] = [
 ];
 
 export default function Orders() {
-  const { data: orders } = useSuspenseQuery(ordersQuery);
+  const { data: account } = useSuspenseQuery(accountQuery);
+  const { orders } = account;
   const [chosen, setChosen] = useState<string>();
   const statuses = [...Map.groupBy(orders, (order) => order.status)];
-  const shown = chosen ? orders.filter((order) => order.status === chosen) : orders;
+  // The last order with the chosen status can change to another one while the page is open.
+  const status = statuses.some(([known]) => known === chosen) ? chosen : undefined;
+  const shown = status ? orders.filter((order) => order.status === status) : orders;
   const filters = [
     { status: undefined, label: 'All', total: orders.length },
     ...statuses.map(([status, { length }]) => ({ status, label: sentence(status), total: length })),
@@ -42,18 +46,20 @@ export default function Orders() {
       <title>Orders – Quant</title>
       <h1>{orders.length === 0 ? 'No orders yet' : 'Orders'}</h1>
       <p className="muted">
-        This page shows orders. Placing and cancelling them is not possible here yet.
+        The newest orders of your paper account at Alpaca. Placing and cancelling them is not
+        possible here yet.
       </p>
+      <AccountNotice account={account} />
       {statuses.length > 1 && (
         <fieldset className="choices">
           <legend className="unseen">Show orders by status</legend>
-          {filters.map(({ status, label, total }) => (
+          {filters.map(({ status: choice, label, total }) => (
             <label key={label}>
               <input
                 type="radio"
                 name="status"
-                checked={status === chosen}
-                onChange={() => setChosen(status)}
+                checked={choice === status}
+                onChange={() => setChosen(choice)}
               />
               {label} {total}
             </label>

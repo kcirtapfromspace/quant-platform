@@ -4,6 +4,8 @@
 //! quant-api --db market.ddb --port 8080
 //! quant-api --db market.ddb --oms-db quant_oms.db --port 8080
 //! ```
+//!
+//! `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` of a paper account add that account and live prices.
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -39,6 +41,10 @@ struct Cli {
     )]
     backtest_results_dir: String,
 
+    /// Port for the monitoring figures at /metrics. They need no key; without a port there are none.
+    #[arg(long, env = "QUANT_METRICS_PORT")]
+    metrics_port: Option<u16>,
+
     /// Enable verbose (DEBUG) logging.
     #[arg(long)]
     verbose: bool,
@@ -64,5 +70,16 @@ async fn main() -> anyhow::Result<()> {
         std::env::var("QUANT_API_KEY").ok(),
     );
 
-    quant_api::serve(state, cli.port).await
+    match quant_api::alpaca::Alpaca::from_env()? {
+        Some(alpaca) => quant_api::live::start(state.clone(), alpaca),
+        None => tracing::info!("no Alpaca key: the paper account and live prices stay empty"),
+    }
+
+    let api = quant_api::serve(state.clone(), cli.port);
+    match cli.metrics_port {
+        Some(port) => {
+            tokio::try_join!(api, quant_api::live::serve_metrics(state, port)).map(|_| ())
+        }
+        None => api.await,
+    }
 }

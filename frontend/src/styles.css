@@ -310,6 +310,9 @@
   .loading {
     color: var(--muted);
   }
+  .warning {
+    color: var(--warning);
+  }
   .up {
     color: var(--up);
   }

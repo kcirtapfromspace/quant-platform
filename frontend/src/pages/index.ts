@@ -1,13 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
+import { accountQuery } from '../lib/account';
 import { code, type Code } from '../lib/loadCode';
-import {
-  historyQuery,
-  ordersQuery,
-  positionsQuery,
-  quotesQuery,
-  riskQuery,
-  signalsQuery,
-} from '../lib/queries';
+import { historyQuery, quotesQuery, signalsQuery } from '../lib/queries';
 
 /** The chart library is the largest part of the dashboard, so only a stock's page loads it. */
 export const priceChart = code(() => import('../components/PriceChart'));
@@ -41,8 +35,7 @@ export const pages: Page[] = [
     code: code(() => import('./Overview')),
     fetchData: (client) => {
       void client.prefetchQuery(signalsQuery);
-      void client.prefetchQuery(positionsQuery);
-      void client.prefetchQuery(ordersQuery);
+      void client.prefetchQuery(accountQuery);
       return client.prefetchQuery(quotesQuery);
     },
   },
@@ -64,14 +57,14 @@ export const pages: Page[] = [
     href: '/orders',
     label: 'Orders',
     code: code(() => import('./Orders')),
-    fetchData: (client) => client.prefetchQuery(ordersQuery),
+    fetchData: (client) => client.prefetchQuery(accountQuery),
   },
   {
     href: '/signals',
     label: 'Signals & risk',
     code: code(() => import('./Signals')),
     fetchData: (client) =>
-      Promise.all([client.prefetchQuery(signalsQuery), client.prefetchQuery(riskQuery)]),
+      Promise.all([client.prefetchQuery(signalsQuery), client.prefetchQuery(accountQuery)]),
   },
 ];
 

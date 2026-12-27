@@ -1,19 +1,26 @@
-import { useSuspenseQueries, useSuspenseQuery } from '@tanstack/react-query';
+import { useSuspenseQuery } from '@tanstack/react-query';
+import { AccountNotice } from '../components/AccountNotice';
+import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
+import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
-import { change, count, dayOf, gain, money, sentence, share, weekday } from '../lib/format';
+import { accountQuery, type Position, type Summary } from '../lib/account';
 import {
-  dayChange,
-  newestDay,
-  ordersQuery,
-  positionsQuery,
-  quotesQuery,
-  signalsQuery,
-  type Position,
-  type Quote,
-} from '../lib/queries';
+  change,
+  count,
+  day,
+  dayOf,
+  isToday,
+  money,
+  price,
+  sentence,
+  share,
+  weekday,
+} from '../lib/format';
+import { dayChange, newestDay, signalsQuery, type Quote } from '../lib/queries';
+import { useStocks } from '../lib/stocks';
 
 export default function Overview() {
   return (
@@ -28,9 +35,9 @@ export default function Overview() {
           </Section>
         </section>
         <section>
-          <h2>Account</h2>
+          <h2>Paper account</h2>
           <Section loading="Loading the account…">
-            <Account />
+            <PaperAccount />
           </Section>
         </section>
       </div>
@@ -41,7 +48,7 @@ export default function Overview() {
 type Mover = { quote: Quote; change: number };
 
 function MarketDay() {
-  const { data: quotes } = useSuspenseQuery(quotesQuery);
+  const quotes = useStocks();
   const newest = newestDay(quotes);
   if (!newest) {
     return (
@@ -65,10 +72,12 @@ function MarketDay() {
     );
   }
   const rose = movers.filter((mover) => mover.change > 0).length;
+  const live = movers.some(({ quote }) => quote.live);
   return (
     <>
       <h1>
-        {rose} of {movers.length} stocks rose on {weekday(newest)}
+        {rose} of {movers.length} stocks{' '}
+        {live && isToday(newest) ? 'are up today' : `rose on ${weekday(newest)}`}
       </h1>
       <StemPlot movers={movers} />
     </>
@@ -113,7 +122,7 @@ function StemPlot({ movers }: { movers: Mover[] }) {
                 <li key={quote.symbol}>
                   <StockLink
                     symbol={quote.symbol}
-                    title={`${quote.symbol} ${change(moved)}, closed at ${money(quote.adj_close)}`}
+                    title={`${quote.symbol} ${change(moved)}, ${quote.live ? 'now' : 'closed at'} ${money(quote.adj_close)}`}
                   />
                 </li>
               ))}
@@ -171,29 +180,40 @@ const positionColumns: Column<Position>[] = [
   { label: 'Stock', value: (p) => p.symbol, show: (p) => <StockLink symbol={p.symbol} /> },
   { label: 'Shares', numeric: true, value: (p) => p.quantity, show: (p) => count(p.quantity) },
   {
+    label: 'Price',
+    numeric: true,
+    value: (p) => p.market_price,
+    show: (p) => price(p.market_price),
+  },
+  {
     label: 'Value',
     numeric: true,
     value: (p) => p.market_value,
     show: (p) => money(p.market_value),
   },
   {
+    label: 'Today',
+    numeric: true,
+    value: (p) => p.day_pnl,
+    show: (p) => <Gain value={p.day_pnl} />,
+  },
+  {
     label: 'Gain',
     numeric: true,
     value: (p) => p.unrealized_pnl,
-    show: (p) => (
-      <span className={p.unrealized_pnl < 0 ? 'down' : 'up'}>{gain(p.unrealized_pnl)}</span>
-    ),
+    show: (p) => <Gain value={p.unrealized_pnl} />,
   },
-  { label: 'Share of total', numeric: true, value: (p) => p.weight, show: (p) => share(p.weight) },
 ];
 
-function Account() {
-  const [{ data: positions }, { data: orders }] = useSuspenseQueries({
-    queries: [positionsQuery, ordersQuery],
-  });
+function PaperAccount() {
+  const { data: account } = useSuspenseQuery(accountQuery);
+  const { summary, positions, orders } = account;
+  if (!summary) return <AccountNotice account={account} />;
   const last = orders[0];
   return (
     <>
+      <AccountNotice account={account} />
+      <Worth summary={summary} />
       {positions.length === 0 ? (
         <p>No open positions.</p>
       ) : (
@@ -213,6 +233,41 @@ function Account() {
       ) : (
         <p>No orders yet.</p>
       )}
+    </>
+  );
+}
+
+function Worth({ summary }: { summary: Summary }) {
+  const { value, cash, day_change: moved, day_change_ratio: ratio, past } = summary;
+  return (
+    <>
+      <div className="quote">
+        <p className="last">{money(value)}</p>
+        {Math.abs(moved) < 0.005 ? (
+          <p className="muted">No change since the previous close</p>
+        ) : (
+          <p>
+            <Gain value={moved} /> <Change value={ratio} />{' '}
+            <span className="muted">since the previous close</span>
+          </p>
+        )}
+      </div>
+      <dl className="facts">
+        <div>
+          <dt>Cash</dt>
+          <dd>{money(cash)}</dd>
+        </div>
+        {past && (
+          <div>
+            <dt>Highest value</dt>
+            <dd>
+              {past.highest_on
+                ? `${money(past.highest)} on ${day(past.highest_on)}, now ${share(past.drawdown)} lower`
+                : 'Now'}
+            </dd>
+          </div>
+        )}
+      </dl>
     </>
   );
 }

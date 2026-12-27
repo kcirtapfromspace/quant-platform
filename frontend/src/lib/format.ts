@@ -33,6 +33,7 @@ const longDay = new Intl.DateTimeFormat('en-GB', {
   month: 'long',
   timeZone: 'UTC',
 });
+const newYorkDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
 const localDay = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium' });
 const minute = new Intl.DateTimeFormat('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
 
@@ -44,6 +45,23 @@ export const weekday = (date: string) => longDay.format(Date.parse(date));
 /** A moment in milliseconds, in local time: "1 Apr 2026, 20:36" and "1 Apr 2026" */
 export const moment = (time: number) => minute.format(time);
 export const dayOf = (time: number) => localDay.format(time);
+
+const seconds = new Intl.DateTimeFormat('en-GB', { timeStyle: 'medium' });
+/** A moment in milliseconds, in local time: "14:30:05" */
+export const clockTime = (time: number) => seconds.format(time);
+
+const clock = new Intl.DateTimeFormat('en-GB', { timeStyle: 'short' });
+const weekdayClock = new Intl.DateTimeFormat('en-GB', {
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+/** A moment in milliseconds, in local time: "14:30" today, "Mon 14:30" on another day. */
+export const soon = (time: number) =>
+  (new Date(time).toDateString() === new Date().toDateString() ? clock : weekdayClock).format(time);
+
+/** Whether a trading day, given as YYYY-MM-DD, is the current day in New York. */
+export const isToday = (date: string) => date === newYorkDay.format(Date.now());
 
 /** Whole days from a trading day until now. */
 export const daysSince = (date: string) => Math.floor((Date.now() - Date.parse(date)) / DAY);

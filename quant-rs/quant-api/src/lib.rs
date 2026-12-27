@@ -6,9 +6,12 @@
 //! - REST routes are under `/api/v1/` and need the API key, like `/ws`.
 //! - The WebSocket endpoint at `/ws` pushes live price ticks and position updates.
 //! - A background Tokio task drives the WebSocket broadcast channel.
+//! - With a key for Alpaca, more tasks keep the paper account and live prices up to date.
 
+pub mod alpaca;
 pub mod auth;
 pub mod error;
+pub mod live;
 pub mod routes;
 pub mod ws;
 
@@ -40,6 +43,8 @@ pub struct AppState {
     pub backtest_results_dir: String,
     /// Broadcast channel sender for WebSocket push events.
     pub broadcast_tx: broadcast::Sender<WsEvent>,
+    /// What Alpaca last said. Empty unless [`live::start`] was called.
+    pub live: live::Live,
 }
 
 impl AppState {
@@ -76,6 +81,7 @@ impl AppState {
             metrics_file: metrics_file.into(),
             backtest_results_dir: backtest_results_dir.into(),
             broadcast_tx,
+            live: live::Live::default(),
         })
     }
 }
@@ -97,6 +103,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/portfolio/history",
             get(routes::portfolio::get_portfolio_history),
         )
+        .route("/account", get(routes::account::get_account))
         .route("/orders", get(routes::orders::get_orders))
         .route("/risk", get(routes::risk::get_risk))
         .route("/risk/snapshot", get(routes::risk::get_risk_snapshot))
@@ -108,6 +115,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::backtest::get_backtest_latest),
         )
         .route("/market/quotes", get(routes::market::get_quotes))
+        .route("/market/live", get(routes::account::get_live_prices))
         .route("/market/ohlcv", get(routes::market::get_ohlcv))
         .route("/watchlist", get(routes::market::get_watchlist))
         .route_layer(auth_layer.clone());

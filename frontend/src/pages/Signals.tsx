@@ -1,10 +1,13 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
+import { AccountNotice } from '../components/AccountNotice';
 import { DataTable, type Column } from '../components/DataTable';
+import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
-import { day, gain, money, share, whole } from '../lib/format';
-import { riskQuery, signalsQuery, type Signal } from '../lib/queries';
+import { accountQuery } from '../lib/account';
+import { day, money, share, whole } from '../lib/format';
+import { signalsQuery, type Signal } from '../lib/queries';
 
 const scoreColumn = (label: string, value: (signal: Signal) => number): Column<Signal> => ({
   label,
@@ -44,25 +47,36 @@ export default function Signals() {
 }
 
 function RiskFigures() {
-  const { data: risk } = useSuspenseQuery(riskQuery);
-  const measured = (value: number | null) => (value === null ? 'Not measured yet' : share(value));
+  const { data: account } = useSuspenseQuery(accountQuery);
+  const risk = account.summary;
+  if (!risk) return <AccountNotice account={account} />;
+  const { past } = risk;
+  const measured = (value?: number | null) => (value == null ? 'Not measured yet' : share(value));
   const figures = [
-    ['Gross exposure', money(risk.gross_exposure)],
-    ['Net exposure', money(risk.net_exposure)],
-    ['Unrealized gain', gain(risk.unrealized_pnl)],
+    ['Gross exposure', `${money(risk.gross_exposure)}, ${share(risk.gross_exposure / risk.value)}`],
+    ['Net exposure', `${money(risk.net_exposure)}, ${share(risk.net_exposure / risk.value)}`],
+    ['Unrealized gain', <Gain value={risk.unrealized_pnl} />],
     ['Positions', `${risk.n_long} long, ${risk.n_short} short`],
-    ['Max drawdown', measured(risk.max_drawdown)],
-    ['30-day volatility', measured(risk.rolling_vol_30d)],
-  ];
+    ['Below its highest value', measured(past?.drawdown)],
+    ['Largest fall so far', measured(past?.max_drawdown)],
+    ['30-day volatility', measured(past?.volatility)],
+  ] as const;
   return (
-    <dl className="facts">
-      {figures.map(([label, value]) => (
-        <div key={label}>
-          <dt>{label}</dt>
-          <dd>{value}</dd>
-        </div>
-      ))}
-    </dl>
+    <>
+      <AccountNotice account={account} />
+      <dl className="facts">
+        {figures.map(([label, value]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="muted">
+        Your paper account at Alpaca. Exposure is the value of all positions, also as a share of the
+        account.
+      </p>
+    </>
   );
 }
 

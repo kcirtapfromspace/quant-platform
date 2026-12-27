@@ -1,18 +1,30 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { accountQuery, type Account } from './account';
 import { getApiKey } from './apiKey';
-import { quotesQuery, type Quote } from './queries';
+import { LIVE, livePricesQuery, quotesQuery, type LivePrice, type Quote } from './queries';
 
 const FIRST_RETRY = 2_000;
 const SLOWEST_RETRY = 30_000;
+
+type Message =
+  | { type: 'quote'; data: Quote }
+  | { type: 'prices'; data: LivePrice[] }
+  | { type: 'account'; data: Account }
+  | { type: 'heartbeat' };
 
 function socketUrl(): string {
   if (import.meta.env.VITE_WS_URL) return import.meta.env.VITE_WS_URL;
   return `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`;
 }
 
-/** Keeps the quotes up to date from the live feed. Returns whether the feed is connected. */
-export function useLiveQuotes(): boolean {
+/** The items in the same order, with the news in place of the old ones and new symbols last. */
+function merge<Item extends { symbol: string }>(items: Item[], news: Item[]): Item[] {
+  return [...new Map([...items, ...news].map((item) => [item.symbol, item])).values()];
+}
+
+/** Keeps prices and the account up to date from the live feed. Returns whether it is connected. */
+export function useLiveUpdates(): boolean {
   const client = useQueryClient();
   // Only a lost connection is worth a message, so this starts as connected.
   const [connected, setConnected] = useState(true);
@@ -23,25 +35,35 @@ export function useLiveQuotes(): boolean {
     let retry = FIRST_RETRY;
     let missedSome = false;
     let frame = 0;
-    const waiting = new Map<string, Quote>();
+    const newQuotes = new Map<string, Quote>();
+    const newPrices = new Map<string, LivePrice>();
 
-    // An import changes every quote at once: they are shown together, in the next frame.
+    // Many prices change at once: they are shown together, in the next frame.
     function show() {
       frame = 0;
-      const news = new Map(waiting);
-      waiting.clear();
-      client.setQueryData(quotesQuery.queryKey, (quotes) => {
-        if (!quotes) return quotes;
-        const known = new Set(quotes.map((quote) => quote.symbol));
-        return [
-          ...quotes.map((quote) => news.get(quote.symbol) ?? quote),
-          ...[...news.values()].filter((quote) => !known.has(quote.symbol)),
-        ];
-      });
-      for (const symbol of news.keys()) {
-        void client.invalidateQueries({ queryKey: ['history', symbol] });
+      if (newPrices.size > 0) {
+        const news = [...newPrices.values()];
+        newPrices.clear();
+        client.setQueryData(livePricesQuery.queryKey, (prices) => prices && merge(prices, news));
       }
-      void client.invalidateQueries({ queryKey: ['signals'] });
+      if (newQuotes.size > 0) {
+        const news = [...newQuotes.values()];
+        newQuotes.clear();
+        for (const { symbol } of news) {
+          void client.invalidateQueries({ queryKey: ['history', symbol] });
+        }
+        client.setQueryData(quotesQuery.queryKey, (quotes) => quotes && merge(quotes, news));
+        void client.invalidateQueries({ queryKey: ['signals'] });
+      }
+    }
+
+    function receive(message: Message) {
+      if (message.type === 'account') client.setQueryData(accountQuery.queryKey, message.data);
+      if (message.type === 'quote') newQuotes.set(message.data.symbol, message.data);
+      if (message.type === 'prices') {
+        for (const price of message.data) newPrices.set(price.symbol, price);
+      }
+      if (newQuotes.size + newPrices.size > 0) frame ||= requestAnimationFrame(show);
     }
 
     function connect() {
@@ -62,15 +84,11 @@ export function useLiveQuotes(): boolean {
         // Asks the old way meanwhile. The answer also tells when the login has ended, which a
         // refused socket does not.
         void client.refetchQueries({ queryKey: quotesQuery.queryKey });
+        void client.refetchQueries({ queryKey: [LIVE] });
         timer = setTimeout(connect, retry);
         retry = Math.min(retry * 2, SLOWEST_RETRY);
       };
-      socket.onmessage = ({ data }: MessageEvent<string>) => {
-        const message = JSON.parse(data) as { type: string; data?: Quote };
-        if (message.type !== 'quote' || !message.data?.date) return;
-        waiting.set(message.data.symbol, message.data);
-        frame ||= requestAnimationFrame(show);
-      };
+      socket.onmessage = ({ data }: MessageEvent<string>) => receive(JSON.parse(data) as Message);
     }
 
     connect();

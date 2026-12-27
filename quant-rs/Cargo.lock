@@ -2165,6 +2165,7 @@ dependencies = [
  "quant-oms",
  "quant-risk",
  "quant-signals",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

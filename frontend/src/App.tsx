@@ -2,10 +2,11 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ViewTransition } from 'react';
 import { Section } from './components/Section';
 import { WarningIcon } from './components/WarningIcon';
-import { day, daysSince } from './lib/format';
-import { useLiveQuotes } from './lib/live';
+import { accountQuery } from './lib/account';
+import { day, daysSince, soon } from './lib/format';
+import { useLiveUpdates } from './lib/live';
 import { useCode } from './lib/loadCode';
-import { newestDay, quotesQuery } from './lib/queries';
+import { livePricesQuery, newestDay, quotesQuery } from './lib/queries';
 import { Router, useRoute } from './lib/router';
 import { chooseTheme, useTheme } from './lib/theme';
 import { pageAt, pages, preparePage, type Page } from './pages';
@@ -84,16 +85,33 @@ function Header() {
 
 /** How old the prices are: everything on the pages depends on it. */
 function DataStatus() {
-  const connected = useLiveQuotes();
+  const connected = useLiveUpdates();
   const { data: quotes } = useQuery(quotesQuery);
+  const { data: prices } = useQuery(livePricesQuery);
+  const { data: account } = useQuery(accountQuery);
+  const market = account?.market;
   const newest = quotes && newestDay(quotes);
+  const live = newest && prices?.some((price) => price.date > newest);
   const age = newest ? daysSince(newest) : 0;
   return (
     <p className="status" role="status">
-      {newest && <span>Prices to {day(newest)}</span>}
+      {market && (
+        <span>
+          {market.open
+            ? `Market open until ${soon(market.next_close)}`
+            : `Market closed until ${soon(market.next_open)}`}
+        </span>
+      )}
+      {newest && <span>{live ? 'Live prices' : `Prices to ${day(newest)}`}</span>}
+      {account?.problem && (
+        <strong>
+          <WarningIcon /> Alpaca does not answer
+        </strong>
+      )}
       {age > STALE_AFTER_DAYS && (
         <strong>
-          <WarningIcon /> {age} days old
+          <WarningIcon /> {live && 'Daily prices are '}
+          {age} days old
         </strong>
       )}
       {!connected && (

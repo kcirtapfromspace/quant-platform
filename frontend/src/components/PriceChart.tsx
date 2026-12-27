@@ -7,7 +7,7 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { useEffect, useRef, useState } from 'react';
-import { compact, day, price } from '../lib/format';
+import { compact, day as dayName, price } from '../lib/format';
 import type { Bar } from '../lib/queries';
 import { useTheme } from '../lib/theme';
 
@@ -26,6 +26,8 @@ interface Parts {
   candles: ISeriesApi<'Candlestick'>;
   volume: ISeriesApi<'Histogram'>;
 }
+
+const candle = (bar: Bar) => ({ ...bar, time: bar.time as UTCTimestamp });
 
 /** The chart draws on a canvas, which needs the resolved colors of the current theme. */
 function themeColors(element: HTMLElement) {
@@ -46,7 +48,15 @@ function themeColors(element: HTMLElement) {
   return colors;
 }
 
-export default function PriceChart({ symbol, bars }: { symbol: string; bars: Bar[] }) {
+interface Props {
+  symbol: string;
+  /** Finished days, oldest first. */
+  bars: Bar[];
+  /** The day so far, which changes with every trade. */
+  today?: Bar;
+}
+
+export default function PriceChart({ symbol, bars, today }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const parts = useRef<Parts>(undefined);
   const [days, setDays] = useState(365);
@@ -107,20 +117,28 @@ export default function PriceChart({ symbol, bars }: { symbol: string; bars: Bar
   useEffect(() => {
     if (!parts.current) return;
     const { candles, volume } = parts.current;
-    candles.setData(bars.map((bar) => ({ ...bar, time: bar.time as UTCTimestamp })));
-    volume.setData(bars.map((bar) => ({ time: bar.time as UTCTimestamp, value: bar.volume })));
+    candles.setData(bars.map(candle));
+    volume.setData(bars.map((bar) => ({ time: bar.time as UTCTimestamp, value: bar.volume ?? 0 })));
   }, [bars]);
 
+  // Changes only the last candle, so the chart stays where it was moved to.
+  const day = today && today.time > (bars.at(-1)?.time ?? 0) ? today : undefined;
   useEffect(() => {
-    const [first, last] = [bars[0], bars.at(-1)];
-    if (!parts.current || !first || !last) return;
-    parts.current.chart.timeScale().setVisibleRange({
-      from: Math.max(first.time, last.time - days * DAY) as UTCTimestamp,
-      to: last.time as UTCTimestamp,
-    });
-  }, [bars, days]);
+    if (day) parts.current?.candles.update(candle(day));
+  }, [bars, day]);
 
-  const bar = bars.find(({ time }) => time === pointed) ?? bars.at(-1)!;
+  const end = day?.time ?? bars.at(-1)?.time;
+  useEffect(() => {
+    const first = bars[0];
+    if (!parts.current || !first || !end) return;
+    parts.current.chart.timeScale().setVisibleRange({
+      from: Math.max(first.time, end - days * DAY) as UTCTimestamp,
+      to: end as UTCTimestamp,
+    });
+  }, [bars, end, days]);
+
+  const newest = day ?? bars.at(-1)!;
+  const bar = bars.find(({ time }) => time === pointed) ?? newest;
   return (
     <figure className="chart">
       <div className="controls">
@@ -139,12 +157,14 @@ export default function PriceChart({ symbol, bars }: { symbol: string; bars: Bar
           ))}
         </fieldset>
         <p className="reading">
-          <span>{day(bar.time)}</span>
+          <span>{dayName(bar.time)}</span>
           <span>Open {price(bar.open)}</span>
           <span>High {price(bar.high)}</span>
           <span>Low {price(bar.low)}</span>
-          <span>Close {price(bar.close)}</span>
-          <span>Volume {compact(bar.volume)}</span>
+          <span>
+            {bar === day ? 'Now' : 'Close'} {price(bar.close)}
+          </span>
+          {bar.volume !== null && <span>Volume {compact(bar.volume)}</span>}
         </p>
       </div>
       <div
@@ -187,13 +207,13 @@ function PriceTable({ symbol, bars }: { symbol: string; bars: Bar[] }) {
             .reverse()
             .map((bar) => (
               <tr key={bar.time}>
-                <td>{day(bar.time)}</td>
+                <td>{dayName(bar.time)}</td>
                 {[bar.open, bar.high, bar.low, bar.close].map((value, i) => (
                   <td key={i} className="numeric">
                     {price(value)}
                   </td>
                 ))}
-                <td className="numeric">{compact(bar.volume)}</td>
+                <td className="numeric">{bar.volume === null ? '–' : compact(bar.volume)}</td>
               </tr>
             ))}
         </tbody>

@@ -24,7 +24,8 @@ spec:
         component: api-gateway
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        # The figures need no key, so they have a port of their own that the Service leaves out.
+        prometheus.io/port: "9464"
         prometheus.io/path: "/metrics"
     spec:
       securityContext:
@@ -61,6 +62,19 @@ spec:
                 secretKeyRef:
                   name: quant-api-secret
                   key: api_key
+            # The API only reads the paper account and live prices with this key.
+            - name: APCA_API_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: alpaca-credentials
+                  key: api_key
+            - name: APCA_API_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: alpaca-credentials
+                  key: secret_key
+            - name: QUANT_METRICS_PORT
+              value: "9464"
           volumeMounts:
             - name: market-data
               mountPath: /data
@@ -69,6 +83,8 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+            - name: metrics
+              containerPort: 9464
           resources:
             requests:
               cpu: "100m"

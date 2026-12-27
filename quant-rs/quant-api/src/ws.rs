@@ -11,7 +11,10 @@ use serde::Serialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 
-use crate::AppState;
+use crate::{
+    live::{AccountView, LivePrice},
+    AppState,
+};
 
 /// Events pushed to WebSocket clients.
 #[derive(Clone, Serialize)]
@@ -19,6 +22,10 @@ use crate::AppState;
 pub enum WsEvent {
     /// The same shape as an item of `/api/v1/market/quotes`.
     Quote(LatestBar),
+    /// The same shape as `/api/v1/account`.
+    Account(Box<AccountView>),
+    /// The changed items of `/api/v1/market/live`.
+    Prices(Vec<LivePrice>),
     Heartbeat,
 }
 

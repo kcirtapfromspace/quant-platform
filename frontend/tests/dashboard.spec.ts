@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
-import type { Bar, Order, Position, Quote, Risk, Signal } from '../src/lib/queries';
+import type { Account, Order, Position } from '../src/lib/account';
+import type { Bar, LivePrice, Quote, Signal } from '../src/lib/queries';
 
 const API_KEY = 'test-key';
 const LAST_DAY = Date.UTC(2026, 2, 27);
@@ -43,6 +44,7 @@ const ORDERS: Order[] = [
     side: 'buy',
     type: 'limit',
     quantity: 1,
+    filledQuantity: 0,
     limitPrice: 1,
     fillPrice: null,
     status: 'cancelled',
@@ -55,6 +57,7 @@ const ORDERS: Order[] = [
     side: 'sell',
     type: 'market',
     quantity: 12,
+    filledQuantity: 12,
     limitPrice: null,
     fillPrice: 170.25,
     status: 'filled',
@@ -71,19 +74,60 @@ const POSITIONS: Position[] = [
     market_price: 167.52,
     market_value: 1675.2,
     unrealized_pnl: 175.2,
-    weight: 1,
+    day_pnl: -12.5,
+    weight: 0.4188,
   },
 ];
 
-const RISK: Risk = {
-  gross_exposure: 1675.2,
-  net_exposure: 1675.2,
-  unrealized_pnl: 175.2,
-  n_long: 1,
-  n_short: 0,
-  rolling_vol_30d: null,
-  max_drawdown: -0.042,
+const ACCOUNT: Account = {
+  connected: true,
+  updated_at: LAST_DAY,
+  problem: null,
+  market: {
+    open: false,
+    next_open: Date.UTC(2026, 2, 30, 13, 30),
+    next_close: Date.UTC(2026, 2, 30, 20),
+  },
+  summary: {
+    value: 4000,
+    cash: 2324.8,
+    buying_power: 8000,
+    day_change: -80,
+    day_change_ratio: -0.0196,
+    unrealized_pnl: 175.2,
+    gross_exposure: 1675.2,
+    net_exposure: 1675.2,
+    n_long: 1,
+    n_short: 0,
+    blocked: false,
+    past: {
+      highest: 5000,
+      highest_on: '2026-03-20',
+      drawdown: 0.2,
+      max_drawdown: 0.25,
+      volatility: null,
+    },
+  },
+  positions: POSITIONS,
+  orders: ORDERS,
 };
+
+const OPEN_MARKET = { ...ACCOUNT, market: { ...ACCOUNT.market!, open: true } };
+
+const live = (symbol: string, price: number): LivePrice => ({
+  symbol,
+  date: '2026-03-30',
+  price,
+  time: Date.UTC(2026, 2, 30, 15, 4, 5),
+  open: price - 1,
+  high: price + 1,
+  low: price - 2,
+  bid: price - 0.01,
+  ask: price + 0.02,
+  previous_date: '2026-03-27',
+  // Not the official close, which is the one to compare with.
+  previous_close: 1,
+});
 
 const HISTORY: Bar[] = Array.from({ length: 500 }, (_, i) => {
   const close = 100 + 20 * Math.sin(i / 40) + i / 10;
@@ -101,9 +145,8 @@ const ANSWERS: Record<string, unknown> = {
   '/strategies': [],
   '/market/quotes': QUOTES,
   '/signals': SIGNALS,
-  '/orders': ORDERS,
-  '/portfolio': { positions: POSITIONS },
-  '/risk': RISK,
+  '/account': ACCOUNT,
+  '/market/live': { prices: [] },
 };
 
 interface Setup {
@@ -177,7 +220,11 @@ test.describe('login', () => {
     await page.addInitScript(() => localStorage.setItem('quant-api-key', 'old-key'));
     await mockApi(page);
     await page.route('**/api/v1/**', (route) =>
-      route.fulfill({ json: route.request().url().includes('portfolio') ? { positions: [] } : [] }),
+      route.fulfill({
+        json:
+          { account: ACCOUNT, live: { prices: [] } }[route.request().url().split('/').at(-1)!] ??
+          [],
+      }),
     );
     await page.goto('/');
     await expect(page.getByRole('navigation')).toBeVisible();
@@ -233,7 +280,9 @@ test.describe('overview', () => {
   test('says how old the prices are', async ({ page }) => {
     await page.clock.setFixedTime(new Date('2026-03-30T12:00:00Z'));
     await open(page);
-    await expect(page.getByRole('status')).toHaveText('Prices to 27 Mar 2026');
+    await expect(page.getByRole('status')).toHaveText(
+      /^Market closed until \d\d:\d\dPrices to 27 Mar 2026$/,
+    );
     await page.clock.setFixedTime(new Date('2026-12-27T12:00:00Z'));
     await page.reload();
     await expect(page.getByRole('status')).toContainText('275 days old');
@@ -248,13 +297,13 @@ test.describe('overview', () => {
     feeds.at(-1)!.send(JSON.stringify({ type: 'heartbeat' }));
     await expect(headline(page)).toContainText('4 of 6');
 
-    const before = requests.filter((path) => path === '/orders').length;
+    const before = requests.filter((path) => path === '/signals').length;
     await feeds.at(-1)!.close();
     await expect(page.getByRole('status')).toContainText('Live updates lost');
     await expect(page.getByRole('status')).not.toContainText('Live updates lost');
     // Something may have changed meanwhile, so everything on the page is asked for again.
     await expect
-      .poll(() => requests.filter((path) => path === '/orders').length)
+      .poll(() => requests.filter((path) => path === '/signals').length)
       .toBeGreaterThan(before);
   });
 
@@ -263,8 +312,7 @@ test.describe('overview', () => {
       answers: {
         '/market/quotes': [],
         '/signals': [],
-        '/orders': [],
-        '/portfolio': { positions: [] },
+        '/account': { ...ACCOUNT, positions: [], orders: [] },
       },
     });
     await expect(headline(page)).toHaveText('No prices yet');
@@ -369,6 +417,108 @@ test.describe('markets', () => {
   });
 });
 
+test.describe('live prices', () => {
+  const setup: Setup = {
+    answers: {
+      '/account': OPEN_MARKET,
+      '/market/live': { prices: [live('NVDA', 175.9), live('KO', 99)] },
+    },
+  };
+
+  test.beforeEach(({ page }) => page.clock.setFixedTime(new Date('2026-03-30T15:05:00Z')));
+
+  test('take the place of the last close and move with the feed', async ({ page }) => {
+    const { feeds } = await open(page, '/', setup);
+    // The four stocks without a trade today say nothing about today.
+    await expect(headline(page)).toHaveText('1 of 2 stocks are up today');
+    await expect(page.getByRole('status')).toHaveText(/^Market open until \d\d:\d\dLive prices$/);
+    await expect(page.getByTitle(/NVDA/)).toHaveAttribute('title', 'NVDA +5.00%, now $175.90');
+
+    const prices = [live('KO', 101), live('XOM', 102)];
+    feeds.at(-1)!.send(JSON.stringify({ type: 'prices', data: prices }));
+    await expect(headline(page)).toHaveText('3 of 3 stocks are up today');
+  });
+
+  test('show on the page of a stock, and leave the chart where it is', async ({ page }) => {
+    const { feeds, requests } = await open(page, '/markets/NVDA', setup);
+    await expect(page.getByText('$175.90')).toBeVisible();
+    await expect(
+      page.getByText(
+        /^Last trade at \d\d:\d\d:05 on the IEX exchange\. Bid 175\.89, ask 175\.92\.$/,
+      ),
+    ).toBeVisible();
+    await expect(page.locator('.reading')).toContainText('30 Mar 2026');
+    await expect(page.locator('.reading')).toContainText('Now 175.90');
+    await expect(page.locator('.reading')).not.toContainText('Volume');
+    const list = page.getByRole('region', { name: 'Stocks and their live prices' });
+    await expect(list.getByRole('row', { name: /^AAPL/ })).toContainText('248.80');
+
+    const before = requests.length;
+    feeds.at(-1)!.send(JSON.stringify({ type: 'prices', data: [live('NVDA', 160)] }));
+    await expect(page.locator('.reading')).toContainText('Now 160.00');
+    await expect(list.getByRole('row', { name: /^NVDA/ })).toContainText('−4.49%');
+    expect(requests.length).toBe(before);
+  });
+
+  test('end when the official prices of the day arrive', async ({ page }) => {
+    const { feeds } = await open(page, '/', setup);
+    await expect(headline(page)).toContainText('up today');
+    for (const { symbol } of QUOTES) {
+      const data = { ...quote(symbol, 0.01), date: '2026-03-30' };
+      feeds.at(-1)!.send(JSON.stringify({ type: 'quote', data }));
+    }
+    await expect(headline(page)).toHaveText('6 of 6 stocks rose on Monday 30 March');
+    await expect(page.getByRole('status')).toContainText('Prices to 30 Mar 2026');
+  });
+});
+
+test.describe('paper account', () => {
+  const section = (page: Page) =>
+    page.locator('section', { has: page.getByRole('heading', { name: 'Paper account' }) });
+
+  test('shows its value and positions, and follows the feed', async ({ page }) => {
+    const { feeds } = await open(page);
+    const account = section(page);
+    await expect(account).toContainText('$4,000.00');
+    await expect(account).toContainText('−$80.00 −1.96% since the previous close');
+    await expect(account).toContainText('$5,000.00 on 20 Mar 2026, now 20% lower');
+    const row = account.getByRole('row', { name: /^NVDA/ });
+    await expect(row).toContainText('−$12.50');
+    await expect(row).toContainText('+$175.20');
+
+    const summary = { ...ACCOUNT.summary!, value: 4100, day_change: 0.001, day_change_ratio: 0 };
+    feeds.at(-1)!.send(JSON.stringify({ type: 'account', data: { ...ACCOUNT, summary } }));
+    await expect(account).toContainText('$4,100.00');
+    await expect(account).toContainText('No change since the previous close');
+  });
+
+  test('says when Alpaca does not answer, and keeps the last values', async ({ page }) => {
+    const problem = 'Alpaca could not be reached';
+    await open(page, '/', { answers: { '/account': { ...ACCOUNT, problem } } });
+    await expect(page.getByRole('status')).toContainText('Alpaca does not answer');
+    await expect(section(page)).toContainText('and can be wrong now. Alpaca could not be reached.');
+    await expect(section(page)).toContainText('$4,000.00');
+  });
+
+  test('says when there is none, and when it is blocked', async ({ page }) => {
+    const none = {
+      ...ACCOUNT,
+      connected: false,
+      market: null,
+      summary: null,
+      positions: [],
+      orders: [],
+    };
+    const { feeds } = await open(page, '/', { answers: { '/account': none } });
+    await expect(section(page)).toContainText('No trading account is connected.');
+    await expect(page.getByRole('status')).toHaveText(/^Prices to/);
+
+    const summary = { ...ACCOUNT.summary!, blocked: true };
+    feeds.at(-1)!.send(JSON.stringify({ type: 'account', data: { ...ACCOUNT, summary } }));
+    await expect(section(page)).toContainText('Alpaca accepts no orders for this account.');
+  });
+});
+
 test('orders can be filtered by status', async ({ page }) => {
   await open(page, '/orders');
   const rows = page.getByRole('region', { name: 'Orders' }).locator('tbody tr');
@@ -382,7 +532,9 @@ test('signals and risk show what is measured and what is not', async ({ page }) 
   await open(page, '/signals');
   const figure = (name: string) =>
     page.getByText(name, { exact: true }).locator('xpath=following-sibling::dd');
-  await expect(figure('Max drawdown')).toHaveText('−4.2%');
+  await expect(figure('Gross exposure')).toHaveText('$1,675.20, 41.9%');
+  await expect(figure('Below its highest value')).toHaveText('20%');
+  await expect(figure('Largest fall so far')).toHaveText('25%');
   await expect(figure('30-day volatility')).toHaveText('Not measured yet');
   await expect(page.getByText('Calculated from the prices to 27 Mar 2026')).toBeVisible();
   await expect(page.getByRole('region', { name: 'Signals' }).locator('tbody tr')).toHaveCount(6);

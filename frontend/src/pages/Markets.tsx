@@ -5,15 +5,23 @@ import { DataTable, type Column } from '../components/DataTable';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
-import { compact, day, money, price, whole } from '../lib/format';
+import { clockTime, compact, day, money, price, whole } from '../lib/format';
 import { useCode } from '../lib/loadCode';
-import { dayChange, historyQuery, quotesQuery, signalsQuery, type Quote } from '../lib/queries';
+import {
+  dayChange,
+  historyQuery,
+  signalsQuery,
+  type Bar,
+  type LivePrice,
+  type Quote,
+} from '../lib/queries';
 import { useRoute } from '../lib/router';
+import { useStocks } from '../lib/stocks';
 import { priceChart, stockAt } from '.';
 
 export default function Markets() {
   const { path, nextPath } = useRoute();
-  const { data: quotes } = useSuspenseQuery(quotesQuery);
+  const quotes = useStocks();
   const chosen = stockAt(path);
   const symbol = chosen || quotes[0]?.symbol;
   if (!symbol) {
@@ -56,6 +64,7 @@ function StockList({ quotes, current }: { quotes: Quote[]; current: string }) {
     return () => removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const live = quotes.some((quote) => quote.live);
   const columns: Column<Quote>[] = [
     {
       label: 'Stock',
@@ -64,7 +73,12 @@ function StockList({ quotes, current }: { quotes: Quote[]; current: string }) {
         <StockLink symbol={q.symbol} aria-current={q.symbol === current ? 'true' : undefined} />
       ),
     },
-    { label: 'Close', numeric: true, value: (q) => q.adj_close, show: (q) => price(q.adj_close) },
+    {
+      label: live ? 'Price' : 'Close',
+      numeric: true,
+      value: (q) => q.adj_close,
+      show: (q) => price(q.adj_close),
+    },
     {
       label: 'Change',
       numeric: true,
@@ -90,7 +104,7 @@ function StockList({ quotes, current }: { quotes: Quote[]; current: string }) {
       />
       {found.length > 0 ? (
         <DataTable
-          caption="Stocks and their last close"
+          caption={live ? 'Stocks and their live prices' : 'Stocks and their last close'}
           rows={found}
           columns={columns}
           rowKey={(q) => q.symbol}
@@ -122,16 +136,33 @@ function Stock({ symbol, quote }: { symbol: string; quote?: Quote }) {
           {money(quote.adj_close)} <Change value={dayChange(quote)} />
         </p>
         <p className="muted">
-          Close on {day(quote.date)}, {compact(quote.volume)} shares traded
+          {quote.live
+            ? lastTrade(quote.live)
+            : `Close on ${day(quote.date)}, ${compact(quote.volume)} shares traded`}
         </p>
       </div>
-      <PriceChart symbol={symbol} bars={bars} />
+      <PriceChart symbol={symbol} bars={bars} today={quote.live && barOf(quote.live)} />
       <Section loading="Loading signals…">
         <StockSignals symbol={symbol} />
       </Section>
     </>
   );
 }
+
+function lastTrade({ time, bid, ask }: LivePrice): string {
+  const offers = bid !== null && ask !== null ? ` Bid ${price(bid)}, ask ${price(ask)}.` : '';
+  return `Last trade at ${clockTime(time)} on the IEX exchange.${offers}`;
+}
+
+/** The day so far. IEX sees a small part of all trades, so its volume says little. */
+const barOf = ({ date, open, high, low, price }: LivePrice): Bar => ({
+  time: Date.parse(date) / 1000,
+  open,
+  high,
+  low,
+  close: price,
+  volume: null,
+});
 
 function StockSignals({ symbol }: { symbol: string }) {
   const { data: signals } = useSuspenseQuery(signalsQuery);
