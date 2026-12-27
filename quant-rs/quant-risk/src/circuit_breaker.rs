@@ -1,8 +1,6 @@
 //! Drawdown-based circuit breaker.
 
-/// Trips if drawdown from peak exceeds `max_drawdown_fraction`.
-///
-/// Phase 1 scaffold — full state machine in Phase 3.
+/// Halts at or above the drawdown threshold. Invalid risk inputs also halt trading.
 #[derive(Debug, Clone)]
 pub struct DrawdownCircuitBreaker {
     pub max_drawdown_fraction: f64,
@@ -24,19 +22,29 @@ impl DrawdownCircuitBreaker {
     /// `peak`: all-time high portfolio value.
     /// `current`: current portfolio value.
     pub fn is_tripped(&self, peak: f64, current: f64) -> bool {
-        if peak <= 0.0 {
-            return false;
+        if !(self.max_drawdown_fraction > 0.0 && self.max_drawdown_fraction < 1.0) {
+            return true;
         }
-        let drawdown = (peak - current) / peak;
-        drawdown >= self.max_drawdown_fraction
+        self.checked_drawdown(peak, current)
+            .is_none_or(|dd| dd >= self.max_drawdown_fraction)
     }
 
-    /// Current drawdown fraction (0.0 if peak ≤ 0).
-    pub fn drawdown(&self, peak: f64, current: f64) -> f64 {
-        if peak <= 0.0 {
-            return 0.0;
+    /// Fraction off the high-water mark for a non-leveraged account.
+    /// Invalid marks are unavailable. Zero equity is a complete loss.
+    pub fn checked_drawdown(&self, peak: f64, current: f64) -> Option<f64> {
+        if !peak.is_finite() || peak <= 0. || !current.is_finite() || current < 0. {
+            None
+        } else if current >= peak {
+            Some(0.)
+        } else {
+            Some((peak - current) / peak)
         }
-        ((peak - current) / peak).max(0.0)
+    }
+
+    /// Compatibility accessor. Returns NaN for an unavailable measurement.
+    /// Use `checked_drawdown` for decisions or reporting.
+    pub fn drawdown(&self, peak: f64, current: f64) -> f64 {
+        self.checked_drawdown(peak, current).unwrap_or(f64::NAN)
     }
 }
 
@@ -70,17 +78,21 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_peak_not_tripped() {
+    fn invalid_measurement_halts() {
         let cb = DrawdownCircuitBreaker::new(0.10);
-        // peak <= 0 should never trip
-        assert!(!cb.is_tripped(0.0, 0.0));
-        assert!(!cb.is_tripped(-1.0, -2.0));
+        // Kani produced +inf as a counterexample against the original implementation.
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0., -1.] {
+            assert!(cb.is_tripped(bad, 100.));
+            assert!(cb.is_tripped(100., bad));
+        }
+        assert_eq!(cb.checked_drawdown(100., 0.), Some(1.));
     }
 
     #[test]
-    fn test_drawdown_zero_peak_returns_zero() {
+    fn unavailable_drawdown_is_not_a_measured_zero() {
         let cb = DrawdownCircuitBreaker::new(0.10);
-        assert_eq!(cb.drawdown(0.0, 500_000.0), 0.0);
+        assert_eq!(cb.checked_drawdown(0.0, 500_000.0), None);
+        assert!(cb.drawdown(0.0, 500_000.0).is_nan());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! Expanding walk-forward back-test engine for CRO gate validation.
 //!
 //! Signal-agnostic: callers pre-compute a flat row-major signal matrix
-//! (same shape as the returns matrix) and pass it in.  The engine slices
-//! that matrix into IS / OOS windows and evaluates portfolio metrics for
-//! each fold.
+//! (same shape as the returns matrix). One OOS book carries holdings,
+//! trading cadence, fees and the high-water mark through every fold.
+//! Per-fold windows are diagnostics only.
 //!
 //! # Configuration defaults (QUA-85 / QUA-92 gate spec)
 //! | param | value | meaning |
@@ -14,7 +14,10 @@
 //! | `n_folds`   | 64  | maximum folds |
 //! | `expanding` | true | anchored IS start (vs rolling) |
 
-use crate::{run_portfolio_backtest, PortfolioBacktestConfig};
+use crate::{
+    portfolio::{positive_scores, Replay},
+    profit_factor, sharpe_ratio, AllocationInput, PortfolioBacktestConfig, PortfolioBacktestResult,
+};
 
 // ── Configuration ─────────────────────────────────────────────────────────────
 
@@ -75,9 +78,9 @@ pub struct WalkForwardFoldResult {
     /// Annualised Sharpe on the OOS window.
     pub oos_sharpe: f64,
     /// Profit factor (gross win / gross loss) on OOS bar returns.
-    /// Capped at 5.0 before aggregation to avoid ∞ dominating the mean.
+    /// Infinite when there are winners but no losses.
     pub oos_profit_factor: f64,
-    /// Maximum peak-to-trough drawdown on the OOS equity curve.
+    /// Maximum local decline, starting from the NAV immediately before this fold.
     pub oos_max_drawdown: f64,
     /// Walk Forward Efficiency ratio = `oos_sharpe / is_sharpe`.
     /// `NaN` when `is_sharpe ≤ 0` (undefined).
@@ -86,63 +89,85 @@ pub struct WalkForwardFoldResult {
 
 // ── Aggregate results ─────────────────────────────────────────────────────────
 
-/// Aggregated walk-forward results across all completed folds.
+/// Fold diagnostics and the investable sequence of OOS bar returns.
+#[derive(Debug)]
 pub struct WalkForwardResult {
-    /// Per-fold detail.
     pub folds: Vec<WalkForwardFoldResult>,
-    /// Number of folds that completed (may be < `config.n_folds` if data ran short).
+    /// Number of full folds available, bounded by `config.n_folds`.
     pub n_folds_completed: usize,
-    /// Mean OOS annualised Sharpe across folds.
+    /// First OOS return index in the original timeline.
+    pub oos_start: usize,
+    /// One entry per OOS bar in chronological order.
+    pub oos_path: PortfolioBacktestResult,
+    /// Annualised Sharpe on the full OOS net return stream.
     pub oos_sharpe: f64,
-    /// Mean OOS profit factor across folds (∞ values capped at 5.0).
+    /// Sum of positive OOS net returns divided by absolute sum of losses.
     pub oos_profit_factor: f64,
-    /// Maximum OOS drawdown across folds (worst fold).
+    /// Continuous peak-to-trough loss, including declines that span folds.
     pub oos_max_drawdown: f64,
-    /// Walk Forward Efficiency = mean(oos_sharpe / is_sharpe) for folds where is_sharpe > 0.
+    /// Worst drawdown after resetting only the peak at each fold, for comparison.
+    pub worst_fold_drawdown: f64,
+    /// Mean OOS/IS Sharpe ratio over folds with positive IS Sharpe. NaN if unavailable.
     pub wfe: f64,
+    pub wfe_valid_folds: usize,
 }
 
-// ── Public API ────────────────────────────────────────────────────────────────
-
-/// Generate the fold definitions for a given total bar count.
-///
-/// Folds are truncated when the OOS end would exceed `total_bars`.
-pub fn generate_folds(total_bars: usize, config: &WalkForwardConfig) -> Vec<WalkForwardFold> {
-    let mut folds = Vec::new();
-    for fold_idx in 0..config.n_folds {
-        let is_start = if config.expanding {
-            0
-        } else {
-            fold_idx * config.step_days
-        };
-        let is_end = config.is_days + fold_idx * config.step_days;
-        let oos_start = is_end;
-        let oos_end = oos_start + config.oos_days;
-
-        if is_end <= is_start || oos_end > total_bars {
-            break;
+impl WalkForwardConfig {
+    /// The engine needs disjoint, adjacent test windows to measure one path.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.is_days == 0 || self.oos_days == 0 || self.step_days == 0 || self.n_folds == 0 {
+            return Err("IS, OOS, step and number of folds must all be positive".into());
         }
-        folds.push(WalkForwardFold {
-            fold_idx,
-            is_start,
-            is_end,
-            oos_start,
-            oos_end,
-        });
+        if self.step_days != self.oos_days {
+            return Err("step_days must equal oos_days for continuous OOS replay. \
+                 Overlapping or gapped windows are unsupported"
+                .into());
+        }
+        self.is_days
+            .checked_add(self.oos_days)
+            .ok_or("IS + OOS window length overflow")?;
+        Ok(())
     }
-    folds
+
+    fn fold_count(&self, total_bars: usize) -> usize {
+        if self.validate().is_err() {
+            return 0;
+        }
+        let available = total_bars.saturating_sub(self.is_days) / self.oos_days;
+        available.min(self.n_folds)
+    }
+
+    /// Called only for indices below fold_count(total_bars).
+    fn window(&self, fold_idx: usize) -> WalkForwardFold {
+        let offset = fold_idx * self.step_days;
+        let is_end = self.is_days + offset;
+        WalkForwardFold {
+            fold_idx,
+            is_start: if self.expanding { 0 } else { offset },
+            is_end,
+            oos_start: is_end,
+            oos_end: is_end + self.oos_days,
+        }
+    }
+
+    fn fold_for_oos_bar(&self, bar: usize) -> usize {
+        (bar - self.is_days) / self.oos_days
+    }
 }
 
-/// Run a walk-forward back-test.
+/// Return full, adjacent folds, bounded by available data. Invalid configuration
+/// yields no folds. Call `config.validate()` for a diagnostic.
+pub fn generate_folds(total_bars: usize, config: &WalkForwardConfig) -> Vec<WalkForwardFold> {
+    (0..config.fold_count(total_bars))
+        .map(|fold_idx| config.window(fold_idx))
+        .collect()
+}
+
+/// Run a walk-forward backtest, normalising positive scores at rebalance.
+/// Use `try_run_walk_forward` to handle invalid inputs without panicking.
 ///
-/// # Arguments
-/// * `symbols`  — asset names (length `n_assets`).
-/// * `returns`  — flat row-major `[total_bars × n_assets]` returns matrix.
-/// * `signals`  — flat row-major `[total_bars × n_assets]` signal matrix.
-///   Signal at bar *t* is generated using only data available at bar *t*
-///   (enforced by the caller; the engine makes no checks).
-/// * `config`   — walk-forward parameters.
-/// * `bt_config` — portfolio back-test parameters (commission, rebalance freq).
+/// # Panics
+/// Panics if inputs are invalid or a complete fold cannot be formed.
 pub fn run_walk_forward(
     symbols: &[String],
     returns: &[f64],
@@ -150,148 +175,141 @@ pub fn run_walk_forward(
     config: &WalkForwardConfig,
     bt_config: &PortfolioBacktestConfig,
 ) -> WalkForwardResult {
-    let n_assets = symbols.len();
-    assert!(n_assets > 0, "symbols must not be empty");
-    assert_eq!(
-        returns.len() % n_assets,
-        0,
-        "returns length must be a multiple of n_assets"
-    );
-    assert_eq!(
-        returns.len(),
-        signals.len(),
-        "returns and signals must have the same length"
-    );
+    try_run_walk_forward(symbols, returns, signals, config, bt_config)
+        .expect("invalid walk-forward replay")
+}
 
-    let total_bars = returns.len() / n_assets;
-    let folds = generate_folds(total_bars, config);
-    let mut fold_results = Vec::with_capacity(folds.len());
+/// Checked version of `run_walk_forward`.
+pub fn try_run_walk_forward(
+    symbols: &[String],
+    returns: &[f64],
+    signals: &[f64],
+    config: &WalkForwardConfig,
+    bt_config: &PortfolioBacktestConfig,
+) -> Result<WalkForwardResult, String> {
+    try_run_walk_forward_with_allocator(
+        symbols,
+        returns,
+        signals,
+        config,
+        bt_config,
+        positive_scores,
+    )
+}
 
-    for fold in &folds {
-        // ── IS window ────────────────────────────────────────────────────────
-        let is_ret = extract_window(returns, n_assets, fold.is_start, fold.is_end);
-        let is_sig = extract_window(signals, n_assets, fold.is_start, fold.is_end);
-        let is_result = run_portfolio_backtest(symbols, &is_ret, &is_sig, bt_config);
-        let is_sharpe = is_result.sharpe_ratio;
+/// Run a deterministic policy on row-major return and signal matrices. Scores
+/// must have been computed causally by the caller. Allocation sees only prior
+/// bars and must be a pure function of its inputs. Return the current weights
+/// during warmup. Long-only targets may reserve cash by summing to less than 1.
+///
+/// The first OOS trade uses the last training bar's signal. Thereafter the
+/// rebalance clock is anchored to the first OOS bar, independently of folds.
+/// In-sample runs for WFE diagnostics are isolated from the test portfolio.
+pub fn try_run_walk_forward_with_allocator(
+    symbols: &[String],
+    returns: &[f64],
+    signals: &[f64],
+    config: &WalkForwardConfig,
+    bt_config: &PortfolioBacktestConfig,
+    allocate: impl Fn(AllocationInput<'_>) -> Result<Vec<f64>, String>,
+) -> Result<WalkForwardResult, String> {
+    config.validate()?;
+    let replay = Replay::new(symbols, returns, signals, bt_config)?;
+    let windows = generate_folds(replay.n_bars(), config);
+    let last = windows.last().ok_or_else(|| {
+        format!(
+            "insufficient data for one complete fold: got {} bars, need {}",
+            replay.n_bars(),
+            config.is_days + config.oos_days
+        )
+    })?;
+    let oos_start = config.is_days;
+    let oos_path = replay.run(
+        oos_start..last.oos_end,
+        true,
+        |bar| windows[config.fold_for_oos_bar(bar)].is_start,
+        &allocate,
+    )?;
 
-        // ── OOS window ───────────────────────────────────────────────────────
-        let oos_ret = extract_window(returns, n_assets, fold.oos_start, fold.oos_end);
-        let oos_sig = extract_window(signals, n_assets, fold.oos_start, fold.oos_end);
-        let oos_result = run_portfolio_backtest(symbols, &oos_ret, &oos_sig, bt_config);
-        let oos_sharpe = oos_result.sharpe_ratio;
-        let oos_pf = bar_returns_profit_factor(&oos_result.net_returns);
-        let oos_maxdd = oos_result.max_drawdown;
-
+    // Every expanding IS window is a prefix of the final IS window. Replay it
+    // once, avoiding repeated model fits on identical inputs.
+    let expanding_returns = if config.expanding {
+        Some(
+            replay
+                .run(0..last.is_end, false, |_| 0, &allocate)?
+                .net_returns,
+        )
+    } else {
+        None
+    };
+    let mut folds = Vec::with_capacity(windows.len());
+    let mut worst_fold_drawdown = 0.0_f64;
+    let mut wfe_sum = 0.0;
+    let mut wfe_valid_folds = 0;
+    let mut prior_equity = bt_config.initial_capital;
+    for fold in windows {
+        let is_sharpe = match &expanding_returns {
+            Some(rets) => sharpe_ratio(&rets[..fold.is_end]),
+            None => {
+                replay
+                    .run(
+                        fold.is_start..fold.is_end,
+                        false,
+                        |_| fold.is_start,
+                        &allocate,
+                    )?
+                    .sharpe_ratio
+            }
+        };
+        let range = (fold.oos_start - oos_start)..(fold.oos_end - oos_start);
+        let rets = &oos_path.net_returns[range.clone()];
+        let oos_sharpe = sharpe_ratio(rets);
         let wfe_ratio = if is_sharpe > 0.0 {
             oos_sharpe / is_sharpe
         } else {
             f64::NAN
         };
-
-        fold_results.push(WalkForwardFoldResult {
+        if wfe_ratio.is_finite() {
+            wfe_sum += wfe_ratio;
+            wfe_valid_folds += 1;
+        }
+        // The opening NAV is part of local peak detection. In particular, a
+        // loss on the first day of a fold must not disappear from diagnostics.
+        let mut peak = prior_equity;
+        let mut local_dd = 0.0_f64;
+        for &equity in &oos_path.equity_curve[range] {
+            peak = peak.max(equity);
+            if peak > 0.0 {
+                local_dd = local_dd.max((peak - equity) / peak);
+            }
+            prior_equity = equity;
+        }
+        worst_fold_drawdown = worst_fold_drawdown.max(local_dd);
+        folds.push(WalkForwardFoldResult {
             fold_idx: fold.fold_idx,
             is_sharpe,
             oos_sharpe,
-            oos_profit_factor: oos_pf,
-            oos_max_drawdown: oos_maxdd,
+            oos_profit_factor: profit_factor(rets),
+            oos_max_drawdown: local_dd,
             wfe_ratio,
         });
     }
-
-    aggregate(fold_results)
-}
-
-// ── Internal helpers ──────────────────────────────────────────────────────────
-
-/// Extract a bar-slice from a flat row-major matrix.
-fn extract_window(matrix: &[f64], n_assets: usize, start: usize, end: usize) -> Vec<f64> {
-    let n_bars = end - start;
-    let mut out = Vec::with_capacity(n_bars * n_assets);
-    for bar in start..end {
-        let row = bar * n_assets;
-        out.extend_from_slice(&matrix[row..row + n_assets]);
-    }
-    out
-}
-
-/// Profit factor from a slice of per-bar portfolio returns.
-///
-/// Returns `f64::INFINITY` when all bars are winning and there are no losses,
-/// or `0.0` when there are no trades / no winners.
-fn bar_returns_profit_factor(returns: &[f64]) -> f64 {
-    let gross_profit: f64 = returns.iter().filter(|&&r| r > 0.0).sum();
-    let gross_loss: f64 = returns.iter().filter(|&&r| r < 0.0).map(|r| -r).sum();
-    if gross_loss < 1e-12 {
-        if gross_profit > 1e-12 {
-            f64::INFINITY
-        } else {
-            0.0
-        }
-    } else {
-        gross_profit / gross_loss
-    }
-}
-
-/// Compute also the annualised Sharpe from a flat concatenation of OOS bar returns.
-///
-/// Used to cross-check against the per-fold mean.
-#[allow(dead_code)]
-fn concat_oos_sharpe(folds: &[WalkForwardFoldResult]) -> f64 {
-    // We don't have the raw returns here — just use the mean-of-folds approach.
-    let n = folds.len();
-    if n == 0 {
-        return 0.0;
-    }
-    folds.iter().map(|f| f.oos_sharpe).sum::<f64>() / n as f64
-}
-
-/// Aggregate per-fold results into a `WalkForwardResult`.
-fn aggregate(folds: Vec<WalkForwardFoldResult>) -> WalkForwardResult {
-    let n = folds.len();
-    if n == 0 {
-        return WalkForwardResult {
-            folds,
-            n_folds_completed: 0,
-            oos_sharpe: 0.0,
-            oos_profit_factor: 0.0,
-            oos_max_drawdown: 0.0,
-            wfe: 0.0,
-        };
-    }
-
-    let oos_sharpe = folds.iter().map(|f| f.oos_sharpe).sum::<f64>() / n as f64;
-
-    // Cap ∞ at 5.0 so the mean is finite.
-    let oos_pf = folds
-        .iter()
-        .map(|f| f.oos_profit_factor.min(5.0))
-        .sum::<f64>()
-        / n as f64;
-
-    let oos_maxdd = folds
-        .iter()
-        .map(|f| f.oos_max_drawdown)
-        .fold(0.0_f64, f64::max);
-
-    let wfe_vals: Vec<f64> = folds
-        .iter()
-        .filter(|f| f.wfe_ratio.is_finite())
-        .map(|f| f.wfe_ratio)
-        .collect();
-    let wfe = if wfe_vals.is_empty() {
-        0.0
-    } else {
-        wfe_vals.iter().sum::<f64>() / wfe_vals.len() as f64
-    };
-
-    WalkForwardResult {
-        n_folds_completed: n,
+    Ok(WalkForwardResult {
+        n_folds_completed: folds.len(),
         folds,
-        oos_sharpe,
-        oos_profit_factor: oos_pf,
-        oos_max_drawdown: oos_maxdd,
-        wfe,
-    }
+        oos_start,
+        oos_sharpe: oos_path.sharpe_ratio,
+        oos_profit_factor: profit_factor(&oos_path.net_returns),
+        oos_max_drawdown: oos_path.max_drawdown,
+        oos_path,
+        worst_fold_drawdown,
+        wfe: if wfe_valid_folds == 0 {
+            f64::NAN
+        } else {
+            wfe_sum / wfe_valid_folds as f64
+        },
+        wfe_valid_folds,
+    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -405,3 +423,6 @@ mod tests {
         assert!(defined_folds > 0);
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -2,7 +2,7 @@ import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { Account, Order, Position } from '../src/lib/account';
 import type { Crypto, CryptoPosition, Preview, Wallet } from '../src/lib/crypto';
-import type { Bar, LivePrice, Quote, Signal } from '../src/lib/queries';
+import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 
 const API_KEY = 'test-key';
 const LAST_DAY = Date.UTC(2026, 2, 27);
@@ -111,6 +111,13 @@ const ACCOUNT: Account = {
   },
   positions: POSITIONS,
   orders: ORDERS,
+};
+
+const SNAPSHOT: RiskSnapshot = {
+  circuitBreakerArmed: false,
+  haltReason: null,
+  marketSession: '2026-03-27',
+  dataStatus: 'available',
 };
 
 const OPEN_MARKET = { ...ACCOUNT, market: { ...ACCOUNT.market!, open: true } };
@@ -240,6 +247,7 @@ const ANSWERS: Record<string, unknown> = {
   '/market/quotes': QUOTES,
   '/signals': SIGNALS,
   '/account': ACCOUNT,
+  '/risk/snapshot': SNAPSHOT,
   '/market/live': { prices: [] },
 };
 
@@ -750,8 +758,82 @@ test('signals and risk show what is measured and what is not', async ({ page }) 
   await expect(figure('Below its highest value')).toHaveText('20%');
   await expect(figure('Largest fall so far')).toHaveText('25%');
   await expect(figure('30-day volatility')).toHaveText('Not measured yet');
+  await expect(page.getByText('No halt recorded')).toBeVisible();
   await expect(page.getByText('Calculated from the prices to 27 Mar 2026')).toBeVisible();
   await expect(page.getByRole('region', { name: 'Signals' }).locator('tbody tr')).toHaveCount(6);
+});
+
+test('a missing account leaves the halt warning visible', async ({ page }) => {
+  await open(page, '/', {
+    answers: {
+      '/account': undefined,
+      '/risk/snapshot': { ...SNAPSHOT, circuitBreakerArmed: true, haltReason: 'daily' },
+    },
+  });
+  await expect(page.getByRole('alert')).toContainText('no answer for /account');
+  await expect(page.getByText('Trading halted · daily loss limit')).toBeVisible();
+  await expect(page.getByText('No open positions.')).toHaveCount(0);
+});
+
+test('older signal dates and a missing RSI survive all three views', async ({ page }) => {
+  const signals = SIGNALS.map((s) =>
+    s.symbol === 'AAPL' ? { ...s, date: undefined, as_of: '2026-03-20', rsi: null } : s,
+  );
+  await open(page, '/', { answers: { '/signals': signals } });
+  await expect(page.getByText('All 6 signals')).toBeVisible();
+  const strongest = page.locator('.rows');
+  await expect(strongest.getByRole('link', { name: 'KO' })).toBeVisible();
+  await expect(strongest.getByRole('link', { name: 'AAPL' })).toHaveCount(0);
+  await page.goto('/signals');
+  const row = page.getByRole('row', { name: /AAPL/ });
+  await expect(row).toContainText('20 Mar 2026');
+  await expect(row.getByRole('cell', { name: '–', exact: true })).toBeVisible();
+  await page.goto('/markets/AAPL');
+  await expect(page.getByText('Default model scores · 20 Mar 2026')).toBeVisible();
+  const rsi = page.getByText('RSI', { exact: true }).locator('xpath=following-sibling::dd');
+  await expect(rsi).toHaveText('–');
+});
+
+test('risk distinguishes a stale halt from an unverified status', async ({ page }) => {
+  await open(page, '/signals', {
+    answers: {
+      '/risk/snapshot': {
+        ...SNAPSHOT,
+        dataStatus: 'stale',
+        circuitBreakerArmed: true,
+        haltReason: 'drawdown',
+      },
+    },
+  });
+  await expect(page.getByText('Halt recorded · drawdown limit')).toBeVisible();
+  await expect(page.getByText('Risk snapshot stale')).toBeVisible();
+  await page.route('**/api/v1/risk/snapshot', (route) =>
+    route.fulfill({ json: { ...SNAPSHOT, dataStatus: 'partial', circuitBreakerArmed: null } }),
+  );
+  await page.reload();
+  await expect(page.getByText('Halt status unknown')).toBeVisible();
+  await expect(page.getByText('No halt recorded')).toHaveCount(0);
+});
+
+test('a failed refresh never clears a reported halt', async ({ page }) => {
+  const { feeds } = await open(page, '/', {
+    answers: {
+      '/risk/snapshot': { ...SNAPSHOT, circuitBreakerArmed: true, haltReason: 'daily' },
+    },
+  });
+  await expect(page.getByText('Trading halted · daily loss limit')).toBeVisible();
+  await page.route('**/api/v1/risk/snapshot', (route) => route.fulfill({ status: 503 }));
+  await feeds.at(-1)!.close();
+  await expect(page.getByText('Risk snapshot refresh failed')).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText('Halt recorded · daily loss limit')).toBeVisible();
+});
+
+test('a partly filled order shows how many shares were filled', async ({ page }) => {
+  const order = { ...ORDERS[1], status: 'partially_filled', filledQuantity: 1e-9, filledAt: null };
+  await open(page, '/orders', { answers: { '/account': { ...ACCOUNT, orders: [order] } } });
+  const row = page.getByRole('row', { name: /Partially filled/ });
+  await expect(row.getByRole('cell', { name: '12', exact: true })).toBeVisible();
+  await expect(row.getByRole('cell', { name: '0.000000001', exact: true })).toBeVisible();
 });
 
 test('loads the page again when its code is gone, but not forever', async ({ page }) => {

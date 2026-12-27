@@ -1,9 +1,8 @@
 # VMServiceScrape — quant-server + run-e metrics (QUA-91)
 # Namespace: hypothesis-validation (co-located with the Service)
 # Scraped by vmagent via VictoriaMetrics Operator cluster-wide discovery.
-# Targets:
-#   port "http"          → quant-server Prometheus textfile (port 8000, path /metrics)
-#   port "run-e-metrics" → run-e daemon Prometheus client (port 8001, path /metrics)
+# The authenticated HTTP service exposes the atomically published runner file.
+# Configure quant-metrics-secret/token in this namespace before enabling scraping.
 apiVersion: operator.victoriametrics.com/v1beta1
 kind: VMServiceScrape
 metadata:
@@ -23,7 +22,8 @@ spec:
       path: /metrics
       interval: 30s
       scrapeTimeout: 10s
-    - port: run-e-metrics
-      path: /metrics
-      interval: 30s
-      scrapeTimeout: 10s
+      authorization:
+        type: Bearer
+        credentials:
+          name: quant-metrics-secret
+          key: token

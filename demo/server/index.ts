@@ -3,7 +3,7 @@ import cors from 'cors';
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { fileURLToPath } from 'url';
-import { readFileSync } from 'node:fs';
+import { paperRisk, readStrategies } from './telemetry.js';
 import path from 'path';
 import { fetchQuote, fetchHistory, fetchBatchQuotes, QuoteData, OhlcvBar } from './marketData.js';
 import { PaperTradingEngine } from './paperTrading.js';
@@ -406,10 +406,11 @@ const strategyStore: Map<string, StrategyState> = new Map([
 ]);
 
 function broadcastStrategyState(state: StrategyState) {
-  broadcast({ type: 'strategy_state', data: state });
+  broadcast({ type: 'strategy_state', source: 'simulation', data: state });
 }
 
 function simulateStrategyUpdates() {
+  if (!allowSamples || strategySnapshot().source !== 'simulation') return;
   const regimes: Regime[] = ['bull', 'bear', 'sideways'];
   for (const state of strategyStore.values()) {
     if (state.status === 'halted' || state.status === 'backtesting') continue;
@@ -426,44 +427,31 @@ function simulateStrategyUpdates() {
 }
 
 // ── run_e_state.json reader ────────────────────────────────────────────────────
-// Written by `quant run` to RUN_E_STATE_PATH (default /app/data/run_e_state.json).
-// Expected format: { "strategies": StrategyState[] } or StrategyState[].
-// Falls back to the static strategyStore if the file is absent or unparseable.
-
 const RUN_E_STATE_PATH = process.env.RUN_E_STATE_PATH ?? './run_e_state.json';
+let allowSamples = process.env.RUN_E_STATE_PATH === undefined
+  && !process.env.ALPACA_API_KEY && !process.env.ALPACA_SECRET_KEY;
 
-function loadRunEState(): StrategyState[] {
-  try {
-    const text = readFileSync(RUN_E_STATE_PATH, 'utf8');
-    const parsed = JSON.parse(text) as unknown;
-    const list: unknown = Array.isArray(parsed) ? parsed : (parsed as Record<string, unknown>).strategies ?? [];
-    if (!Array.isArray(list) || list.length === 0) return [];
-    return list as StrategyState[];
-  } catch {
-    return [];
-  }
+function strategySnapshot() {
+  const snapshot = readStrategies(RUN_E_STATE_PATH, allowSamples ? [...strategyStore.values()] : undefined);
+  // Once a file is present, a later disappearance is an outage.
+  allowSamples = snapshot.source === 'simulation';
+  return snapshot;
 }
 
-app.get('/api/strategies', (_req, res) => {
-  const fromFile = loadRunEState();
-  if (fromFile.length > 0) {
-    return res.json(fromFile);
-  }
-  res.json(Array.from(strategyStore.values()));
+app.get('/api/strategies', (req, res) => {
+  const snapshot = strategySnapshot();
+  res.set('X-Data-Source', snapshot.source);
+  // Preserve the original list response for clients without snapshot support.
+  res.json(req.query.snapshot === '1' ? snapshot : snapshot.strategies);
 });
 
 // ── Risk snapshot ──────────────────────────────────────────────────────────────
-// positionLimitUtilization is computed from live positions when Alpaca creds
-// are present.  Each utilization value = |market_value| / (portfolio_value × 5%)
-// which maps directly to QUA-92's max_weight=0.05 constraint.
-// VaR and drawdown require return history and are not computable from the
-// current snapshot alone; they remain as placeholders.
-
-const MAX_WEIGHT = 0.05; // QUA-92 max position weight
 
 app.get('/api/risk/snapshot', async (_req, res) => {
   if (!alpaca.hasCredentials()) {
+    if (strategySnapshot().source !== 'simulation') return res.json(paperRisk());
     return res.json({
+      source: 'simulation',
       var95: 0.0187,
       var99: 0.0312,
       drawdown: 0.0423,
@@ -482,26 +470,7 @@ app.get('/api/risk/snapshot', async (_req, res) => {
   }
 
   const [account, positions] = await Promise.all([alpaca.getAccount(), alpaca.getPositions()]);
-
-  const portfolioValue = account ? parseFloat(account.portfolio_value) : 0;
-  const maxPositionValue = portfolioValue * MAX_WEIGHT;
-
-  const positionLimitUtilization = positions
-    .map((p) => ({
-      symbol: p.symbol,
-      utilization: maxPositionValue > 0 ? Math.abs(parseFloat(p.market_value)) / maxPositionValue : 0,
-    }))
-    .sort((a, b) => b.utilization - a.utilization)
-    .slice(0, 10);
-
-  res.json({
-    var95: 0.0,
-    var99: 0.0,
-    drawdown: 0.0,
-    maxDrawdown: 0.0,
-    circuitBreakerArmed: false,
-    positionLimitUtilization,
-  });
+  res.json(paperRisk(account?.portfolio_value, positions));
 });
 
 // ── Health check ───────────────────────────────────────────────────────────────
@@ -517,7 +486,7 @@ app.get('/api/health', (_req, res) => {
 if (process.env.NODE_ENV === 'production') {
   const distPath = path.resolve(__dirname, '..', 'dist');
   app.use(express.static(distPath));
-  app.get('*', (_req, res) => {
+  app.get('/{*splat}', (_req, res) => {
     res.sendFile(path.join(distPath, 'index.html'));
   });
 }
@@ -535,8 +504,10 @@ wss.on('connection', (ws) => {
     ws.send(JSON.stringify({ type: 'quote', data: q }));
   }
   ws.send(JSON.stringify({ type: 'portfolio', data: engine.getPortfolio(latestQuotes) }));
-  for (const state of strategyStore.values()) {
-    ws.send(JSON.stringify({ type: 'strategy_state', data: state }));
+  if (allowSamples && strategySnapshot().source === 'simulation') {
+    for (const state of strategyStore.values()) {
+      ws.send(JSON.stringify({ type: 'strategy_state', source: 'simulation', data: state }));
+    }
   }
 
   ws.on('close', () => clients.delete(ws));

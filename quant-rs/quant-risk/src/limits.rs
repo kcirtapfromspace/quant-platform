@@ -1,8 +1,6 @@
 //! Exposure limit checks.
 
-/// Checks whether adding a position would breach exposure limits.
-///
-/// Phase 1 scaffold — full policy enforcement in Phase 3.
+/// Worst-case exposure check for opening a new position.
 #[derive(Debug, Clone)]
 pub struct ExposureLimits {
     /// Maximum gross exposure as a fraction of capital (e.g. 1.5 = 150%).
@@ -40,6 +38,21 @@ impl ExposureLimits {
         current_net: f64,
         order_value: f64,
     ) -> Option<String> {
+        if !capital.is_finite()
+            || !current_gross.is_finite()
+            || !current_net.is_finite()
+            || !order_value.is_finite()
+            || current_gross < current_net.abs()
+            || [
+                self.max_gross_fraction,
+                self.max_position_fraction,
+                self.max_net_fraction,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Some("invalid exposure or limit".into());
+        }
         if capital <= 0.0 {
             return Some("capital must be positive".into());
         }
@@ -73,6 +86,18 @@ impl ExposureLimits {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonfinite_values_do_not_pass_comparisons() {
+        let limits = ExposureLimits::default();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(limits.check(bad, 0., 0., 1.).is_some());
+            assert!(limits.check(100., 0., 0., bad).is_some());
+            assert!(ExposureLimits::new(1., bad, 1.)
+                .check(100., 0., 0., 1.)
+                .is_some());
+        }
+    }
 
     #[test]
     fn test_within_limits_approved() {

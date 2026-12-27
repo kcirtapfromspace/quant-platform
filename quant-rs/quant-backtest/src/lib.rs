@@ -6,12 +6,15 @@
 //! - Signal at bar *t* applies to the close-to-close return from *t* → *t+1*
 //!   (enforced by shifting signals one bar forward).
 //! - Commission is proportional to |change in position size|.
-//! - All metric formulas match the Python implementation to 1e-9 tolerance.
+//! - Portfolio replay holds shares between trades. One continuous path drives risk metrics.
 
+pub mod paired;
+mod portfolio;
+pub use portfolio::AllocationInput;
 pub mod walkforward;
 pub use walkforward::{
-    generate_folds, run_walk_forward, WalkForwardConfig, WalkForwardFold, WalkForwardFoldResult,
-    WalkForwardResult,
+    generate_folds, run_walk_forward, try_run_walk_forward, try_run_walk_forward_with_allocator,
+    WalkForwardConfig, WalkForwardFold, WalkForwardFoldResult, WalkForwardResult,
 };
 
 pub const TRADING_DAYS_PER_YEAR: f64 = 252.0;
@@ -219,7 +222,9 @@ fn build_trade_log(positions: &[f64], net_returns: &[f64], n: usize) -> Vec<Trad
 /// Annualised Sharpe ratio (ddof=1, rf=0).  Returns 0.0 when std is zero.
 pub fn sharpe_ratio(returns: &[f64]) -> f64 {
     let n = returns.len();
-    if n < 2 {
+    // For a constant decimal, summation roundoff can fabricate a tiny
+    // standard deviation and a huge Sharpe. Check that case before summing.
+    if n < 2 || returns[1..].iter().all(|&r| r == returns[0]) {
         return 0.0;
     }
     let mean = returns.iter().sum::<f64>() / n as f64;
@@ -336,6 +341,7 @@ pub struct AssetAttribution {
 }
 
 /// Full result of a `run_portfolio_backtest` call.
+#[derive(Debug)]
 pub struct PortfolioBacktestResult {
     /// Portfolio equity curve (length == n_bars).
     pub equity_curve: Vec<f64>,
@@ -351,6 +357,11 @@ pub struct PortfolioBacktestResult {
     pub cagr: f64,
     /// Total return over the backtest window.
     pub total_return: f64,
+    /// One-way turnover per bar, half the sum of absolute changes in asset weights.
+    /// The cash leg is excluded, so investing 100% from cash records 0.5.
+    pub turnover: Vec<f64>,
+    /// Commission per bar as a fraction of starting NAV for that bar.
+    pub commission: Vec<f64>,
     /// Average one-way turnover per rebalance (fraction of portfolio).
     pub avg_turnover: f64,
     /// Number of rebalance events executed.
@@ -367,179 +378,29 @@ pub struct PortfolioBacktestResult {
 ///   `returns[bar * n_assets + asset_idx]` = return for that bar and asset.
 /// * `signals`   — flat row-major signal matrix, same shape as `returns`.
 ///   Signal at bar *t* determines the target weight for bar *t+1* (no lookahead).
-///   Signals are normalised to sum to 1.0 at each rebalance point.
+///   Positive scores are normalised at rebalance points. If no scores are positive,
+///   keep existing holdings. Shares drift between trades.
+///   Commission is deducted from gross return at bar end, pro rata across the book.
 /// * `config`    — backtest configuration.
 ///
 /// # Panics
-/// Panics if matrix dimensions are inconsistent or empty.
+/// Panics on invalid data, dimensions, capital, commission or cadence.
 pub fn run_portfolio_backtest(
     symbols: &[String],
     returns: &[f64],
     signals: &[f64],
     config: &PortfolioBacktestConfig,
 ) -> PortfolioBacktestResult {
-    let n_assets = symbols.len();
-    assert!(n_assets > 0, "symbols must not be empty");
-
-    let n_bars = returns.len() / n_assets;
-    assert_eq!(
-        returns.len(),
-        n_bars * n_assets,
-        "returns matrix size mismatch"
-    );
-    assert_eq!(
-        signals.len(),
-        n_bars * n_assets,
-        "signals matrix size mismatch"
-    );
-    assert!(n_bars > 0, "must have at least one bar");
-
-    // ── Step 1: Build target-weight matrix (shifted by 1 bar, no lookahead) ─
-    // weights[bar][asset] = target weight for bar `bar`.
-    // Bar 0: no signal → equal weight or cash.
-    let mut weights = vec![vec![0.0_f64; n_assets]; n_bars];
-
-    // Bar 0 is always cash (no prior signal).
-    // For subsequent bars, normalise signals from bar t-1 into weights for bar t.
-    // Only update weights at rebalance points; hold between them.
-    let mut last_rebalance_weights = vec![0.0_f64; n_assets];
-
-    for (bar, bar_weights) in weights.iter_mut().enumerate().skip(1) {
-        let is_rebalance = (bar - 1) % config.rebalance_every == 0;
-
-        if is_rebalance {
-            // Read signals from prior bar (no lookahead).
-            let sig_start = (bar - 1) * n_assets;
-            let raw_signals = &signals[sig_start..sig_start + n_assets];
-
-            // Normalise to weights summing to 1.0 (long-only: clamp negatives to 0).
-            let positive: Vec<f64> = raw_signals.iter().map(|&s| s.max(0.0)).collect();
-            let total: f64 = positive.iter().sum();
-
-            if total > 1e-12 {
-                for j in 0..n_assets {
-                    last_rebalance_weights[j] = positive[j] / total;
-                }
-            }
-            // If total ≈ 0, keep previous weights (stay in current allocation).
-        }
-
-        *bar_weights = last_rebalance_weights.clone();
-    }
-
-    // ── Step 2: Compute portfolio returns with drift + transaction costs ─────
-    let mut net_returns = vec![0.0_f64; n_bars];
-    let mut turnover_sum = 0.0_f64;
-    let mut n_rebalances = 0usize;
-
-    // Track actual (drifted) weights for turnover calculation.
-    let mut actual_weights = vec![0.0_f64; n_assets];
-
-    // Per-asset return contribution tracking.
-    let mut asset_weight_series: Vec<Vec<f64>> = vec![vec![0.0; n_bars]; n_assets];
-    let mut asset_ret_contrib: Vec<Vec<f64>> = vec![vec![0.0; n_bars]; n_assets];
-
-    for bar in 0..n_bars {
-        let ret_start = bar * n_assets;
-        let target = &weights[bar];
-
-        // Transaction cost: turnover from actual → target weights.
-        let mut bar_turnover = 0.0_f64;
-        for j in 0..n_assets {
-            bar_turnover += (target[j] - actual_weights[j]).abs();
-        }
-        let one_way_turnover = bar_turnover / 2.0;
-        let cost = config.commission_pct * bar_turnover;
-
-        if bar > 0 && bar_turnover > 1e-12 {
-            turnover_sum += one_way_turnover;
-            n_rebalances += 1;
-        }
-
-        // Portfolio return = Σ(w_j × r_j) − cost
-        let mut gross_ret = 0.0_f64;
-        for j in 0..n_assets {
-            let asset_ret = returns[ret_start + j];
-            let contribution = target[j] * asset_ret;
-            gross_ret += contribution;
-            asset_ret_contrib[j][bar] = contribution;
-            asset_weight_series[j][bar] = target[j];
-        }
-
-        net_returns[bar] = gross_ret - cost;
-
-        // Drift actual weights based on asset returns.
-        let total_growth = 1.0 + gross_ret;
-        if total_growth > 1e-12 {
-            for j in 0..n_assets {
-                actual_weights[j] = target[j] * (1.0 + returns[ret_start + j]) / total_growth;
-            }
-        } else {
-            actual_weights = target.to_vec();
-        }
-    }
-
-    // ── Step 3: Equity curve ────────────────────────────────────────────────
-    let mut equity = vec![0.0_f64; n_bars];
-    equity[0] = config.initial_capital * (1.0 + net_returns[0]);
-    for i in 1..n_bars {
-        equity[i] = equity[i - 1] * (1.0 + net_returns[i]);
-    }
-
-    // ── Step 4: Drawdown series ─────────────────────────────────────────────
-    let mut drawdown_curve = vec![0.0_f64; n_bars];
-    let mut running_max = equity[0];
-    for i in 0..n_bars {
-        if equity[i] > running_max {
-            running_max = equity[i];
-        }
-        drawdown_curve[i] = if running_max > 0.0 {
-            (equity[i] - running_max) / running_max
-        } else {
-            0.0
-        };
-    }
-
-    // ── Step 5: Scalar metrics ──────────────────────────────────────────────
-    let sr = sharpe_ratio(&net_returns);
-    let max_dd = drawdown_curve.iter().cloned().fold(0.0_f64, f64::min).abs();
-    let total_ret = if config.initial_capital > 0.0 {
-        equity[n_bars - 1] / config.initial_capital - 1.0
-    } else {
-        0.0
-    };
-    let cagr_val = cagr_metric(config.initial_capital, equity[n_bars - 1], n_bars);
-    let avg_turnover = if n_rebalances > 0 {
-        turnover_sum / n_rebalances as f64
-    } else {
-        0.0
-    };
-
-    // ── Step 6: Per-asset attribution ───────────────────────────────────────
-    let asset_attribution: Vec<AssetAttribution> = (0..n_assets)
-        .map(|j| {
-            let total_contribution: f64 = asset_ret_contrib[j].iter().sum();
-            AssetAttribution {
-                symbol: symbols[j].clone(),
-                weight_series: asset_weight_series[j].clone(),
-                return_contribution: asset_ret_contrib[j].clone(),
-                total_contribution,
-            }
-        })
-        .collect();
-
-    PortfolioBacktestResult {
-        equity_curve: equity,
-        drawdown_curve,
-        net_returns,
-        sharpe_ratio: sr,
-        max_drawdown: max_dd,
-        cagr: cagr_val,
-        total_return: total_ret,
-        avg_turnover,
-        n_rebalances,
-        asset_attribution,
-    }
+    let replay = portfolio::Replay::new(symbols, returns, signals, config)
+        .expect("invalid portfolio inputs");
+    replay
+        .run(
+            0..replay.n_bars(),
+            false,
+            |_| 0,
+            &portfolio::positive_scores,
+        )
+        .expect("invalid portfolio path")
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -561,8 +422,15 @@ mod tests {
     }
 
     #[test]
+    fn test_sharpe_nonzero_constant_returns_have_no_variation() {
+        // A repeated decimal need not be the rounded average of its sum.
+        assert_eq!(sharpe_ratio(&[0.001; 252]), 0.0);
+        assert_eq!(sharpe_ratio(&[-0.001; 30]), 0.0);
+    }
+
+    #[test]
     fn test_sharpe_positive_drift() {
-        let ret: Vec<f64> = vec![0.001_f64; 252];
+        let ret = [0.0005, 0.0015].repeat(126);
         let sr = sharpe_ratio(&ret);
         assert!(sr > 0.0, "positive drift should yield positive Sharpe");
     }

@@ -9,8 +9,10 @@ function formatter(options: Intl.NumberFormatOptions) {
 export const price = formatter({ minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const money = formatter({ style: 'currency', currency: 'USD', signDisplay: 'negative' });
 export const gain = formatter({ style: 'currency', currency: 'USD', signDisplay: 'exceptZero' });
-export const count = formatter({ maximumFractionDigits: 4 });
+/** Preserve the OMS's smallest fractional share (1e-9). */
+export const count = formatter({ maximumFractionDigits: 9 });
 export const whole = formatter({ maximumFractionDigits: 0 });
+export const rsi = (value: number | null) => (value == null ? '–' : whole(value));
 export const compact = formatter({ notation: 'compact', maximumFractionDigits: 1 });
 export const share = formatter({ style: 'percent', maximumFractionDigits: 1 });
 export const score = formatter({

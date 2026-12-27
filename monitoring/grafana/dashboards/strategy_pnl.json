@@ -2,11 +2,11 @@
   "id": null,
   "uid": "quant-strategy-pnl",
   "title": "Quant Platform — Strategy PnL & Drawdown",
-  "description": "Strategy performance: fill rates, order counts by symbol/side, drawdown, and circuit breaker state.",
+  "description": "Paper portfolio observations and hypothetical historical diagnostics. Orders, latency and separate execution-service controls require external telemetry. Missing readings are unavailable.",
   "tags": ["quant", "strategy", "pnl", "risk"],
   "timezone": "browser",
   "schemaVersion": 38,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": { "from": "now-7d", "to": "now" },
   "panels": [
@@ -242,8 +242,8 @@
     {
       "id": 9,
       "type": "gauge",
-      "title": "Daily P&L %",
-      "description": "Daily P&L as % of starting notional. Panel turns red at -3% — matches PaperDailyPnLHalt alert threshold.",
+      "title": "Paper Daily P&L %",
+      "description": "Last measured change in paper NAV divided by day-start NAV. PaperDailyPnLHalt also remains active while the daily halt is latched.",
       "gridPos": { "x": 0, "y": 19, "w": 6, "h": 5 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -279,8 +279,8 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Cumulative P&L",
-      "description": "Running cumulative P&L in USD since strategy inception.",
+      "title": "Paper NAV Change Since Start",
+      "description": "Reconciled paper NAV less configured starting capital, in USD. Deposits and withdrawals affect this difference.",
       "gridPos": { "x": 6, "y": 19, "w": 18, "h": 8 },
       "options": {
         "tooltip": { "mode": "single" },
@@ -308,15 +308,15 @@
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
           "expr": "quant_paper_pnl_cumulative",
-          "legendFormat": "Cumulative P&L"
+          "legendFormat": "Paper NAV Change Since Start"
         }
       ]
     },
     {
       "id": 11,
       "type": "stat",
-      "title": "Rolling Sharpe (30d)",
-      "description": "Annualised Sharpe ratio over the trailing 30 trading days. Shows N/A when fewer than 10 samples are available.",
+      "title": "Hypothetical Sharpe (30d)",
+      "description": "Annualized Sharpe using the latest confirmed weights held fixed over up to 30 historical observations. N/A with fewer than 10 returns or zero volatility.",
       "gridPos": { "x": 0, "y": 27, "w": 8, "h": 4 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -342,8 +342,8 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "quant_paper_sharpe_rolling_30d",
-          "legendFormat": "Sharpe 30d",
+          "expr": "quant_paper_hypothetical_sharpe_30d",
+          "legendFormat": "Hypothetical Sharpe 30d",
           "instant": true
         }
       ]
@@ -351,8 +351,8 @@
     {
       "id": 12,
       "type": "stat",
-      "title": "Rolling Sharpe (7d)",
-      "description": "Annualised Sharpe ratio over the trailing 7 trading days. Shows N/A when fewer than 3 samples are available.",
+      "title": "Hypothetical Sharpe (7d)",
+      "description": "Annualized Sharpe using the latest confirmed weights held fixed over up to 7 historical observations. N/A with fewer than 3 returns or zero volatility.",
       "gridPos": { "x": 8, "y": 27, "w": 8, "h": 4 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -378,8 +378,8 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "quant_paper_sharpe_rolling_7d",
-          "legendFormat": "Sharpe 7d",
+          "expr": "quant_paper_hypothetical_sharpe_7d",
+          "legendFormat": "Hypothetical Sharpe 7d",
           "instant": true
         }
       ]
@@ -387,8 +387,8 @@
     {
       "id": 13,
       "type": "stat",
-      "title": "Running Profit Factor",
-      "description": "Gross winning returns / abs(gross losing returns) over the historical return window. Shows N/A when there are no losing periods.",
+      "title": "Hypothetical Profit Factor",
+      "description": "Ratio of gains to absolute losses with the latest confirmed weights held fixed over historical returns. N/A without losing periods.",
       "gridPos": { "x": 16, "y": 27, "w": 8, "h": 4 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -414,8 +414,8 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "prometheus" },
-          "expr": "quant_paper_profit_factor",
-          "legendFormat": "Profit Factor",
+          "expr": "quant_paper_hypothetical_profit_factor",
+          "legendFormat": "Hypothetical Profit Factor",
           "instant": true
         }
       ]
@@ -424,7 +424,7 @@
       "id": 14,
       "type": "stat",
       "title": "Gross Exposure (USD)",
-      "description": "Total absolute notional value of simulated portfolio. Threshold alerts at $800k (yellow) and $950k (red) vs $1M notional.",
+      "description": "Sum of absolute market values of confirmed holdings in the last paper snapshot. Pending orders are excluded.",
       "gridPos": { "x": 0, "y": 31, "w": 6, "h": 8 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -438,11 +438,7 @@
           "decimals": 0,
           "thresholds": {
             "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 800000 },
-              { "color": "red", "value": 950000 }
-            ]
+            "steps": [{ "color": "blue", "value": null }]
           }
         }
       },
@@ -459,7 +455,7 @@
       "id": 15,
       "type": "bargauge",
       "title": "Position Concentration (% NAV by Symbol)",
-      "description": "Per-symbol weight as fraction of portfolio NAV. Sourced from optimizer target weights after each rebalance.",
+      "description": "Confirmed market value of each position divided by the last reconciled paper NAV. Pending orders are excluded.",
       "gridPos": { "x": 6, "y": 31, "w": 18, "h": 8 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -475,11 +471,7 @@
           "max": 0.3,
           "thresholds": {
             "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 0.2 },
-              { "color": "red", "value": 0.25 }
-            ]
+            "steps": [{ "color": "blue", "value": null }]
           }
         }
       },

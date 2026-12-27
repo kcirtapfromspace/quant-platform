@@ -41,8 +41,12 @@ pub struct AppState {
     pub oms_db_path: Option<String>,
     /// Optional API key loaded from `QUANT_API_KEY` env var.
     pub api_key: Option<String>,
+    /// Separate bearer credential for internal monitoring, never valid for trading routes.
+    pub metrics_token: Option<String>,
     /// Prometheus textfile written by `quant run once` (for risk metrics).
     pub metrics_file: String,
+    /// Optional runner signal snapshot override, captured at service startup.
+    pub strategy_file: Option<std::ffi::OsString>,
     /// Directory that contains per-run backtest results sub-folders.
     pub backtest_results_dir: String,
     /// Broadcast channel sender for WebSocket push events.
@@ -84,7 +88,9 @@ impl AppState {
             db_path: db_path.into(),
             oms_db_path,
             api_key,
+            metrics_token: std::env::var("QUANT_METRICS_TOKEN").ok(),
             metrics_file: metrics_file.into(),
+            strategy_file: std::env::var_os("RUN_E_STATE_PATH"),
             backtest_results_dir: backtest_results_dir.into(),
             broadcast_tx,
             live: live::Live::default(),
@@ -97,6 +103,7 @@ impl AppState {
 ///
 /// Security properties:
 /// - `/health` is public (k8s liveness probe).
+/// - `/metrics` accepts the API key or a dedicated metrics-only bearer token.
 /// - `/api/v1/*` and `/ws` need the API key and refuse every request when none is
 ///   configured. See [`auth::require_api_key`] for how clients send it.
 /// - CORS is restricted to `QUANT_API_CORS_ORIGIN` env var (default:
@@ -142,6 +149,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(routes::health::health))
+        .route("/metrics", get(routes::metrics::get_metrics))
         .nest("/api/v1", api_routes)
         .route("/ws", get(ws::ws_handler).route_layer(auth_layer))
         .layer(
@@ -161,11 +169,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 /// Bind, spawn the WebSocket background task, and serve until shutdown.
 pub async fn serve(state: Arc<AppState>, port: u16) -> anyhow::Result<()> {
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("quant-api listening on {addr}");
+    serve_at(state, ([0, 0, 0, 0], port).into()).await
+}
 
-    // Spawn the broadcast task that pushes price + position updates over WS
+/// Bind to an explicit interface, including loopback for isolated reviews.
+pub async fn serve_at(state: Arc<AppState>, addr: std::net::SocketAddr) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    info!("quant-api listening on {}", listener.local_addr()?);
+
+    // Push the latest price snapshots over the authenticated socket.
     tokio::spawn(ws::broadcast_task(state.clone()));
 
     let app = build_router(state);

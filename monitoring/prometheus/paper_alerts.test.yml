@@ -1,0 +1,70 @@
+# Run promtool test rules paper_alerts.test.yml from this directory.
+rule_files:
+  - alerts.yml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      # Hitting the exact threshold starts the timer at t=30s.
+      # The measured loss recovers at t=2m while both latches remain set.
+      - series: 'quant_paper_drawdown_current{instance="book"}'
+        values: '0.079 0.08 0.08 0.08 0.01 0.01 0.01'
+      - series: 'quant_paper_drawdown_halted{instance="book"}'
+        values: '0 1 1 1 1 1 1'
+      - series: 'quant_paper_daily_pnl_pct{instance="book"}'
+        values: '-0.029 -0.03 -0.03 -0.03 0.01 0.01 0.01'
+      - series: 'quant_paper_daily_halted{instance="book"}'
+        values: '0 1 1 1 1 1 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaperCircuitBreakerDrawdown
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: PaperDailyPnLHalt
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: PaperCircuitBreakerDrawdown
+        exp_alerts: &drawdown
+          - exp_labels: {instance: book, severity: critical, team: risk, env: paper}
+            exp_annotations:
+              summary: "Paper drawdown reached 8% or the drawdown halt remains latched"
+              description: >
+                The last paper risk snapshot shows a decline of at least 8% from peak NAV
+                or a persisted drawdown halt. Review the snapshot timestamp and the OMS
+                before resuming. A recovery in NAV does not reset this halt.
+      - eval_time: 1m30s
+        alertname: PaperDailyPnLHalt
+        exp_alerts: &daily
+          - exp_labels: {instance: book, severity: critical, team: risk, env: paper}
+            exp_annotations:
+              summary: "Paper daily loss reached 3% or the session halt remains latched"
+              description: >
+                The last paper risk snapshot shows a loss of at least 3% of day-start NAV
+                or a persisted daily halt. Check the snapshot timestamp and session.
+                A daily halt blocks new orders for the rest of that session.
+      - eval_time: 2m30s
+        alertname: PaperCircuitBreakerDrawdown
+        exp_alerts: *drawdown
+      - eval_time: 2m30s
+        alertname: PaperDailyPnLHalt
+        exp_alerts: *daily
+      - eval_time: 3m
+        alertname: PaperCircuitBreakerDrawdown
+        exp_alerts: *drawdown
+      - eval_time: 3m
+        alertname: PaperDailyPnLHalt
+        exp_alerts: []
+  - interval: 30s
+    input_series:
+      # Even a missing latch series must not suppress a measured breach.
+      - series: 'quant_paper_drawdown_current{instance="book"}'
+        values: '0.08 0.08 0.08'
+      - series: 'quant_paper_daily_pnl_pct{instance="book"}'
+        values: '-0.03 -0.03 -0.03'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PaperCircuitBreakerDrawdown
+        exp_alerts: *drawdown
+      - eval_time: 1m
+        alertname: PaperDailyPnLHalt
+        exp_alerts: *daily

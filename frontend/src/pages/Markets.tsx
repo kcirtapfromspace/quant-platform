@@ -5,11 +5,12 @@ import { DataTable, type Column } from '../components/DataTable';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
-import { clockTime, compact, day, money, price, whole } from '../lib/format';
+import { clockTime, compact, day, money, price, rsi } from '../lib/format';
 import { useCode } from '../lib/loadCode';
 import {
   dayChange,
   historyQuery,
+  signalDay,
   signalsQuery,
   type Bar,
   type LivePrice,
@@ -168,16 +169,18 @@ function StockSignals({ symbol }: { symbol: string }) {
   const { data: signals } = useSuspenseQuery(signalsQuery);
   const signal = signals.find((s) => s.symbol === symbol);
   if (!signal) return null;
+  const date = signalDay(signal);
   const parts = [
     ['Combined', <ScoreBar value={signal.combined_target} />],
     ['Momentum', <ScoreBar value={signal.momentum_score} />],
     ['Mean reversion', <ScoreBar value={signal.mean_reversion_score} />],
     ['Trend', <ScoreBar value={signal.trend_score} />],
-    ['RSI', whole(signal.rsi)],
+    ['RSI', rsi(signal.rsi)],
   ] as const;
   return (
     <section>
       <h2>Signals</h2>
+      <p className="muted">Default model scores · {date ? day(date) : 'Date unavailable'}</p>
       <dl className="facts">
         {parts.map(([label, value]) => (
           <div key={label}>

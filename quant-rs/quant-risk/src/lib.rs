@@ -1,10 +1,12 @@
 //! Pure-Rust risk engine: position sizing, exposure limits, circuit breaker.
-//!
-//! Phase 1 scaffold. Full implementation in Phase 3.
 
 pub mod circuit_breaker;
 pub mod limits;
+#[cfg(kani)]
+mod proofs;
 pub mod sizing;
+mod trading;
+pub use trading::{buy_budget, reserve_debit, sell_quantity, updated_peak, TradingHalt};
 
 pub use circuit_breaker::DrawdownCircuitBreaker;
 pub use limits::ExposureLimits;

@@ -84,19 +84,15 @@ impl Rebalancer {
         // Total turnover = half of sum of absolute deltas.
         let total_turnover: f64 = deltas.iter().map(|(_, d)| d.abs()).sum::<f64>() / 2.0;
 
-        // Check threshold.
-        if total_turnover < self.threshold {
-            return RebalanceResult {
-                trades: vec![],
-                turnover: total_turnover,
-                rebalance_triggered: false,
-            };
-        }
-
-        // Build trades, skipping dead-band.
+        // A long position explicitly targeted at zero must be able to
+        // exit. This exception cannot pull small unrelated trades through.
+        let regular = total_turnover >= self.threshold;
         let trades: Vec<Trade> = deltas
             .into_iter()
-            .filter(|(_, delta)| delta.abs() >= self.min_trade_weight)
+            .filter(|(symbol, delta)| {
+                let exit = *delta < 0. && target_weights.get(symbol).copied().unwrap_or(0.) == 0.;
+                exit || (regular && *delta != 0. && delta.abs() >= self.min_trade_weight)
+            })
             .map(|(symbol, delta)| {
                 let side = if delta > 0.0 { "BUY" } else { "SELL" }.to_string();
                 let target = target_weights.get(&symbol).copied().unwrap_or(0.0);
@@ -111,9 +107,9 @@ impl Rebalancer {
             .collect();
 
         RebalanceResult {
+            rebalance_triggered: !trades.is_empty(),
             trades,
             turnover: total_turnover,
-            rebalance_triggered: true,
         }
     }
 }
@@ -123,6 +119,36 @@ impl Rebalancer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_and_dead_band_only_books_emit_no_orders() {
+        let mut rebalancer = Rebalancer {
+            threshold: 0.,
+            min_trade_weight: 0.,
+        };
+        let target = HashMap::from([("A".into(), 0.10)]);
+        let same = rebalancer.rebalance(&target, &target, 1_000.);
+        assert!(same.trades.is_empty());
+        assert!(!same.rebalance_triggered);
+
+        rebalancer.min_trade_weight = 0.01;
+        let changed = HashMap::from([("A".into(), 0.101)]);
+        let small = rebalancer.rebalance(&target, &changed, 1_000.);
+        assert!(small.turnover > 0.);
+        assert!(small.trades.is_empty());
+        assert!(!small.rebalance_triggered);
+    }
+
+    #[test]
+    fn full_exit_ignores_both_thresholds_without_enabling_other_trades() {
+        let target = HashMap::from([("A".into(), 0.), ("B".into(), 0.011)]);
+        let current = HashMap::from([("A".into(), 0.0002)]);
+        let result = Rebalancer::default().rebalance(&target, &current, 10_000.);
+        assert!(result.rebalance_triggered);
+        assert_eq!(result.trades.len(), 1);
+        assert_eq!(result.trades[0].symbol, "A");
+        assert_eq!(result.trades[0].side, "SELL");
+    }
 
     #[test]
     fn test_no_rebalance_below_threshold() {

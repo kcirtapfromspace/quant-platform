@@ -1,5 +1,6 @@
 # Rust / Cargo
 quant-rs/target/
+quant-rs/verification/antithesis/target/
 *.pdb
 
 # Python remnants (venv, caches — not tracked)

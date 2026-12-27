@@ -1,26 +1,20 @@
+//! Ranked default signal diagnostics. These are scores, never target orders.
+use crate::{error::ApiResult, AppState};
 use axum::{extract::State, Json};
 use chrono::NaiveDate;
-use quant_data::OhlcvRecord;
+use quant_signals::pipeline::{Indicators, SignalFilter, DEFAULT_SIGNALS};
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::{error::ApiResult, AppState};
-
 const LOOKBACK: usize = 252;
-/// Calendar days that hold LOOKBACK trading days, with room for holidays.
-const LOOKBACK_DAYS: i64 = 400;
-const RSI_PERIOD: usize = 14;
-const MACD_FAST: usize = 12;
-const MACD_SLOW: usize = 26;
-const MACD_SIGNAL_PERIOD: usize = 9;
-const BB_PERIOD: usize = 20;
-const BB_STD: f64 = 2.0;
 
 #[derive(Serialize)]
 pub struct SignalView {
     pub symbol: String,
-    /// The trading day of the newest price behind these scores.
     pub date: NaiveDate,
+    pub as_of: NaiveDate,
+    pub source: &'static str,
+    pub signals: &'static str,
     pub momentum_score: f64,
     pub momentum_confidence: f64,
     pub mean_reversion_score: f64,
@@ -28,75 +22,50 @@ pub struct SignalView {
     pub trend_score: f64,
     pub trend_confidence: f64,
     pub combined_target: f64,
-    pub rsi: f64,
+    pub rsi: Option<f64>,
 }
 
 pub async fn get_signals(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<SignalView>>> {
     let db_path = state.db_path.clone();
-
-    let signals = tokio::task::spawn_blocking(move || {
+    let views = tokio::task::spawn_blocking(move || {
         let store = quant_data::MarketDataStore::open_read_only(&db_path)?;
-        let bars = store.recent_bars(LOOKBACK_DAYS)?;
-
-        let mut views: Vec<SignalView> = bars
-            .chunk_by(|a, b| a.symbol == b.symbol)
-            .filter(|bars| bars.len() >= LOOKBACK)
-            .map(|bars| {
-                let closes: Vec<f64> = bars.iter().map(|b| b.adj_close).collect();
-                compute_signals_for(&bars[bars.len() - 1], &closes)
-            })
-            .collect();
-        views.sort_by(|a, b| {
-            b.combined_target
-                .abs()
-                .partial_cmp(&a.combined_target.abs())
-                .unwrap()
-        });
+        let filter = SignalFilter::parse(DEFAULT_SIGNALS).map_err(anyhow::Error::msg)?;
+        let panel = store.recent_bars((LOOKBACK * 2) as i64)?;
+        let today = chrono::Utc::now().date_naive();
+        let mut views = Vec::new();
+        for history in panel.chunk_by(|a, b| a.symbol == b.symbol) {
+            let bars = &history[..history.partition_point(|b| b.date <= today)];
+            let Some(last) = bars.last() else { continue };
+            let closes: Vec<_> = bars[bars.len().saturating_sub(LOOKBACK + 1)..]
+                .iter()
+                .map(|b| b.adj_close)
+                .collect();
+            if closes.len() < LOOKBACK || !closes.iter().all(|v| v.is_finite() && *v > 0.) {
+                continue;
+            }
+            let indicators = Indicators::new(&closes);
+            let Some(d) = indicators.at(closes.len() - 1, &filter) else {
+                continue;
+            };
+            views.push(SignalView {
+                symbol: last.symbol.clone(),
+                date: last.date,
+                as_of: last.date,
+                source: "default_signal_diagnostic",
+                signals: DEFAULT_SIGNALS,
+                momentum_score: d.momentum.0,
+                momentum_confidence: d.momentum.1,
+                mean_reversion_score: d.mean_reversion.0,
+                mean_reversion_confidence: d.mean_reversion.1,
+                trend_score: d.trend_following.0,
+                trend_confidence: d.trend_following.1,
+                combined_target: d.combined_alpha,
+                rsi: indicators.latest_rsi(),
+            });
+        }
+        views.sort_by(|a, b| b.combined_target.abs().total_cmp(&a.combined_target.abs()));
         Ok::<_, anyhow::Error>(views)
     })
     .await??;
-
-    Ok(Json(signals))
-}
-
-fn compute_signals_for(newest: &OhlcvRecord, closes: &[f64]) -> SignalView {
-    use quant_features as qf;
-    use quant_signals::{mean_reversion_signal, momentum_signal, trend_following_signal};
-
-    let rsi_vals = qf::rsi(closes, RSI_PERIOD);
-    let returns = qf::returns(closes);
-    let macd_hist = qf::macd_histogram(closes, MACD_FAST, MACD_SLOW, MACD_SIGNAL_PERIOD);
-    let fast_ma = qf::ema(closes, MACD_FAST);
-    let slow_ma = qf::ema(closes, MACD_SLOW);
-    let bb_mid = qf::bb_mid(closes, BB_PERIOD);
-    let bb_upper = qf::bb_upper(closes, BB_PERIOD, BB_STD);
-    let bb_lower = qf::bb_lower(closes, BB_PERIOD, BB_STD);
-
-    let (mom_score, mom_conf, _) = momentum_signal(&rsi_vals, &returns, 5, 0.05);
-    let (mr_score, mr_conf, _) =
-        mean_reversion_signal(&bb_mid, &bb_upper, &bb_lower, &returns, BB_STD);
-    let (trend_score, trend_conf, _) = trend_following_signal(&macd_hist, &fast_ma, &slow_ma);
-
-    let combined_target = (mom_score * mom_conf + mr_score * mr_conf + trend_score * trend_conf)
-        / (mom_conf + mr_conf + trend_conf).max(1e-9);
-
-    let last_rsi = rsi_vals
-        .iter()
-        .rev()
-        .find(|v| v.is_finite())
-        .copied()
-        .unwrap_or(50.0);
-
-    SignalView {
-        symbol: newest.symbol.clone(),
-        date: newest.date,
-        momentum_score: mom_score,
-        momentum_confidence: mom_conf,
-        mean_reversion_score: mr_score,
-        mean_reversion_confidence: mr_conf,
-        trend_score,
-        trend_confidence: trend_conf,
-        combined_target,
-        rsi: last_rsi,
-    }
+    Ok(Json(views))
 }

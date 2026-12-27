@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createChart, IChartApi, ISeriesApi, Time } from 'lightweight-charts';
-import { useWebSocket } from '../hooks/useWebSocket';
-import type { StrategyState, StrategyStatus, Regime, StrategyCategory } from '../types';
+import { useMonitorSnapshot } from '../hooks/useMonitorSnapshot';
+import type { StrategySnapshot, StrategyState, StrategyStatus, Regime, StrategyCategory } from '../types';
 
 // ── Regime timeline types ──────────────────────────────────────────────────────
 
@@ -106,11 +106,19 @@ function ConfidenceBar({ value }: { value: number }) {
 
 interface StrategyCardProps {
   strategy: StrategyState;
-  onToggle: (key: string) => void;
+  onToggle?: (key: string) => void;
+}
+
+function DailyPnl({ value }: { value: number | null }) {
+  if (value == null) return <span className="text-slate-400">Unavailable</span>;
+  return (
+    <span className={value >= 0 ? 'text-emerald-400' : 'text-red-400'}>
+      {value >= 0 ? '+' : '−'}${Math.abs(value).toLocaleString()}
+    </span>
+  );
 }
 
 function StrategyCard({ strategy, onToggle }: StrategyCardProps) {
-  const pnlPos = strategy.daily_pnl >= 0;
   const canToggle = strategy.status === 'active' || strategy.status === 'paper';
   return (
     <div className="bg-slate-800/60 border border-slate-700/50 rounded-lg p-4 flex flex-col gap-3">
@@ -128,15 +136,14 @@ function StrategyCard({ strategy, onToggle }: StrategyCardProps) {
             <RegimeBadge regime={strategy.regime} />
           </div>
         </div>
-        <div className={`text-right font-mono flex-shrink-0 ${pnlPos ? 'text-emerald-400' : 'text-red-400'}`}>
+        <div className="text-right font-mono flex-shrink-0">
           <div className="text-xs text-slate-500 uppercase tracking-wide">Daily P&L</div>
           <div className="text-base font-semibold">
-            {pnlPos ? '+' : ''}
-            {strategy.daily_pnl >= 0
-              ? `$${strategy.daily_pnl.toLocaleString()}`
-              : `-$${Math.abs(strategy.daily_pnl).toLocaleString()}`}
+            <DailyPnl value={strategy.daily_pnl} />
           </div>
-          <div className="text-xs text-slate-500 mt-0.5">{strategy.positions} pos</div>
+          <div className="text-xs text-slate-400 mt-0.5">
+            {onToggle ? `${strategy.positions} positions` : `${strategy.signal_count ?? '—'} positive signals`}
+          </div>
         </div>
       </div>
 
@@ -145,7 +152,7 @@ function StrategyCard({ strategy, onToggle }: StrategyCardProps) {
         <ConfidenceBar value={strategy.signal_confidence} />
       </div>
 
-      <div className="border-t border-slate-700/50 pt-2">
+      {onToggle && <div className="border-t border-slate-700/50 pt-2">
         <button
           onClick={() => onToggle(strategy.strategy_key)}
           disabled={!canToggle}
@@ -158,14 +165,14 @@ function StrategyCard({ strategy, onToggle }: StrategyCardProps) {
           }`}
         >
           {strategy.status === 'active'
-            ? 'Halt Strategy'
+            ? 'Simulate halt'
             : strategy.status === 'paper'
-              ? 'Go Live'
+              ? 'Simulate activation'
               : strategy.status === 'backtesting'
                 ? 'Backtesting…'
                 : 'Halted'}
         </button>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -226,7 +233,7 @@ function RegimeChart({ points }: { points: RegimePoint[] }) {
           lineColor: color,
           topColor: color + '28',
           bottomColor: color + '00',
-          lineWidth: 0,
+          lineVisible: false,
           crosshairMarkerVisible: false,
           priceLineVisible: false,
           lastValueVisible: false,
@@ -257,7 +264,7 @@ function RegimeChart({ points }: { points: RegimePoint[] }) {
   return (
     <div className="bg-slate-800/60 rounded-lg border border-slate-700/50 overflow-hidden">
       <div className="px-4 py-2.5 border-b border-slate-700/50 flex items-center justify-between">
-        <span className="text-sm font-semibold text-slate-300">Regime Timeline</span>
+        <span className="text-sm font-semibold text-slate-300">Simulated Regime Timeline</span>
         <div className="flex items-center gap-4 text-xs">
           {Object.entries(REGIME_COLORS).map(([regime, color]) => (
             <span key={regime} className="flex items-center gap-1.5 text-slate-400">
@@ -286,12 +293,10 @@ function ConfirmModal({ strategyName, action, onConfirm, onCancel }: ConfirmModa
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
       <div className="bg-slate-800 border border-slate-600 rounded-xl p-6 w-80 shadow-2xl">
         <h3 className="text-base font-semibold text-slate-100 mb-2">
-          {action === 'halt' ? 'Halt Strategy?' : 'Go Live?'}
+          {action === 'halt' ? 'Simulate a halt?' : 'Simulate activation?'}
         </h3>
         <p className="text-sm text-slate-400 mb-5">
-          {action === 'halt'
-            ? `This will immediately halt "${strategyName}" and cancel any open orders.`
-            : `This will switch "${strategyName}" from paper trading to live execution.`}
+          This changes the simulated status of "{strategyName}" on this page only.
         </p>
         <div className="flex gap-3 justify-end">
           <button onClick={onCancel} className="px-4 py-1.5 text-sm text-slate-400 hover:text-slate-200 transition-colors">
@@ -305,7 +310,7 @@ function ConfirmModal({ strategyName, action, onConfirm, onCancel }: ConfirmModa
                 : 'bg-emerald-600 hover:bg-emerald-500 text-white'
             }`}
           >
-            {action === 'halt' ? 'Halt' : 'Go Live'}
+            Apply simulation
           </button>
         </div>
       </div>
@@ -333,59 +338,47 @@ function CategoryHeader({ category }: { category: StrategyCategory }) {
 const CATEGORIES: StrategyCategory[] = ['Time-series', 'Factor', 'Cross-sectional'];
 
 export function StrategyMonitorPage() {
-  // Live strategy states from WebSocket — seed from REST on mount
-  const { strategyStates, connected } = useWebSocket();
-  const [localStates, setLocalStates] = useState<Map<string, StrategyState>>(new Map());
-  const [regimePoints] = useState<RegimePoint[]>(buildMockRegimeTimeline);
+  const snapshot = useMonitorSnapshot<StrategySnapshot>('/api/strategies?snapshot=1', 5000);
+  if (!snapshot?.strategies?.length || (snapshot.source !== 'paper' && snapshot.source !== 'simulation')) {
+    return <p className="p-4 text-slate-300">{snapshot === undefined ? 'Loading strategies…' : 'Strategy snapshot unavailable.'}</p>;
+  }
+  return <StrategyMonitor key={snapshot.source} snapshot={snapshot} />;
+}
+
+export function StrategyMonitor({ snapshot }: { snapshot: StrategySnapshot }) {
+  const simulated = snapshot.source === 'simulation';
+  const [regimePoints] = useState(() => simulated ? buildMockRegimeTimeline() : []);
+  const [overrides, setOverrides] = useState<Record<string, StrategyStatus>>({});
   const [pendingToggle, setPendingToggle] = useState<{ key: string; action: 'halt' | 'live' } | null>(null);
-
-  // Seed from REST on mount (WebSocket takes over immediately after connect)
-  useEffect(() => {
-    fetch('/api/strategies')
-      .then((r) => r.json())
-      .then((data: StrategyState[]) => {
-        setLocalStates((prev) => {
-          if (prev.size > 0) return prev; // WS already populated
-          const m = new Map<string, StrategyState>();
-          for (const s of data) m.set(s.strategy_key, s);
-          return m;
-        });
-      })
-      .catch(() => {}); // server may not be running in dev
-  }, []);
-
-  // Merge live WS updates
-  useEffect(() => {
-    if (strategyStates.size === 0) return;
-    setLocalStates(strategyStates);
-  }, [strategyStates]);
-
-  const strategies = Array.from(localStates.values());
+  const strategies = snapshot.strategies.map(s =>
+    simulated && overrides[s.strategy_key] ? { ...s, status: overrides[s.strategy_key] } : s);
 
   const handleToggle = (key: string) => {
-    const strat = localStates.get(key);
+    const strat = strategies.find(s => s.strategy_key === key);
     if (!strat || (strat.status !== 'active' && strat.status !== 'paper')) return;
     setPendingToggle({ key, action: strat.status === 'active' ? 'halt' : 'live' });
   };
 
   const handleConfirm = () => {
     if (!pendingToggle) return;
-    setLocalStates((prev) => {
-      const next = new Map(prev);
-      const s = next.get(pendingToggle.key);
-      if (s) next.set(s.strategy_key, { ...s, status: pendingToggle.action === 'halt' ? 'halted' : 'active' });
-      return next;
-    });
+    setOverrides(prev => ({ ...prev, [pendingToggle.key]: pendingToggle.action === 'halt' ? 'halted' : 'active' }));
     setPendingToggle(null);
   };
 
-  const pendingStrategy = pendingToggle ? localStates.get(pendingToggle.key) : null;
-  const totalDailyPnl = strategies.reduce((s, r) => s + r.daily_pnl, 0);
+  const pendingStrategy = strategies.find(s => s.strategy_key === pendingToggle?.key);
+  const totalDailyPnl = strategies.reduce<number | null>(
+    (total, s) => total == null || s.daily_pnl == null ? null : total + s.daily_pnl, 0);
   const activeCount = strategies.filter((s) => s.status === 'active').length;
-  const totalPositions = strategies.reduce((s, r) => s + r.positions, 0);
+  const totalPositions = simulated
+    ? strategies.reduce((sum, s) => sum + (s.positions ?? 0), 0)
+    : snapshot.portfolio_positions;
 
   return (
     <div className="flex flex-col gap-4 p-4 min-h-0 overflow-y-auto">
+      <div className={simulated ? 'font-semibold text-amber-300' : 'text-sm text-slate-300'}>
+        {simulated ? 'SIMULATION · Sample strategies, P&L and controls'
+          : `Paper snapshot · ${snapshot.as_of ?? 'Date unavailable'} · Positive signals count symbols with score × confidence above 0.05`}
+      </div>
       {/* Header stats */}
       <div className="flex items-center gap-3 flex-wrap">
         <div className="bg-slate-800/60 border border-slate-700/50 rounded-lg px-4 py-2.5 flex flex-col gap-0.5">
@@ -394,17 +387,13 @@ export function StrategyMonitorPage() {
         </div>
         <div className="bg-slate-800/60 border border-slate-700/50 rounded-lg px-4 py-2.5 flex flex-col gap-0.5">
           <span className="text-xs text-slate-500 uppercase tracking-wide">Total Daily P&L</span>
-          <span className={`font-mono text-lg font-semibold ${totalDailyPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
-            {totalDailyPnl >= 0 ? '+' : ''}${totalDailyPnl.toLocaleString()}
+          <span className="font-mono text-lg font-semibold">
+            <DailyPnl value={totalDailyPnl} />
           </span>
         </div>
         <div className="bg-slate-800/60 border border-slate-700/50 rounded-lg px-4 py-2.5 flex flex-col gap-0.5">
-          <span className="text-xs text-slate-500 uppercase tracking-wide">Open Positions</span>
-          <span className="font-mono text-lg font-semibold text-slate-100">{totalPositions}</span>
-        </div>
-        <div className="ml-auto flex items-center gap-2">
-          <span className={`inline-block w-2 h-2 rounded-full ${connected ? 'bg-emerald-500' : 'bg-slate-600'}`} />
-          <span className="text-xs text-slate-500 font-mono">{connected ? 'live' : 'connecting…'}</span>
+          <span className="text-xs text-slate-500 uppercase tracking-wide">Portfolio Positions</span>
+          <span className="font-mono text-lg font-semibold text-slate-100">{totalPositions ?? 'Unavailable'}</span>
         </div>
       </div>
 
@@ -417,7 +406,7 @@ export function StrategyMonitorPage() {
             <CategoryHeader category={cat} />
             <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
               {group.map((s) => (
-                <StrategyCard key={s.strategy_key} strategy={s} onToggle={handleToggle} />
+                <StrategyCard key={s.strategy_key} strategy={s} onToggle={simulated ? handleToggle : undefined} />
               ))}
             </div>
           </div>
@@ -425,7 +414,7 @@ export function StrategyMonitorPage() {
       })}
 
       {/* Regime timeline */}
-      <RegimeChart points={regimePoints} />
+      {simulated && <RegimeChart points={regimePoints} />}
 
       {/* Confirmation modal */}
       {pendingToggle && pendingStrategy && (

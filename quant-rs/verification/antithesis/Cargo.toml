@@ -1,0 +1,12 @@
+[package]
+name = "quant-antithesis"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Keep the SDK and its lockfile out of the trading workspace.
+[workspace]
+
+[dependencies]
+antithesis_sdk = { version = "=0.4.0", default-features = false, features = ["full"] }
+serde_json = "1"

@@ -18,12 +18,12 @@ data:
     {
       "id": null,
       "uid": "quant-paper-trading",
-      "title": "Quant Platform — Paper Trading ($1M Notional)",
-      "description": "Real-time P&L, drawdown (CRO thresholds), sector exposure, and daily trade log for the Alpaca paper trading account.",
+      "title": "Quant Platform — Paper Trading",
+      "description": "Paper NAV, daily change, positions and halts reflect the latest reconciled snapshot. Adapter, realized and unrealized P&L, sector and trade details require separate telemetry. Missing readings are unavailable.",
       "tags": ["quant", "paper-trading", "pnl", "risk", "alpaca"],
       "timezone": "browser",
       "schemaVersion": 38,
-      "version": 1,
+      "version": 3,
       "refresh": "30s",
       "time": { "from": "now-1d", "to": "now" },
       "panels": [
@@ -62,8 +62,8 @@ data:
         {
           "id": 2,
           "type": "stat",
-          "title": "Circuit Breaker",
-          "description": "Fires when DD > 8% or daily P&L < -3%.",
+          "title": "Recorded Halts",
+          "description": "The latest paper risk snapshot reports daily and drawdown halts separately. A daily halt lasts through the session. A drawdown halt requires manual reset. External shows the independent service breaker. Missing readings are unavailable.",
           "gridPos": { "x": 3, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -73,20 +73,69 @@ data:
           },
           "fieldConfig": {
             "defaults": {
+              "noValue": "N/A",
               "mappings": [
                 { "type": "value", "options": {
-                  "0": { "text": "ACTIVE", "color": "green" },
-                  "1": { "text": "TRIPPED", "color": "red" }
+                  "0": { "text": "NONE", "color": "blue" },
+                  "1": { "text": "HALTED", "color": "red" }
                 }}
               ],
-              "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }
+              "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }, { "color": "red", "value": 1 }] }
             }
           },
           "targets": [
             {
               "datasource": { "type": "prometheus", "uid": "prometheus" },
+              "refId": "A",
+              "expr": "quant_paper_daily_halted",
+              "legendFormat": "Daily",
+              "instant": true
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "prometheus" },
+              "refId": "B",
+              "expr": "quant_paper_drawdown_halted",
+              "legendFormat": "Drawdown",
+              "instant": true
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "prometheus" },
+              "refId": "C",
               "expr": "quant_circuit_breaker_tripped",
-              "legendFormat": "Trading",
+              "legendFormat": "External",
+              "instant": true
+            }
+          ]
+        },
+        {
+          "id": 22,
+          "type": "stat",
+          "title": "Risk Snapshot Age",
+          "description": "Time since the runner recorded the latest risk assessment. Yellow begins at 36 hours, including weekends. Check the market session separately. A newly recorded replay may use historical prices.",
+          "gridPos": { "x": 6, "y": 0, "w": 3, "h": 4 },
+          "options": {
+            "reduceOptions": { "calcs": ["lastNotNull"] },
+            "colorMode": "value",
+            "graphMode": "none",
+            "textMode": "value"
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "noValue": "N/A",
+              "thresholds": { "mode": "absolute", "steps": [
+                { "color": "red", "value": null },
+                { "color": "blue", "value": 0 },
+                { "color": "yellow", "value": 129600 }
+              ]}
+            }
+          },
+          "targets": [
+            {
+              "datasource": { "type": "prometheus", "uid": "prometheus" },
+              "refId": "A",
+              "expr": "time() - quant_paper_risk_updated_at_seconds",
+              "legendFormat": "Risk snapshot age",
               "instant": true
             }
           ]
@@ -95,7 +144,8 @@ data:
           "id": 3,
           "type": "stat",
           "title": "Portfolio Value",
-          "gridPos": { "x": 6, "y": 0, "w": 4, "h": 4 },
+          "description": "Cash and confirmed holdings at the last reconciled paper snapshot.",
+          "gridPos": { "x": 9, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
             "colorMode": "value",
@@ -122,8 +172,8 @@ data:
           "id": 4,
           "type": "stat",
           "title": "Daily P&L",
-          "description": "P&L for the current trading day. Alert fires below -3% of notional.",
-          "gridPos": { "x": 10, "y": 0, "w": 4, "h": 4 },
+          "description": "Change in NAV since the start of the last observed session, in USD.",
+          "gridPos": { "x": 12, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
             "colorMode": "background",
@@ -138,7 +188,6 @@ data:
                 "mode": "absolute",
                 "steps": [
                   { "color": "red", "value": null },
-                  { "color": "yellow", "value": -15000 },
                   { "color": "green", "value": 0 }
                 ]
               }
@@ -157,7 +206,7 @@ data:
           "id": 5,
           "type": "stat",
           "title": "Realized P&L (Inception)",
-          "gridPos": { "x": 14, "y": 0, "w": 4, "h": 4 },
+          "gridPos": { "x": 15, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
             "colorMode": "background",
@@ -191,6 +240,7 @@ data:
           "id": 6,
           "type": "stat",
           "title": "Open Positions",
+          "description": "Confirmed nonzero holdings at the last paper snapshot. Submitted orders may still be pending.",
           "gridPos": { "x": 18, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -216,7 +266,7 @@ data:
           "id": 7,
           "type": "gauge",
           "title": "Drawdown (CRO Thresholds)",
-          "description": "Yellow ≥10%, Orange ≥15%, Red ≥20%. Circuit breaker fires at 8%.",
+          "description": "Loss from peak NAV at the last risk check. The default halt starts at 8%. The additional risk bands start at 10%, 15% and 20%. Check Recorded Halts for persistent stops.",
           "gridPos": { "x": 21, "y": 0, "w": 3, "h": 4 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -231,7 +281,7 @@ data:
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
-                  { "color": "green", "value": null },
+                  { "color": "blue", "value": null },
                   { "color": "yellow", "value": 0.10 },
                   { "color": "orange", "value": 0.15 },
                   { "color": "red", "value": 0.20 }
@@ -306,7 +356,7 @@ data:
           "id": 9,
           "type": "timeseries",
           "title": "Drawdown History",
-          "description": "Drawdown over time with CRO threshold bands.",
+          "description": "Observed decline from peak NAV. The 10%, 15% and 20% bands track losses beyond the default 8% stop.",
           "gridPos": { "x": 16, "y": 4, "w": 8, "h": 8 },
           "options": {
             "tooltip": { "mode": "single" },
@@ -320,7 +370,7 @@ data:
               "thresholds": {
                 "mode": "absolute",
                 "steps": [
-                  { "color": "green", "value": null },
+                  { "color": "blue", "value": null },
                   { "color": "yellow", "value": 0.10 },
                   { "color": "orange", "value": 0.15 },
                   { "color": "red", "value": 0.20 }
@@ -411,7 +461,7 @@ data:
           "id": 12,
           "type": "timeseries",
           "title": "Daily P&L",
-          "description": "Daily P&L in dollars. Alert threshold at -$30,000 (-3% of $1M notional).",
+          "description": "Change from day-start NAV in USD at each observed paper snapshot. The daily loss alert uses a percentage of day-start NAV.",
           "gridPos": { "x": 0, "y": 20, "w": 12, "h": 7 },
           "options": {
             "tooltip": { "mode": "single" },
@@ -425,7 +475,6 @@ data:
                 "mode": "absolute",
                 "steps": [
                   { "color": "red", "value": null },
-                  { "color": "yellow", "value": -15000 },
                   { "color": "green", "value": 0 }
                 ]
               },
@@ -444,7 +493,7 @@ data:
           "id": 13,
           "type": "stat",
           "title": "Daily P&L %",
-          "description": "Daily P&L as % of $1M notional. Circuit breaker fires at -3%.",
+          "description": "Change divided by day-start NAV for the last observed session. The default loss alert fires at or below −3%. Check Recorded Halts for a persistent daily stop.",
           "gridPos": { "x": 12, "y": 20, "w": 4, "h": 7 },
           "options": {
             "reduceOptions": { "calcs": ["lastNotNull"] },

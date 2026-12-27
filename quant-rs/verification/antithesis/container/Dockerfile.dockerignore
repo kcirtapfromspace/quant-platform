@@ -1,0 +1,15 @@
+# Only files required by the two locked builds can enter the context.
+**
+!Cargo.toml
+!Cargo.lock
+!quant-*/Cargo.toml
+!quant-*/src/**/*.rs
+!quant-*/benches/**/*.rs
+!verification/orders/recovery.tsv
+!verification/antithesis/Cargo.toml
+!verification/antithesis/Cargo.lock
+!verification/antithesis/build.py
+!verification/antithesis/src/**/*.rs
+!verification/antithesis/container/docker-compose.yaml
+!verification/antithesis/container/coverage.toml
+!verification/antithesis/container/singleton_driver_recovery.sh

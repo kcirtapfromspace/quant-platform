@@ -2,6 +2,12 @@
 
 Quantitative trading platform — data ingestion, signal processing, risk engine, portfolio construction, OMS, and backtesting.
 
+## Current Rust workflow
+
+The active workspace is in [quant-rs](quant-rs/). Start with the [paper trading guide](quant-rs/verification/PAPER.md) to run the CLI on a local book, or the [paired allocation study](quant-rs/verification/study/README.md) to compare portfolios after costs. The historical Python instructions below describe the older stack.
+
+From `quant-rs`, run `cargo test --workspace --locked` for the Rust suite. The [verification guide](quant-rs/verification/README.md) maps Kani and Verus proofs to the code they cover and explains how to rerun the TLA+ models and [offline crash campaign](quant-rs/verification/antithesis/README.md). Risk parity remains the default while we evaluate the [alternative allocator](quant-rs/verification/study/README.md).
+
 ## Architecture
 
 ```
@@ -40,7 +46,7 @@ Infrastructure:
 | Tool | Minimum version | Install |
 |------|----------------|---------|
 | Python | 3.10 | [python.org](https://python.org) |
-| Rust | 1.78 | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` |
+| Rust | 1.93.1 | [Pinned toolchain](quant-rs/rust-toolchain.toml) via [Rustup](https://rustup.rs/) |
 | maturin | latest | `pip install maturin` |
 | uv | latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | Docker + Compose | Docker 24 | [docker.com](https://docker.com) |
@@ -178,14 +184,16 @@ docker compose up -d
 ## CI/CD
 
 The repository lives on [Nerudo](https://nerudo.dev/kcirtapfromspace/quant-platform). GitHub
-is a read-only mirror: `main` is copied there after each landing. Push a branch to Nerudo to
-open a pull request; it lands once these pass:
+receives a read-only copy of `main` after each landing. Pushing a branch to Nerudo opens a pull
+request. The workflow in this checkout defines two required jobs.
 
-1. **Rust**: `cargo fmt --check`, `cargo clippy` and `cargo test`
-2. **Web**: builds of the trading frontend and the dashboard
+1. **Rust** runs formatting, Clippy, workspace tests and the [verification suite](quant-rs/verification/README.md).
+2. **Web** builds the trading frontend and the dashboard.
 
-After a landing, the images are built and pushed to the cluster's registry. See `nerudo.toml`
-and `.nerudo/workflows/`.
+The proof step requires the `checks` target of the [ARM64 runner image](.nerudo/ci/Dockerfile).
+An owner must update the runner digest. Changes to the workflow or its image require a
+maintainer passkey. After landing, the deploy job publishes images to the cluster's registry.
+See [the landing rules](nerudo.toml) and [the CI workflow](.nerudo/workflows/ci.yml).
 
 ---
 

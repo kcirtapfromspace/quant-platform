@@ -12,7 +12,13 @@ const columns: Column<Order>[] = [
   { label: 'Placed', value: (o) => o.createdAt, show: (o) => moment(o.createdAt) },
   { label: 'Stock', value: (o) => o.symbol, show: (o) => <StockLink symbol={o.symbol} /> },
   { label: 'Side', value: (o) => o.side, show: (o) => sentence(o.side) },
-  { label: 'Shares', numeric: true, value: (o) => o.quantity, show: (o) => count(o.quantity) },
+  { label: 'Ordered', numeric: true, value: (o) => o.quantity, show: (o) => count(o.quantity) },
+  {
+    label: 'Filled',
+    numeric: true,
+    value: (o) => o.filledQuantity,
+    show: (o) => count(o.filledQuantity),
+  },
   { label: 'Type', value: (o) => o.type, show: (o) => sentence(o.type) },
   {
     label: 'Limit',
@@ -21,10 +27,15 @@ const columns: Column<Order>[] = [
     show: (o) => optionalMoney(o.limitPrice),
   },
   {
-    label: 'Filled at',
+    label: 'Avg. fill price',
     numeric: true,
     value: (o) => o.fillPrice,
     show: (o) => optionalMoney(o.fillPrice),
+  },
+  {
+    label: 'Last fill',
+    value: (o) => o.filledAt,
+    show: (o) => (o.filledAt === null ? '–' : moment(o.filledAt)),
   },
   { label: 'Status', value: (o) => o.status, show: (o) => sentence(o.status) },
 ];

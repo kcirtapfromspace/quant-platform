@@ -1,16 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { createChart, IChartApi, ISeriesApi, Time } from 'lightweight-charts';
 
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-interface RiskSnapshot {
-  var95: number;             // VaR 95% as fraction of portfolio (e.g. 0.023)
-  var99: number;             // VaR 99%
-  drawdown: number;          // Current drawdown fraction (positive value)
-  maxDrawdown: number;       // Max historical drawdown fraction
-  circuitBreakerArmed: boolean;
-  positionLimitUtilization: Array<{ symbol: string; utilization: number }>;
-}
+import { useMonitorSnapshot } from '../hooks/useMonitorSnapshot';
+import type { RiskSnapshot } from '../types';
 
 interface StressScenario {
   name: string;
@@ -20,23 +12,6 @@ interface StressScenario {
 }
 
 // ── Mock data ─────────────────────────────────────────────────────────────────
-
-const MOCK_RISK: RiskSnapshot = {
-  var95: 0.0187,
-  var99: 0.0312,
-  drawdown: 0.0423,
-  maxDrawdown: 0.1128,
-  circuitBreakerArmed: false,
-  positionLimitUtilization: [
-    { symbol: 'AAPL', utilization: 0.72 },
-    { symbol: 'NVDA', utilization: 0.88 },
-    { symbol: 'MSFT', utilization: 0.51 },
-    { symbol: 'GOOGL', utilization: 0.64 },
-    { symbol: 'TSLA', utilization: 0.93 },
-    { symbol: 'JPM', utilization: 0.38 },
-    { symbol: 'META', utilization: 0.47 },
-  ],
-};
 
 const STRESS_SCENARIOS: StressScenario[] = [
   { name: '2008 Financial Crisis', year: '2008', estimatedPnl: -184_200, pnlPct: -0.1842 },
@@ -128,7 +103,7 @@ function CircularGauge({ value, max, label, sublabel, dangerThreshold = 0.8 }: G
           {(value * 100).toFixed(2)}%
         </text>
         <text x={cx} y={cy + 12} textAnchor="middle" fontSize={9} fill="#64748b" fontFamily="ui-monospace, monospace">
-          of ${(max * 100).toFixed(0)}% lim
+          of {(max * 100).toFixed(0)}% limit
         </text>
       </svg>
       <div className="text-center">
@@ -166,10 +141,10 @@ function CircuitBreakerIndicator({ armed }: { armed: boolean }) {
       </div>
       <div className="text-center">
         <div className={`text-sm font-semibold ${armed ? 'text-red-400' : 'text-emerald-400'}`}>
-          {armed ? 'CIRCUIT BREAKER ARMED' : 'CIRCUIT SAFE'}
+          {armed ? 'SIMULATED HALT' : 'SIMULATED BREAKER OFF'}
         </div>
         <div className="text-xs text-slate-500 mt-0.5">
-          {armed ? 'Trading halted — manual override required' : 'All systems nominal'}
+          {armed ? 'Sample halt' : 'Sample status'}
         </div>
       </div>
     </div>
@@ -307,7 +282,7 @@ function PositionLimits({ positions }: { positions: Array<{ symbol: string; util
   return (
     <div className="bg-slate-800/60 rounded-lg border border-slate-700/50 overflow-hidden">
       <div className="px-4 py-2.5 border-b border-slate-700/50">
-        <span className="text-sm font-semibold text-slate-300">Position Limit Utilization</span>
+        <span className="text-sm font-semibold text-slate-300">Position size vs. 5% of portfolio value</span>
       </div>
       <div className="p-4 space-y-2.5">
         {positions.map((p) => {
@@ -437,14 +412,32 @@ function StressTable({ scenarios }: { scenarios: StressScenario[] }) {
 // ── Main page ─────────────────────────────────────────────────────────────────
 
 export function RiskDashboardPage() {
-  const [risk] = useState<RiskSnapshot>(MOCK_RISK);
-  const [drawdownData] = useState(() => buildDrawdownTimeline());
+  const risk = useMonitorSnapshot<RiskSnapshot>('/api/risk/snapshot');
+  if (risk === undefined) return <p className="p-4 text-slate-300">Loading risk snapshot…</p>;
+  return <RiskMonitor risk={risk} />;
+}
 
+export function RiskMonitor({ risk }: { risk: RiskSnapshot | null }) {
+  const [drawdownData] = useState(() => risk?.source === 'simulation' ? buildDrawdownTimeline() : []);
+  if (risk?.source !== 'simulation') {
+    return (
+      <div className="flex flex-col gap-4 p-4 overflow-y-auto">
+        <p className="text-amber-300">
+          VaR, drawdown and circuit breaker status are unavailable.
+        </p>
+        {risk?.source === 'paper' && risk.positionLimitUtilization?.length ? (
+          <>
+            <p className="text-slate-300">Paper account · Top positions relative to a 5% reference weight</p>
+            <PositionLimits positions={risk.positionLimitUtilization} />
+          </>
+        ) : <p className="text-slate-400">No verified position snapshot.</p>}
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col gap-4 p-4 min-h-0 overflow-y-auto">
-      {/* Mock data banner */}
-      <div className="text-xs text-slate-600 bg-slate-800/60 border border-slate-700/50 rounded px-3 py-1.5 font-mono self-start">
-        mock data · wiring blocked on QUA-22 (CIO) and QUA-36 (CRO)
+      <div className="font-semibold text-amber-300">
+        SIMULATION · All risk metrics, positions, charts and scenarios are sample data.
       </div>
 
       {/* Top row: VaR gauges + circuit breaker + drawdown bar */}

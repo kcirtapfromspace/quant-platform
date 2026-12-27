@@ -8,6 +8,12 @@ description = "Quant Infrastructure CLI — replaces quant-ingest and quant-run 
 name = "quant"
 path = "src/main.rs"
 
+[features]
+antithesis-coverage = ["dep:antithesis-instrumentation"]
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+antithesis-instrumentation = { version = "=0.1.1", optional = true }
+
 [dependencies]
 quant-api = { path = "../quant-api" }
 quant-data = { path = "../quant-data" }
@@ -19,6 +25,7 @@ quant-signals = { path = "../quant-signals" }
 quant-backtest = { path = "../quant-backtest" }
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 serde = { version = "1", features = ["derive"] }
@@ -27,4 +34,6 @@ anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [dev-dependencies]
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
 tempfile = "3"

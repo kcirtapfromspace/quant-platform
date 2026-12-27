@@ -5,9 +5,10 @@ import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
+import { TradingStatus } from '../components/TradingStatus';
 import { accountQuery } from '../lib/account';
-import { day, money, share, whole } from '../lib/format';
-import { signalsQuery, type Signal } from '../lib/queries';
+import { day, money, rsi, share } from '../lib/format';
+import { latestSignalDay, signalDay, signalsQuery, type Signal } from '../lib/queries';
 
 const scoreColumn = (label: string, value: (signal: Signal) => number): Column<Signal> => ({
   label,
@@ -22,7 +23,15 @@ const columns: Column<Signal>[] = [
   scoreColumn('Momentum', (s) => s.momentum_score),
   scoreColumn('Mean reversion', (s) => s.mean_reversion_score),
   scoreColumn('Trend', (s) => s.trend_score),
-  { label: 'RSI', numeric: true, value: (s) => s.rsi, show: (s) => whole(s.rsi) },
+  { label: 'RSI', numeric: true, value: (s) => s.rsi, show: (s) => rsi(s.rsi) },
+  {
+    label: 'As of',
+    value: signalDay,
+    show: (s) => {
+      const date = signalDay(s);
+      return date ? day(date) : 'Unknown';
+    },
+  },
 ];
 
 export default function Signals() {
@@ -32,6 +41,7 @@ export default function Signals() {
       <h1>Signals & risk</h1>
       <section>
         <h2>Risk</h2>
+        <TradingStatus />
         <Section loading="Loading risk…">
           <RiskFigures />
         </Section>
@@ -82,18 +92,18 @@ function RiskFigures() {
 
 function SignalTable() {
   const { data: signals } = useSuspenseQuery(signalsQuery);
-  const newest = signals.reduce((date, signal) => {
-    return signal.date && signal.date > date ? signal.date : date;
-  }, '');
+  const newest = latestSignalDay(signals);
   if (signals.length === 0) {
     return <p>A stock needs about a year of prices before it gets a signal.</p>;
   }
   return (
     <>
       <p className="muted">
-        {newest && `Calculated from the prices to ${day(newest)}. `}
-        Scores run from −1, sell, to +1, buy. Combined weighs the three others by how sure each one
-        is.
+        {newest && signals.every((s) => signalDay(s) === newest)
+          ? `Calculated from the prices to ${day(newest)}. `
+          : 'Each row shows its own observation date. '}
+        Default model scores range from −1 to +1. The combined score weights each signal by strength
+        and confidence. Actual holdings appear on the overview.
       </p>
       <DataTable
         caption="Signals for each stock"

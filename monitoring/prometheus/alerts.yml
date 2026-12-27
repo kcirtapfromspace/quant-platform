@@ -155,32 +155,33 @@ groups:
             CRO red threshold (20%) breached. Trading should halt and positions reviewed immediately.
 
       - alert: PaperCircuitBreakerDrawdown
-        expr: quant_paper_drawdown_current >= 0.08
+        # Preserve the observed loss alarm even if the latch series is unavailable.
+        expr: (quant_paper_drawdown_current >= 0.08) or (quant_paper_drawdown_halted == 1)
         for: 1m
         labels:
           severity: critical
           team: risk
           env: paper
         annotations:
-          summary: "Paper trading drawdown circuit breaker threshold reached (8%)"
+          summary: "Paper drawdown reached 8% or the drawdown halt remains latched"
           description: >
-            Paper portfolio drawdown is {{ $value | humanizePercentage }}.
-            The circuit breaker threshold (8%) has been reached — new order submissions
-            should be blocked automatically. Investigate portfolio losses.
+            The last paper risk snapshot shows a decline of at least 8% from peak NAV
+            or a persisted drawdown halt. Review the snapshot timestamp and the OMS
+            before resuming. A recovery in NAV does not reset this halt.
 
       - alert: PaperDailyPnLHalt
-        expr: quant_paper_daily_pnl_pct <= -0.03
+        expr: (quant_paper_daily_pnl_pct <= -0.03) or (quant_paper_daily_halted == 1)
         for: 1m
         labels:
           severity: critical
           team: risk
           env: paper
         annotations:
-          summary: "Paper trading daily P&L circuit breaker triggered (-3% of notional)"
+          summary: "Paper daily loss reached 3% or the session halt remains latched"
           description: >
-            Daily P&L is {{ $value | humanizePercentage }} of notional.
-            The -3% daily loss circuit breaker has been triggered.
-            All new order submissions should be blocked for the remainder of the session.
+            The last paper risk snapshot shows a loss of at least 3% of day-start NAV
+            or a persisted daily halt. Check the snapshot timestamp and session.
+            A daily halt blocks new orders for the rest of that session.
 
       - alert: PaperAdapterDisconnected
         expr: quant_paper_adapter_connected == 0

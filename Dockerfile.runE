@@ -8,11 +8,13 @@
 #     -e ALPACA_API_KEY=... -e ALPACA_SECRET_KEY=... -e ALPACA_PAPER=true \
 #     quant-run-e:latest \
 #     run loop --db /data/market.duckdb --oms-db /data/quant_oms.db --schedule 16:05
-FROM rust:1.78 AS builder
+FROM rust:1.93.1-bookworm AS builder
+RUN apt-get update && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY quant-rs/ quant-rs/
 WORKDIR /app/quant-rs
-RUN cargo build --release --bin quant
+RUN cargo build --release --locked --bin quant
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

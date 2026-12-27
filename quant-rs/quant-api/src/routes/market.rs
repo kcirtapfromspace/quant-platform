@@ -87,7 +87,9 @@ pub async fn get_history(
 
     let bars = tokio::task::spawn_blocking(move || {
         let store = quant_data::MarketDataStore::open_read_only(&db_path)?;
-        let end = Local::now().date_naive();
+        // Match the quote and diagnostic date on historical snapshots.
+        let today = Local::now().date_naive();
+        let end = store.latest_date(&symbol)?.unwrap_or(today).min(today);
         let days = range_days(&range);
         let start = end - chrono::Duration::days(days);
         let records = store.query(&symbol.to_uppercase(), start, end)?;
@@ -121,7 +123,9 @@ pub async fn get_ohlcv(
 
     let bars = tokio::task::spawn_blocking(move || {
         let store = quant_data::MarketDataStore::open_read_only(&db_path)?;
-        let end = Local::now().date_naive();
+        // Match the quote and diagnostic date on historical snapshots.
+        let today = Local::now().date_naive();
+        let end = store.latest_date(&symbol)?.unwrap_or(today).min(today);
         let days = interval_days(&interval);
         let start = end - chrono::Duration::days(days);
         let records = store.query(&symbol.to_uppercase(), start, end)?;

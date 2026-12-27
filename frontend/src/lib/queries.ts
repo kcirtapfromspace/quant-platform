@@ -43,16 +43,33 @@ export interface Bar {
   volume: number | null;
 }
 
-/** Scores run from -1 (sell) to 1 (buy). */
+/** Directional scores from the default model, independent of any orders. */
 export interface Signal {
   symbol: string;
   date?: string;
+  as_of?: string;
   momentum_score: number;
   mean_reversion_score: number;
   trend_score: number;
   combined_target: number;
   /** Relative strength index, 0 to 100. */
-  rsi: number;
+  rsi: number | null;
+}
+
+export const signalDay = (signal: Signal) => signal.as_of ?? signal.date ?? null;
+
+export const latestSignalDay = (signals: Signal[]) =>
+  signals.reduce((latest, signal) => {
+    const date = signalDay(signal);
+    return date && date > latest ? date : latest;
+  }, '');
+
+/** The order program's own record. The halt can still be set when its measurements are old. */
+export interface RiskSnapshot {
+  circuitBreakerArmed: boolean | null;
+  haltReason: 'daily' | 'drawdown' | null;
+  marketSession: string | null;
+  dataStatus: 'available' | 'partial' | 'unavailable' | 'invalid' | 'stale';
 }
 
 export const quotesQuery = queryOptions({
@@ -71,6 +88,14 @@ export const livePricesQuery = queryOptions({
 export const signalsQuery = queryOptions({
   queryKey: ['signals'],
   queryFn: () => apiGet<Signal[]>('/signals'),
+});
+
+export const riskSnapshotQuery = queryOptions({
+  queryKey: ['risk', 'snapshot'],
+  queryFn: () => apiGet<RiskSnapshot>('/risk/snapshot'),
+  // A halt can come at any time, independently of the daily prices.
+  staleTime: 30_000,
+  refetchInterval: 60_000,
 });
 
 /** Five years at once: the chart then changes its range without another request. */

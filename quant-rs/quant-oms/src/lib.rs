@@ -7,15 +7,17 @@
 //!
 //! No Python dependency — usable from any Rust context or via PyO3 bindings.
 
+pub mod accounting;
 pub mod alpaca;
 pub mod broker;
 pub mod error;
 pub mod models;
+mod settlement;
 pub mod store;
 pub mod system;
 
-pub use alpaca::AlpacaBrokerAdapter;
-pub use broker::{AccountInfo, Broker, BrokerError, BrokerPosition};
+pub use alpaca::{buy_limit_price, AlpacaBrokerAdapter};
+pub use broker::{AccountInfo, Broker, BrokerError, BrokerOrder, BrokerPosition};
 pub use error::{OmsError, OmsResult};
 pub use models::{Fill, Order, OrderSide, OrderStatus, OrderType, Position, TimeInForce};
 pub use store::SqliteStateStore;

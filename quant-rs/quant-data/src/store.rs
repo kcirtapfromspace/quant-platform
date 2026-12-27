@@ -6,9 +6,8 @@ use duckdb::{params, AccessMode, Config, Connection};
 use crate::error::DataError;
 use crate::models::{LatestBar, OhlcvRecord};
 
-// Store dates as VARCHAR (ISO 8601) to avoid DuckDB Rust binding Date32 issues.
-// Range queries on VARCHAR ISO dates work correctly because the format is
-// lexicographically ordered.
+// New stores use ISO text. Historical research snapshots use native DATE.
+// Compare as dates and return ISO text so both schemas use the same decoder.
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS ohlcv (
     symbol    VARCHAR NOT NULL,
@@ -47,8 +46,8 @@ impl MarketDataStore {
     }
 
     /// Open an existing DuckDB database in read-only mode.
-    /// Multiple read-only connections can coexist with a single read-write writer.
-    /// Used by `quant run loop` and `quant-api` to avoid lock conflicts with ingest jobs.
+    /// Readers reopen at each cycle or request. Refresh writes a separate
+    /// file and atomically replaces the snapshot after validating it.
     pub fn open_read_only(db_path: impl AsRef<Path>) -> Result<Self, DataError> {
         let config = Config::default()
             .access_mode(AccessMode::ReadOnly)
@@ -108,9 +107,9 @@ impl MarketDataStore {
     /// Every bar in the store, by symbol and then by date.
     pub fn all_bars(&self) -> Result<Vec<OhlcvRecord>, DataError> {
         let mut stmt = self.conn.prepare(
-            "SELECT symbol, date, open, high, low, close, volume, adj_close
+            "SELECT symbol, CAST(CAST(date AS DATE) AS VARCHAR), open, high, low, close, volume, adj_close
              FROM ohlcv
-             ORDER BY symbol, date",
+             ORDER BY symbol, CAST(date AS DATE)",
         )?;
         let rows = stmt.query_map([], row_to_record)?;
         rows.map(|r| r.map_err(DataError::DuckDb)).collect()
@@ -124,10 +123,10 @@ impl MarketDataStore {
         end: NaiveDate,
     ) -> Result<Vec<OhlcvRecord>, DataError> {
         let mut stmt = self.conn.prepare(
-            "SELECT symbol, date, open, high, low, close, volume, adj_close
+            "SELECT symbol, CAST(CAST(date AS DATE) AS VARCHAR), open, high, low, close, volume, adj_close
              FROM ohlcv
-             WHERE symbol = ? AND date >= ? AND date <= ?
-             ORDER BY date",
+             WHERE symbol = ? AND CAST(date AS DATE) BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+             ORDER BY CAST(date AS DATE)",
         )?;
         let rows = stmt.query_map(
             params![
@@ -143,30 +142,26 @@ impl MarketDataStore {
 
     /// Return the most recent date stored for `symbol`, or `None`.
     pub fn latest_date(&self, symbol: &str) -> Result<Option<NaiveDate>, DataError> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT MAX(date) FROM ohlcv WHERE symbol = ?")?;
-        let date_str: Option<String> = stmt
-            .query_row(params![symbol.to_uppercase()], |row| row.get(0))
-            .unwrap_or(None);
-        match date_str {
-            None => Ok(None),
-            Some(s) => {
-                let d = NaiveDate::parse_from_str(&s, "%Y-%m-%d")
-                    .map_err(|e| DataError::Parse(e.to_string()))?;
-                Ok(Some(d))
-            }
-        }
+        let date: Option<String> = self.conn.query_row(
+            "SELECT CAST(MAX(CAST(date AS DATE)) AS VARCHAR) FROM ohlcv WHERE symbol = ?",
+            params![symbol.to_uppercase()],
+            |row| row.get(0),
+        )?;
+        date.map(|value| {
+            NaiveDate::parse_from_str(&value, "%Y-%m-%d")
+                .map_err(|e| DataError::Parse(e.to_string()))
+        })
+        .transpose()
     }
 
     /// The newest bar of every symbol with the close before it, in one query.
     pub fn latest_bars(&self) -> Result<Vec<LatestBar>, DataError> {
         let mut stmt = self.conn.prepare(
-            "SELECT symbol, date, open, high, low, close, volume, adj_close, previous_close
+            "SELECT symbol, CAST(CAST(date AS DATE) AS VARCHAR), open, high, low, close, volume, adj_close, previous_close
              FROM (
                  SELECT *,
-                        LAG(adj_close) OVER (PARTITION BY symbol ORDER BY date) AS previous_close,
-                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS age
+                        LAG(adj_close) OVER (PARTITION BY symbol ORDER BY CAST(date AS DATE)) AS previous_close,
+                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY CAST(date AS DATE) DESC) AS age
                  FROM ohlcv
              )
              WHERE age = 1
@@ -185,20 +180,25 @@ impl MarketDataStore {
     /// store, by symbol and then by date. It counts from the data and not from today, so it
     /// also answers when nothing has been imported for a while.
     pub fn recent_bars(&self, days: i64) -> Result<Vec<OhlcvRecord>, DataError> {
-        let newest: Option<String> =
-            self.conn
-                .query_row("SELECT MAX(date) FROM ohlcv", [], |row| row.get(0))?;
+        let newest: Option<String> = self.conn.query_row(
+            "SELECT CAST(MAX(CAST(date AS DATE)) AS VARCHAR) FROM ohlcv",
+            [],
+            |row| row.get(0),
+        )?;
         let Some(newest) = newest else {
             return Ok(Vec::new());
         };
         let newest = NaiveDate::parse_from_str(&newest, "%Y-%m-%d")
             .map_err(|e| DataError::Parse(e.to_string()))?;
-        let start = newest - chrono::Duration::days(days);
+        let start = chrono::Duration::try_days(days)
+            .filter(|d| *d >= chrono::Duration::zero())
+            .and_then(|d| newest.checked_sub_signed(d))
+            .ok_or_else(|| DataError::Parse("invalid history range".into()))?;
         let mut stmt = self.conn.prepare(
-            "SELECT symbol, date, open, high, low, close, volume, adj_close
+            "SELECT symbol, CAST(CAST(date AS DATE) AS VARCHAR), open, high, low, close, volume, adj_close
              FROM ohlcv
-             WHERE date >= ?
-             ORDER BY symbol, date",
+             WHERE CAST(date AS DATE) >= CAST(? AS DATE)
+             ORDER BY symbol, CAST(date AS DATE)",
         )?;
         let rows = stmt.query_map(params![start.format("%Y-%m-%d").to_string()], row_to_record)?;
         rows.map(|r| r.map_err(DataError::DuckDb)).collect()
@@ -258,10 +258,9 @@ fn row_to_record(row: &duckdb::Row<'_>) -> Result<OhlcvRecord, duckdb::Error> {
     let volume: f64 = row.get(6)?;
     let adj_close: f64 = row.get(7)?;
 
-    // Parse date outside of the closure to avoid Error type mismatch.
-    // We'll handle the parse error in the caller.
-    let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d")
-        .unwrap_or_else(|_| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+    let date = NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").map_err(|e| {
+        duckdb::Error::FromSqlConversionFailure(1, duckdb::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(OhlcvRecord {
         symbol,
@@ -313,6 +312,52 @@ mod tests {
             .unwrap();
         assert_eq!(aapl.len(), 2);
         assert_eq!(aapl[0].close, 103.0);
+    }
+
+    #[test]
+    fn native_date_snapshot_and_text_store_give_identical_bounded_queries() {
+        let store = MarketDataStore::open(":memory:").unwrap();
+        let dates = [nd(2020, 2, 28), nd(2020, 2, 29), nd(2020, 3, 2)];
+        store
+            .upsert(&dates.map(|date| sample_record("AAA", date)))
+            .unwrap();
+        let check = || {
+            let rows = store.query("aaa", dates[1], dates[2]).unwrap();
+            assert_eq!(rows.iter().map(|r| r.date).collect::<Vec<_>>(), &dates[1..]);
+            assert_eq!(store.latest_date("aaa").unwrap(), Some(dates[2]));
+            assert_eq!(store.latest_date("missing").unwrap(), None);
+            let all = store.all_bars().unwrap();
+            assert_eq!(all.iter().map(|r| r.date).collect::<Vec<_>>(), dates);
+            let latest = store.latest_bars().unwrap();
+            assert_eq!(latest[0].bar.date, dates[2]);
+            assert_eq!(latest[0].previous_close, Some(103.));
+            let recent = store.recent_bars(2).unwrap();
+            assert_eq!(
+                recent.iter().map(|r| r.date).collect::<Vec<_>>(),
+                &dates[1..]
+            );
+            assert!(store.recent_bars(i64::MAX).is_err());
+            assert!(store.recent_bars(-1).is_err());
+        };
+        check();
+        store.conn.execute_batch(
+            "CREATE TABLE historical AS SELECT * REPLACE(CAST(date AS DATE) AS date) FROM ohlcv;
+             DROP TABLE ohlcv; ALTER TABLE historical RENAME TO ohlcv;"
+        ).unwrap();
+        check();
+    }
+
+    #[test]
+    fn malformed_date_is_an_error_not_a_fabricated_bar_or_empty_history() {
+        let store = MarketDataStore::open(":memory:").unwrap();
+        store
+            .conn
+            .execute_batch("INSERT INTO ohlcv VALUES ('AAA', '2024-02-31', 1, 1, 1, 1, 1, 1);")
+            .unwrap();
+        assert!(store
+            .query("AAA", nd(2024, 1, 1), nd(2024, 12, 31))
+            .is_err());
+        assert!(store.latest_date("AAA").is_err());
     }
 
     #[test]

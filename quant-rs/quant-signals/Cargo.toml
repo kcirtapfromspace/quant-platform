@@ -8,6 +8,8 @@ description = "Pure-Rust signal framework: momentum, mean-reversion, trend-follo
 crate-type = ["rlib"]
 
 [dependencies]
+quant-features = { path = "../quant-features" }
+quant-portfolio = { path = "../quant-portfolio" }
 quant-bayes = { path = "../quant-bayes" }
 
 [dev-dependencies]
@@ -16,3 +18,6 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [[bench]]
 name = "signal_kernels"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

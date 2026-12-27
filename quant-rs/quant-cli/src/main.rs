@@ -16,6 +16,16 @@
 //! quant serve         --db <path> [--oms-db ./quant_oms.db] [--port 8080]
 //! ```
 
+// Link the LLVM coverage hooks only into the recovery workload's libtest binary.
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "antithesis-coverage"
+))]
+use antithesis_instrumentation as _;
+
+mod allocation;
 mod cmd_backtest;
 mod cmd_benchmark;
 mod cmd_ingest;
@@ -69,7 +79,7 @@ pub enum BenchmarkSuite {
     /// QUA-92: Vol regime sleeve — PF gap closure attempt (5-sleeve ensemble).
     Qua92(cmd_benchmark::BenchmarkQua92Args),
     /// QUA-122: Real-data expanding walk-forward backtest for CRO gate validation.
-    RealWf(cmd_wf::WfArgs),
+    RealWf(Box<cmd_wf::WfArgs>),
 }
 
 #[derive(Subcommand)]
@@ -118,7 +128,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Benchmark { suite } => match suite {
             BenchmarkSuite::Qua68(args) => cmd_benchmark::run_benchmark_qua68(args),
             BenchmarkSuite::Qua92(args) => cmd_benchmark::run_benchmark_qua92(args),
-            BenchmarkSuite::RealWf(args) => cmd_wf::run_wf(args),
+            BenchmarkSuite::RealWf(args) => cmd_wf::run_wf(*args),
         },
         Commands::Serve(args) => cmd_serve::run_serve(args),
         Commands::Wf(args) => cmd_wf::run_wf(args),

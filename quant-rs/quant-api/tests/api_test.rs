@@ -144,6 +144,7 @@ fn seed_oms_data(path: &std::path::Path) {
     position.avg_cost = 180.0;
     position.market_price = 183.1;
     store.save_position(&position).unwrap();
+    store.save_metadata("cash", "0").unwrap();
 }
 
 async fn json_response(
@@ -185,10 +186,13 @@ fn assert_order_shape(order: &Value) {
     assert_eq!(order["type"], "limit");
     assert_eq!(order["status"], "filled");
     assert_eq!(order["quantity"], 25.0);
+    assert_eq!(order["filledQuantity"], 25.0);
     assert_eq!(order["limitPrice"], 182.5);
     assert_eq!(order["fillPrice"], 183.1);
     assert!(order["createdAt"].as_i64().is_some());
-    assert!(order["filledAt"].as_i64().is_some());
+    // This reconciled aggregate has no execution records.
+    assert_eq!(order.get("filledAt"), Some(&Value::Null));
+    assert_eq!(order.get("commission"), Some(&Value::Null));
 }
 
 #[tokio::test]
@@ -202,7 +206,8 @@ async fn health_returns_public_status_payload() {
     assert!(json["version"].as_str().is_some());
 }
 
-const PROTECTED: [&str; 13] = [
+const PROTECTED: [&str; 14] = [
+    "/metrics",
     "/api/v1/portfolio",
     "/api/v1/portfolio/history",
     "/api/v1/orders",
@@ -428,4 +433,165 @@ async fn ohlcv_and_watchlist_routes_match_frontend_contract() {
     assert!(bars[0]["time"].as_i64().is_some());
     assert!(bars[0]["open"].as_f64().is_some());
     assert!(bars[0]["close"].as_f64().is_some());
+}
+
+#[tokio::test]
+async fn risk_and_portfolio_use_the_same_nav_and_persisted_halt() {
+    let fixture = TestFixture::seeded();
+    let store = SqliteStateStore::new(fixture.state.oms_db_path.as_ref().unwrap()).unwrap();
+    store
+        .save_metadata_batch(&[
+            ("cash", "5422.5".into()),
+            ("risk_session", Utc::now().date_naive().to_string()),
+            ("risk_capital_budget", "10000".into()),
+            ("risk_peak_nav", "11000".into()),
+            ("risk_last_nav", "10000".into()),
+            ("risk_day_start_nav", "10500".into()),
+            ("risk_halted", "daily".into()),
+            ("risk_max_drawdown", "0.11".into()),
+            ("risk_max_drawdown_limit", "0.12".into()),
+            ("risk_daily_halt_limit", "-0.03".into()),
+            ("risk_updated_at", Utc::now().to_rfc3339()),
+        ])
+        .unwrap();
+    let get = |uri| json_response(fixture.state.clone(), uri, Some(API_KEY));
+    let (_, a) = get("/api/v1/portfolio").await;
+    assert_eq!(a["cash"], 5422.5);
+    assert_eq!(a["portfolio_value"], 10000.0);
+    assert_eq!(a["positions"][0]["weight"], 0.45775);
+    let (_, b) = get("/api/v1/risk").await;
+    assert_eq!(b["max_drawdown"], 0.11);
+    assert_eq!(b["net_exposure_pct"], 0.45775);
+    assert_eq!(b["gross_exposure_pct"], 0.45775);
+    assert_eq!(b["portfolio_value"], a["portfolio_value"]);
+    let (_, c) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(c["source"], "oms");
+    assert_eq!(c["dataStatus"], "available");
+    assert_eq!(c["drawdownLimit"], 0.12);
+    assert_eq!(c["dailyHaltLimit"], -0.03);
+    assert!((c["drawdown"].as_f64().unwrap() - 1000.0 / 11000.0).abs() < 1e-12);
+    assert_eq!(c["haltReason"], "daily");
+    assert_eq!(c["circuitBreakerArmed"], true);
+    assert_eq!(c["var95"], Value::Null);
+    assert_eq!(c["var99"], Value::Null);
+    assert_eq!(c["positionLimitUtilization"][0]["utilization"], 4.5775);
+    store.save_metadata("risk_halted", "none").unwrap();
+    let (_, bad) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(bad["circuitBreakerArmed"], Value::Null);
+    assert_eq!(bad["dataStatus"], "invalid");
+    store.save_metadata("risk_day_start_nav", "10000").unwrap();
+    let (_, fresh) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(fresh["circuitBreakerArmed"], false);
+    assert_eq!(fresh["dailyReturn"], 0.0);
+    store.save_metadata("risk_capital_budget", "5000").unwrap();
+    let (_, limited) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(limited["positionLimitUtilization"][0]["utilization"], 9.155);
+    // Newly generated files for an old simulated session must not look current.
+    store.save_metadata("risk_session", "2020-01-02").unwrap();
+    let (_, historical) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(historical["dataStatus"], "stale");
+    assert_eq!(historical["circuitBreakerArmed"], Value::Null);
+    assert_eq!(historical["marketSession"], "2020-01-02");
+    store
+        .save_metadata("risk_session", &Utc::now().date_naive().to_string())
+        .unwrap();
+    store
+        .save_metadata("risk_updated_at", "2020-01-02T00:05:00Z")
+        .unwrap();
+    let (_, d) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(d["dataStatus"], "stale");
+    assert_eq!(d["circuitBreakerArmed"], Value::Null);
+}
+
+#[tokio::test]
+async fn missing_risk_does_not_report_a_safe_or_flat_portfolio() {
+    let fixture = TestFixture::auth_only();
+    let (status, risk) = json_response(
+        fixture.state.clone(),
+        "/api/v1/risk/snapshot",
+        Some(API_KEY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(risk["dataStatus"], "unavailable");
+    for key in [
+        "var95",
+        "var99",
+        "drawdown",
+        "maxDrawdown",
+        "circuitBreakerArmed",
+        "drawdownLimit",
+        "cashWeight",
+    ] {
+        assert_eq!(risk.get(key), Some(&Value::Null));
+    }
+    let (status, _) = json_response(fixture.state, "/api/v1/portfolio", Some(API_KEY)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn legacy_book_without_cash_keeps_positions_but_nav_and_weights_are_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("positions.sqlite");
+    let store = SqliteStateStore::new(&db).unwrap();
+    let mut p = Position::new("TEST");
+    p.quantity = 3.0;
+    p.avg_cost = 9.0;
+    p.market_price = 10.0;
+    store.save_position(&p).unwrap();
+    let state = quant_api::AppState::new_with_key(
+        ":memory:",
+        Some(db.to_string_lossy().into_owned()),
+        "",
+        "",
+        Some(API_KEY.into()),
+    );
+    let (_, view) = json_response(state, "/api/v1/portfolio", Some(API_KEY)).await;
+    assert_eq!(view["cash"], Value::Null);
+    assert_eq!(view["portfolio_value"], Value::Null);
+    assert_eq!(view["positions"][0]["weight"], Value::Null);
+    assert_eq!(view["positions"][0]["market_value"], 30.0);
+}
+
+#[tokio::test]
+async fn monitoring_token_is_scoped_and_an_unavailable_file_never_fabricates_metrics() {
+    let mut fixture = TestFixture::auth_only();
+    Arc::get_mut(&mut fixture.state).unwrap().metrics_token = Some("scrape-only".into());
+    let path = fixture.state.metrics_file.clone();
+    let read = |uri: &str| {
+        quant_api::build_router(fixture.state.clone()).oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("Authorization", "Bearer scrape-only")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        read("/api/v1/portfolio").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        read("/metrics").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    std::fs::write(&path, "quant_max_drawdown 0.04\n").unwrap();
+    let response = read("/metrics").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .as_ref(),
+        b"quant_max_drawdown 0.04\n"
+    );
+    std::fs::write(&path, "quant_max_drawdown 0.04\nunrelated file").unwrap();
+    assert_eq!(
+        read("/metrics").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }

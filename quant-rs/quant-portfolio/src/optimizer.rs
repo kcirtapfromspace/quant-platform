@@ -1,9 +1,8 @@
-//! Portfolio optimizers: equal-weight, risk-parity, min-variance.
-//!
-//! All optimizers return portfolio weights that sum to 1.0.
-//! Weights are normalized so that the constraint is always satisfied.
-//!
-//! Mirrors `quant.portfolio.optimizers`.
+//! Long-only portfolio allocation. Controls invest the full budget.
+//! The configurable mean-variance solver can keep a cash reserve.
+
+mod mean_variance;
+pub use mean_variance::{optimize_mean_variance, MeanVarianceConfig, RiskModel};
 
 use serde::{Deserialize, Serialize};
 
@@ -14,9 +13,9 @@ use crate::error::{PortfolioError, PortfolioResult};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimizationResult {
     pub symbols: Vec<String>,
-    /// Optimal portfolio weights (sum to 1.0).
+    /// Asset weights in symbol order. Any unallocated fraction is cash.
     pub weights: Vec<f64>,
-    /// Portfolio volatility (annualised std dev).
+    /// Total portfolio standard deviation over the input covariance horizon.
     pub risk: f64,
     pub method: OptimizationMethod,
 }
@@ -38,6 +37,7 @@ pub struct PortfolioConstraints {
     pub long_only: bool,
     pub max_weight: f64,
     pub min_weight: f64,
+    /// Must be 1.0 until asset-to-sector memberships are available.
     pub max_sector_weight: f64,
 }
 
@@ -76,19 +76,16 @@ impl Optimizer for EqualWeightOptimizer {
         cov: &[f64],
         constraints: &PortfolioConstraints,
     ) -> PortfolioResult<OptimizationResult> {
-        if symbols.is_empty() {
-            return Err(PortfolioError::EmptyUniverse);
-        }
+        validate_problem(symbols, cov, constraints, false)?;
         let n = symbols.len();
-        let w = (1.0_f64 / n as f64).min(constraints.max_weight);
-        let weights = vec![w; n];
-        let risk = portfolio_vol(&weights, cov, n);
-        Ok(OptimizationResult {
-            symbols: symbols.to_vec(),
-            weights,
-            risk,
-            method: OptimizationMethod::EqualWeight,
-        })
+        checked_result(
+            symbols,
+            cov,
+            constraints,
+            vec![1.0 / n as f64; n],
+            OptimizationMethod::EqualWeight,
+            false,
+        )
     }
 }
 
@@ -119,9 +116,7 @@ impl Optimizer for RiskParityOptimizer {
         cov: &[f64],
         constraints: &PortfolioConstraints,
     ) -> PortfolioResult<OptimizationResult> {
-        if symbols.is_empty() {
-            return Err(PortfolioError::EmptyUniverse);
-        }
+        validate_problem(symbols, cov, constraints, false)?;
         let n = symbols.len();
 
         // Initialize with equal weights.
@@ -168,16 +163,15 @@ impl Optimizer for RiskParityOptimizer {
             }
         }
 
-        // Apply max_weight constraint and re-normalise.
-        apply_max_weight(&mut w, constraints.max_weight);
-
-        let risk = portfolio_vol(&w, cov, n);
-        Ok(OptimizationResult {
-            symbols: symbols.to_vec(),
-            weights: w,
-            risk,
-            method: OptimizationMethod::RiskParity,
-        })
+        project_budget(&mut w, constraints, false, 1.);
+        checked_result(
+            symbols,
+            cov,
+            constraints,
+            w,
+            OptimizationMethod::RiskParity,
+            false,
+        )
     }
 }
 
@@ -208,9 +202,7 @@ impl Optimizer for MinVarianceOptimizer {
         cov: &[f64],
         constraints: &PortfolioConstraints,
     ) -> PortfolioResult<OptimizationResult> {
-        if symbols.is_empty() {
-            return Err(PortfolioError::EmptyUniverse);
-        }
+        validate_problem(symbols, cov, constraints, false)?;
         let n = symbols.len();
         let mut w = vec![1.0_f64 / n as f64; n];
 
@@ -220,16 +212,12 @@ impl Optimizer for MinVarianceOptimizer {
             let mut max_change = 0.0_f64;
 
             for i in 0..n {
-                let new_w = if constraints.long_only {
-                    (w[i] - self.learning_rate * grad[i]).max(0.0)
-                } else {
-                    w[i] - self.learning_rate * grad[i]
-                };
+                let new_w = (w[i] - self.learning_rate * grad[i]).max(0.0);
                 max_change = max_change.max((new_w - w[i]).abs());
                 w[i] = new_w;
             }
 
-            // Project onto simplex (sum = 1, non-negative if long_only).
+            // Normalize candidate weights before the final cap projection.
             let w_sum: f64 = w.iter().sum();
             if w_sum > 1e-12 {
                 for wi in w.iter_mut() {
@@ -242,20 +230,24 @@ impl Optimizer for MinVarianceOptimizer {
             }
         }
 
-        apply_max_weight(&mut w, constraints.max_weight);
-
-        let risk = portfolio_vol(&w, cov, n);
-        Ok(OptimizationResult {
-            symbols: symbols.to_vec(),
-            weights: w,
-            risk,
-            method: OptimizationMethod::MinVariance,
-        })
+        project_budget(&mut w, constraints, false, 1.);
+        checked_result(
+            symbols,
+            cov,
+            constraints,
+            w,
+            OptimizationMethod::MinVariance,
+            false,
+        )
     }
 }
 
 // ── Public dispatch ───────────────────────────────────────────────────────────
 
+/// Allocate using the three forecast-independent controls or a fully invested
+/// mean-variance model. The latter uses the documented daily score conversion
+/// in [MeanVarianceConfig::default], total risk, and no costs. Use
+/// [optimize_mean_variance] for calibrated scales, actual holdings, or cash.
 pub fn optimize(
     method: OptimizationMethod,
     symbols: &[String],
@@ -267,7 +259,19 @@ pub fn optimize(
         OptimizationMethod::EqualWeight => {
             EqualWeightOptimizer.optimize(symbols, alpha_scores, cov, constraints)
         }
-        OptimizationMethod::RiskParity | OptimizationMethod::MeanVariance => {
+        OptimizationMethod::MeanVariance => {
+            let zeros = vec![0.0; symbols.len()];
+            optimize_mean_variance(
+                symbols,
+                alpha_scores,
+                cov,
+                constraints,
+                &zeros,
+                &zeros,
+                &MeanVarianceConfig::default(),
+            )
+        }
+        OptimizationMethod::RiskParity => {
             RiskParityOptimizer::default().optimize(symbols, alpha_scores, cov, constraints)
         }
         OptimizationMethod::MinVariance => {
@@ -303,28 +307,154 @@ fn marginal_risk_contributions(w: &[f64], cov: &[f64], n: usize) -> Vec<f64> {
     cov_w.iter().map(|v| v / sigma).collect()
 }
 
-/// Cap weights at `max_weight` and renormalise.
-fn apply_max_weight(w: &mut [f64], max_weight: f64) {
-    if max_weight >= 1.0 {
-        return;
+const BUDGET_TOLERANCE: f64 = 1e-10;
+
+fn invalid(reason: &str) -> PortfolioError {
+    PortfolioError::OptimizationFailed(reason.to_owned())
+}
+
+/// The minimum allocations must fit and, without cash, the caps must be
+/// able to absorb the whole budget.
+fn feasible_bounds(n: usize, limits: &PortfolioConstraints, allow_cash: bool) -> bool {
+    n > 0
+        && (0.0..=1.0).contains(&limits.min_weight)
+        && (limits.min_weight..=1.0).contains(&limits.max_weight)
+        && limits.min_weight * n as f64 <= 1.0 + BUDGET_TOLERANCE
+        && (allow_cash || limits.max_weight * n as f64 >= 1.0 - BUDGET_TOLERANCE)
+}
+
+fn validate_problem(
+    symbols: &[String],
+    cov: &[f64],
+    limits: &PortfolioConstraints,
+    allow_cash: bool,
+) -> PortfolioResult<()> {
+    let n = symbols.len();
+    if n == 0 {
+        return Err(PortfolioError::EmptyUniverse);
+    }
+    // An allocation already consumes a square covariance matrix. Check
+    // the same set of pairs without allocating normalized symbol strings.
+    if symbols.iter().enumerate().any(|(i, candidate)| {
+        let key = candidate.trim();
+        key.is_empty()
+            || symbols[..i]
+                .iter()
+                .any(|s| key.eq_ignore_ascii_case(s.trim()))
+    }) {
+        return Err(PortfolioError::SymbolMismatch(
+            "empty or duplicate symbol".into(),
+        ));
+    }
+    if !limits.long_only {
+        return Err(invalid("only long-only allocation is supported"));
+    }
+    if limits.max_sector_weight != 1.0 {
+        return Err(invalid(
+            "sector caps require sector memberships; max_sector_weight must be 1.0",
+        ));
+    }
+    if !feasible_bounds(n, limits, allow_cash) {
+        return Err(invalid("infeasible long-only portfolio bounds"));
+    }
+    if n.checked_mul(n) != Some(cov.len()) || !cov.iter().all(|v| v.is_finite()) {
+        return Err(invalid(
+            "expected a finite square covariance matrix in symbol order",
+        ));
     }
 
-    // Clip and redistribute excess proportionally (2-pass).
-    for _ in 0..10 {
-        let capped: Vec<f64> = w.iter().map(|&wi| wi.min(max_weight)).collect();
-        let capped_sum: f64 = capped.iter().sum();
-        if capped_sum < 1e-12 {
-            break;
-        }
-        let scale = 1.0 / capped_sum;
-        for (wi, ci) in w.iter_mut().zip(capped.iter()) {
-            *wi = (ci * scale).min(max_weight);
-        }
-        // Check if we're within tolerance.
-        if w.iter().all(|&wi| wi <= max_weight + 1e-9) {
-            break;
+    // A covariance can be singular. Test Cholesky with a roundoff-sized
+    // diagonal shift on a scaled copy; use the original matrix for allocation.
+    let scale = cov.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    if scale == 0.0 {
+        return Ok(());
+    }
+    let tolerance = 64.0 * f64::EPSILON * n as f64;
+    let mut lower = vec![0.0; cov.len()];
+    for i in 0..n {
+        for j in 0..=i {
+            let a = cov[i * n + j] / scale;
+            if (a - cov[j * n + i] / scale).abs() > tolerance {
+                return Err(invalid("covariance matrix must be symmetric"));
+            }
+            let cross: f64 = (0..j).map(|k| lower[i * n + k] * lower[j * n + k]).sum();
+            lower[i * n + j] = if i == j {
+                let pivot = a + tolerance - cross;
+                if a < 0.0 || !pivot.is_finite() || pivot <= 0.0 {
+                    return Err(invalid("covariance matrix must be positive semidefinite"));
+                }
+                pivot.sqrt()
+            } else {
+                (a - cross) / lower[j * n + j]
+            };
         }
     }
+    Ok(())
+}
+
+/// Euclidean projection onto the capped simplex. A common shift and clipping
+/// preserve the budget even when multiple caps bind. With optional cash, stop
+/// at the clipped weights if they already fit within the budget.
+fn project_budget(w: &mut [f64], limits: &PortfolioConstraints, allow_cash: bool, budget: f64) {
+    let clip = |v: f64| v.clamp(limits.min_weight, limits.max_weight);
+    let total = |shift: f64| w.iter().map(|x| clip(x + shift)).sum::<f64>();
+    // All starting values are normalized long-only weights.
+    let (mut lo, mut hi) = (-1.0, 1.0);
+    let clipped = total(0.0);
+    let shift = if (clipped - budget).abs() <= 1e-14 || (allow_cash && clipped <= budget) {
+        0.0
+    } else {
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if total(mid) < budget {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    for weight in w {
+        *weight = clip(*weight + shift);
+    }
+}
+
+/// Final gate shared by all allocation methods after solving.
+fn within_budget(weights: &[f64], limits: &PortfolioConstraints, allow_cash: bool) -> bool {
+    // Check each weight before arithmetic, including NaN and both infinities.
+    if weights
+        .iter()
+        .any(|w| !(limits.min_weight..=limits.max_weight).contains(w))
+    {
+        return false;
+    }
+    let total: f64 = weights.iter().sum();
+    total <= 1.0 + BUDGET_TOLERANCE && (allow_cash || total >= 1.0 - BUDGET_TOLERANCE)
+}
+
+fn checked_result(
+    symbols: &[String],
+    cov: &[f64],
+    limits: &PortfolioConstraints,
+    weights: Vec<f64>,
+    method: OptimizationMethod,
+    allow_cash: bool,
+) -> PortfolioResult<OptimizationResult> {
+    if symbols.len() != weights.len() || !within_budget(&weights, limits, allow_cash) {
+        return Err(invalid(
+            "solver returned weights outside the feasible budget",
+        ));
+    }
+    let risk = portfolio_vol(&weights, cov, symbols.len());
+    if !risk.is_finite() {
+        return Err(invalid("non-finite portfolio risk"));
+    }
+    Ok(OptimizationResult {
+        symbols: symbols.to_vec(),
+        weights,
+        risk,
+        method,
+    })
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -390,19 +520,25 @@ mod tests {
     }
 
     #[test]
-    fn test_max_weight_constraint() {
-        let syms = symbols(2);
-        let cov = identity_cov(2);
-        let alphas = vec![0.0; 2];
+    fn infeasible_fully_invested_cap_is_rejected() {
         let constraints = PortfolioConstraints {
             max_weight: 0.4,
             ..Default::default()
         };
-        let result = EqualWeightOptimizer
-            .optimize(&syms, &alphas, &cov, &constraints)
-            .unwrap();
-        for &w in &result.weights {
-            assert!(w <= 0.4 + 1e-9);
+        for method in [
+            OptimizationMethod::EqualWeight,
+            OptimizationMethod::RiskParity,
+            OptimizationMethod::MinVariance,
+            OptimizationMethod::MeanVariance,
+        ] {
+            assert!(optimize(
+                method,
+                &symbols(2),
+                &[0.0; 2],
+                &identity_cov(2),
+                &constraints
+            )
+            .is_err());
         }
     }
 
@@ -442,23 +578,29 @@ mod tests {
     }
 
     #[test]
-    fn test_optimize_dispatch_mean_variance_uses_risk_parity() {
-        // MeanVariance is aliased to RiskParity in the dispatch fn
-        let syms = symbols(4);
+    fn only_mean_variance_reacts_to_reversed_scores() {
+        let symbols = symbols(4);
         let cov = identity_cov(4);
-        let alphas = vec![0.0; 4];
-        let constraints = PortfolioConstraints::default();
-        let result = optimize(
+        let limits = PortfolioConstraints::default();
+        for method in [
+            OptimizationMethod::EqualWeight,
+            OptimizationMethod::RiskParity,
+            OptimizationMethod::MinVariance,
             OptimizationMethod::MeanVariance,
-            &syms,
-            &alphas,
-            &cov,
-            &constraints,
-        )
-        .unwrap();
-        // Should succeed and weights should sum to 1
-        let sum: f64 = result.weights.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-6);
+        ] {
+            let solve = |sign: f64| {
+                optimize(method, &symbols, &[sign, 0.0, 0.0, -sign], &cov, &limits).unwrap()
+            };
+            let pos = solve(1.0);
+            let neg = solve(-1.0);
+            assert_eq!(pos.method, method);
+            if method == OptimizationMethod::MeanVariance {
+                assert!(pos.weights[0] > pos.weights[3]);
+                assert!(neg.weights[0] < neg.weights[3]);
+            } else {
+                assert_eq!(pos.weights, neg.weights);
+            }
+        }
     }
 
     #[test]
@@ -476,5 +618,66 @@ mod tests {
             let sum: f64 = result.weights.iter().sum();
             assert!((sum - 1.0).abs() < 1e-5, "{method:?} weights sum to {sum}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Compare floating feasibility to an exact integer budget. One to 16
+    /// names, floors/caps in sixteenths (including values above 100%).
+    #[kani::proof]
+    fn portfolio_bounds_match_integer_budget() {
+        let n = 1 + u16::from(kani::any::<u8>() % 16);
+        let min = u16::from(kani::any::<u8>() % 32);
+        let max = u16::from(kani::any::<u8>() % 32);
+        let cash = kani::any();
+        let bounds = PortfolioConstraints {
+            min_weight: f64::from(min) / 16.0,
+            max_weight: f64::from(max) / 16.0,
+            ..Default::default()
+        };
+        let accepted = feasible_bounds(n.into(), &bounds, cash);
+        let feasible = min <= max && max <= 16 && n * min <= 16 && (cash || n * max >= 16);
+        assert!(accepted == feasible);
+        kani::cover!(
+            accepted && !cash && n * max == 16,
+            "fully invested at the cap"
+        );
+        kani::cover!(accepted && cash && n * max < 16, "residual cash");
+        kani::cover!(!accepted && n * min > 16, "excessive floors");
+    }
+
+    /// No assumptions on the two IEEE 754 inputs. In either cash mode an
+    /// accepted book must be finite, long-only, under the cap and in budget.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn portfolio_output_rejects_nonfinite_or_overweight() {
+        let w: [f64; 2] = kani::any();
+        let cash = kani::any();
+        let bounds = PortfolioConstraints {
+            max_weight: 0.75,
+            ..Default::default()
+        };
+        let accepted = within_budget(&w, &bounds, cash);
+        if accepted {
+            assert!(w[0].is_finite() && w[1].is_finite());
+            assert!(w[0] >= 0.0 && w[1] >= 0.0);
+            assert!(w[0] <= 0.75 && w[1] <= 0.75);
+            assert!(w[0] + w[1] <= 1.0 + 1e-10);
+            assert!(cash || w[0] + w[1] >= 1.0 - 1e-10);
+        }
+        kani::cover!(accepted && !cash, "fully invested result");
+        kani::cover!(accepted && cash && w[0] + w[1] < 0.5, "partial investment");
+        kani::cover!(!accepted && w[1].is_nan(), "NaN rejected");
+        kani::cover!(
+            !accepted && w[0] == 0.875 && w[1] == 0.125,
+            "over cap at full budget"
+        );
+        kani::cover!(
+            !accepted && w[0] == 0.75 && w[1] == 0.75,
+            "over budget at legal caps"
+        );
     }
 }

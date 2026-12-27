@@ -3,6 +3,7 @@ pub mod backtest;
 pub mod crypto;
 pub mod health;
 pub mod market;
+pub mod metrics;
 pub mod orders;
 pub mod portfolio;
 pub mod risk;

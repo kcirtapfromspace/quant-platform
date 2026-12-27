@@ -1,0 +1,12 @@
+# Apply only to the Linux libtest workload. Leave the SDK controller and the
+# workspace's release profile untouched. Keep the unstripped ELF in the image.
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-Ccodegen-units=1",
+    "-Cpasses=sancov-module",
+    "-Cllvm-args=-sanitizer-coverage-level=3",
+    "-Cllvm-args=-sanitizer-coverage-trace-pc-guard",
+    "-Cllvm-args=-sanitizer-coverage-pc-table",
+    "-Clink-args=-Wl,--build-id",
+    "-Cdebuginfo=line-tables-only",
+]

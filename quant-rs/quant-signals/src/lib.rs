@@ -5,6 +5,8 @@
 //! Phase 5: HMM-based regime detection via `RegimeDetector` / `RegimeWeightAdapter`.
 //! Phase 6: Bayesian IC-weighted `AdaptiveSignalCombiner`.
 
+pub mod pipeline;
+
 pub use quant_bayes::RegimeState;
 use quant_bayes::{BayesianModel, HmmRegimeModel, NormalGammaTracker};
 
@@ -118,14 +120,18 @@ pub fn momentum_signal(
 
 // ── MeanReversionSignal kernel ────────────────────────────────────────────
 
-/// Mean-reversion signal: Bollinger Band z-score.
+/// Legacy return-based proxy retained to reproduce historical signals.
+///
+/// It substitutes the moving average for yesterday's close and thus tracks
+/// the sign of the last return instead of the close's position in the band.
+/// For a price-based signal use [`bollinger_reversion_signal`].
 ///
 /// Returns `(score, confidence, target_position)`.
 ///
 /// Algorithm mirrors `quant.signals.strategies.MeanReversionSignal.compute()`:
 /// - Approximate current price as `mid × (1 + last_valid_return)`
 /// - z = (price_approx − mid) / (band_width / 2)
-/// - score = clamp(−z / num_std)   (price above mid → sell)
+/// - score = clamp(−z / num_std)   (positive return → sell)
 /// - confidence = clamp(|z| / num_std)
 /// - target_position = clamp(score × confidence)
 ///
@@ -169,6 +175,75 @@ pub fn mean_reversion_signal(
     let target_position = clamp11(score * confidence);
 
     (score, confidence, target_position)
+}
+
+/// Mean reversion from the observed close's displacement within a Bollinger band.
+///
+/// Supply one bar's adjusted close and its contemporaneous price bands, all
+/// in the same units. For bands `mid ± kσ`, the score is `(mid − close)/(kσ)`
+/// clipped to ±1. The half-width already contains the multiplier `k`.
+/// Confidence is the absolute score and the target is score times confidence.
+/// A close at or beyond the lower band gives +1, the upper band −1.
+///
+/// Return a neutral triple for missing data, nonpositive close or midpoint,
+/// or bands that are unordered, asymmetric or flat within rounding error.
+/// A negative lower band is valid for highly variable positive prices.
+pub fn bollinger_reversion_signal(close: f64, mid: f64, upper: f64, lower: f64) -> (f64, f64, f64) {
+    if !close.is_finite()
+        || !mid.is_finite()
+        || !upper.is_finite()
+        || !lower.is_finite()
+        || close <= 0.0
+        || mid <= 0.0
+        || lower >= mid
+        || mid >= upper
+    {
+        return (0.0, 0.0, 0.0);
+    }
+    let above = upper - mid;
+    let below = mid - lower;
+    // Relative tolerance keeps the signal invariant to a change of price units.
+    let tolerance = 8.0 * f64::EPSILON * upper;
+    if above <= tolerance || below <= tolerance || (above - below).abs() > tolerance {
+        return (0.0, 0.0, 0.0);
+    }
+
+    let score = if close <= lower {
+        1.0
+    } else if close >= upper {
+        -1.0
+    } else {
+        clamp11((mid - close) / above.midpoint(below))
+    };
+    let confidence = score.abs();
+    (score, confidence, score * confidence)
+}
+
+/// Every IEEE 754 close for one fixed, symmetric band. Express the
+/// reference inside the band as a line through (96,+1) and (104,−1).
+#[cfg(kani)]
+#[kani::proof]
+fn bollinger_close_matches_piecewise_score() {
+    let close: f64 = kani::any();
+    let (score, confidence, target) = bollinger_reversion_signal(close, 100.0, 104.0, 96.0);
+    let expected = if !close.is_finite() || close <= 0.0 {
+        0.0
+    } else if close <= 96.0 {
+        1.0
+    } else if close >= 104.0 {
+        -1.0
+    } else {
+        25.0 - 0.25 * close
+    };
+    assert!(score == expected);
+    assert!(confidence == score.abs());
+    assert!((-1.0..=1.0).contains(&score));
+    kani::cover!(close.is_nan() && target == 0.0, "missing observation");
+    kani::cover!(close == 96.0 && target == 1.0, "lower band saturation");
+    kani::cover!(close == 98.0 && target == 0.25, "interior buy");
+    kani::cover!(close == 100.0 && target == 0.0, "neutral midpoint");
+    kani::cover!(close == 102.0 && target == -0.25, "interior sell");
+    kani::cover!(close == 104.0 && target == -1.0, "upper band saturation");
 }
 
 // ── TrendFollowingSignal kernel ───────────────────────────────────────────
@@ -358,6 +433,87 @@ mod tests {
         assert!((-1.0..=1.0).contains(&s));
         assert!((0.0..=1.0).contains(&c));
         assert!((-1.0..=1.0).contains(&t));
+    }
+
+    #[test]
+    fn bollinger_uses_one_half_width_with_symmetric_saturation() {
+        for (close, score) in [
+            (80.0, 1.0),
+            (96.0, 1.0),
+            (98.0, 0.5),
+            (100.0, 0.0),
+            (102.0, -0.5),
+            (104.0, -1.0),
+            (120.0, -1.0),
+        ] {
+            let (s, c, t) = bollinger_reversion_signal(close, 100.0, 104.0, 96.0);
+            assert_eq!(s, score);
+            assert_eq!(c, score.abs());
+            assert_eq!(t, score * score.abs());
+        }
+        assert_eq!(
+            bollinger_reversion_signal(0.5, 1.0, 3.0, -1.0),
+            (0.25, 0.25, 0.0625)
+        );
+    }
+
+    #[test]
+    fn falling_close_above_upper_band_differs_from_legacy_return_proxy() {
+        // Last 20 adjusted closes are eighteen 100s followed by 110 and 109.
+        let mid = 100.95;
+        let std = ((18.0 * 0.95_f64.powi(2) + 9.05_f64.powi(2) + 8.05_f64.powi(2)) / 19.0).sqrt();
+        let upper = mid + 2.0 * std;
+        let lower = mid - 2.0 * std;
+        let legacy = mean_reversion_signal(&[mid], &[upper], &[lower], &[-1.0 / 110.0], 2.0);
+        assert!((legacy.0 - mid / (110.0 * 4.0 * std)).abs() < 1e-14);
+        assert!(legacy.2 > 0.0);
+        assert_eq!(
+            bollinger_reversion_signal(109.0, mid, upper, lower),
+            (-1.0, 1.0, -1.0)
+        );
+    }
+
+    #[test]
+    fn bollinger_preserves_score_confidence_and_target_under_rescaling() {
+        for scale in [1e-100, 0.01, 1.0, 31.5, 1e100] {
+            let (s, c, t) = bollinger_reversion_signal(
+                102.0 * scale,
+                100.0 * scale,
+                104.0 * scale,
+                96.0 * scale,
+            );
+            assert!((s + 0.5).abs() < 1e-13);
+            assert!((c - 0.5).abs() < 1e-13);
+            assert!((t + 0.25).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn bollinger_rejects_invalid_observations_and_degenerate_bands() {
+        for bad in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            for index in 0..4 {
+                let mut inputs = [102.0, 100.0, 104.0, 96.0];
+                inputs[index] = bad;
+                let [close, mid, upper, lower] = inputs;
+                assert_eq!(
+                    bollinger_reversion_signal(close, mid, upper, lower),
+                    (0.0, 0.0, 0.0)
+                );
+            }
+        }
+        for [close, mid, upper, lower] in [
+            [0.0, 100.0, 104.0, 96.0],
+            [99.0, 0.0, 1.0, -1.0],
+            [99.0, 100.0, 100.0, 100.0],
+            [99.0, 100.0, 96.0, 104.0],
+            [99.0, 100.0, 104.0, 95.0],
+            [2.0, 1.0, 1.0 + f64::EPSILON, 1.0 - f64::EPSILON],
+        ] {
+            assert_eq!(
+                bollinger_reversion_signal(close, mid, upper, lower),
+                (0.0, 0.0, 0.0)
+            );
+        }
     }
 
     // ── Phase-4: trend_following_signal ──────────────────────────────────

@@ -6,6 +6,7 @@ import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
+import { TradingStatus } from '../components/TradingStatus';
 import { accountQuery, type Position, type Summary } from '../lib/account';
 import {
   change,
@@ -19,7 +20,14 @@ import {
   share,
   weekday,
 } from '../lib/format';
-import { dayChange, newestDay, signalsQuery, type Quote } from '../lib/queries';
+import {
+  dayChange,
+  latestSignalDay,
+  newestDay,
+  signalDay,
+  signalsQuery,
+  type Quote,
+} from '../lib/queries';
 import { useStocks } from '../lib/stocks';
 
 export default function Overview() {
@@ -36,6 +44,7 @@ export default function Overview() {
         </section>
         <section>
           <h2>Paper account</h2>
+          <TradingStatus />
           <Section loading="Loading the account…">
             <PaperAccount />
           </Section>
@@ -141,11 +150,17 @@ function StrongestSignals() {
   if (signals.length === 0) {
     return <p className="muted">A stock needs about a year of prices before it gets a signal.</p>;
   }
-  const sorted = signals.toSorted((a, b) => b.combined_target - a.combined_target);
+  const newest = latestSignalDay(signals);
+  const sorted = signals
+    .filter((s) => !newest || signalDay(s) === newest)
+    .sort((a, b) => b.combined_target - a.combined_target);
   const groups = [
-    { label: 'Buy', signals: sorted.filter((s) => s.combined_target > 0).slice(0, SHOWN_SIGNALS) },
     {
-      label: 'Sell',
+      label: 'Positive',
+      signals: sorted.filter((s) => s.combined_target > 0).slice(0, SHOWN_SIGNALS),
+    },
+    {
+      label: 'Negative',
       signals: sorted
         .filter((s) => s.combined_target < 0)
         .slice(-SHOWN_SIGNALS)
@@ -154,6 +169,7 @@ function StrongestSignals() {
   ];
   return (
     <>
+      <p className="muted">Default model scores · {newest ? day(newest) : 'Date unavailable'}</p>
       <div className="pair">
         {groups.map((group) => (
           <div key={group.label}>

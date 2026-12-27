@@ -1,0 +1,5 @@
+services:
+  recovery:
+    image: quant-recovery:pilot
+    platform: linux/amd64
+    network_mode: none

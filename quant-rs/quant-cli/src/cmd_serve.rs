@@ -15,6 +15,10 @@ pub struct ServeArgs {
     #[arg(long, default_value = "./quant_oms.db")]
     pub oms_db: String,
 
+    /// Interface to listen on. Set to 127.0.0.1 for a local-only review.
+    #[arg(long, default_value = "0.0.0.0")]
+    pub bind: std::net::IpAddr,
+
     /// Port to listen on.
     #[arg(long, default_value = "8080")]
     pub port: u16,
@@ -42,20 +46,45 @@ pub fn run_serve(args: ServeArgs) -> anyhow::Result<()> {
         .enable_all()
         .build()?
         .block_on(async move {
-            let oms_db = if std::path::Path::new(&args.oms_db).exists() {
-                Some(args.oms_db)
-            } else {
-                None
-            };
-
-            let state = quant_api::AppState::new_with_key(
-                args.db,
-                oms_db,
-                args.metrics_file,
-                args.backtest_results_dir,
-                Some(api_key),
-            );
-
-            quant_api::serve(state, args.port).await
+            let addr = (args.bind, args.port).into();
+            let state = app_state(args, api_key);
+            quant_api::serve_at(state, addr).await
         })
+}
+
+fn app_state(args: ServeArgs, api_key: String) -> std::sync::Arc<quant_api::AppState> {
+    // The runner may publish its first snapshot after the API starts.
+    // Read-only request handlers resolve the configured path afresh.
+    quant_api::AppState::new_with_key(
+        args.db,
+        Some(args.oms_db),
+        args.metrics_file,
+        args.backtest_results_dir,
+        Some(api_key),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_configured_oms_path_before_the_first_runner_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("future-ledger.sqlite");
+        let path = missing.to_str().unwrap();
+        let state = app_state(
+            ServeArgs {
+                db: ":memory:".into(),
+                oms_db: path.into(),
+                metrics_file: "metrics.prom".into(),
+                backtest_results_dir: "results".into(),
+                port: 0,
+                bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            },
+            "test".into(),
+        );
+        assert_eq!(state.oms_db_path.as_deref(), Some(path));
+        assert!(!missing.exists());
+    }
 }
