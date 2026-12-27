@@ -8,6 +8,7 @@ function formatter(options: Intl.NumberFormatOptions) {
 
 export const price = formatter({ minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const money = formatter({ style: 'currency', currency: 'USD', signDisplay: 'negative' });
+export const dollars = formatter({ style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 export const gain = formatter({ style: 'currency', currency: 'USD', signDisplay: 'exceptZero' });
 /** Preserve the OMS's smallest fractional share (1e-9). */
 export const count = formatter({ maximumFractionDigits: 9 });

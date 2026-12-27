@@ -58,6 +58,8 @@ pub struct AppState {
     pub crypto: crypto::Crypto,
     /// Changes to the account at Alpaca. Refuses them unless [`live::start`] was called.
     pub controls: controls::Controls,
+    /// What the strategies would have earned, until there are new prices.
+    pub strategy_results: routes::strategy_results::Remembered,
 }
 
 impl AppState {
@@ -99,6 +101,7 @@ impl AppState {
             live: live::Live::default(),
             crypto: crypto::Crypto::default(),
             controls: controls::Controls::default(),
+            strategy_results: Default::default(),
         })
     }
 }
@@ -137,6 +140,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/risk/snapshot", get(routes::risk::get_risk_snapshot))
         .route("/signals", get(routes::signals::get_signals))
         .route("/strategies", get(routes::strategies::get_strategies))
+        .route(
+            "/strategies/results",
+            get(routes::strategy_results::get_results),
+        )
         .route("/history/{symbol}", get(routes::market::get_history))
         .route(
             "/backtest/latest",

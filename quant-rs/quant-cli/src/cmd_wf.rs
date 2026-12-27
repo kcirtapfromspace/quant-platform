@@ -13,8 +13,8 @@
 //! use the paper runner's rolling feature window ending at the previous close.
 
 mod policy;
-use crate::allocation::{parse_optimizer, Forecast};
 use quant_portfolio::OptimizationMethod;
+use quant_strategy::allocation::{parse_optimizer, Forecast};
 
 use quant_signals::pipeline::SignalFilter as SignalFlags;
 use std::{collections::HashSet, path::Path};

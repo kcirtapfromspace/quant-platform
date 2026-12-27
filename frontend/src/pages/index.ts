@@ -3,9 +3,11 @@ import { accountQuery } from '../lib/account';
 import { coinHistoryQuery, cryptoQuery } from '../lib/crypto';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
+import { strategiesQuery } from '../lib/strategies';
 
-/** The chart library is the largest part of the dashboard, so only a stock's page loads it. */
+/** The chart library is the largest part of the dashboard, so only pages with a chart load it. */
 export const priceChart = code(() => import('../components/PriceChart'));
+export const growthChart = code(() => import('../components/GrowthChart'));
 
 export interface Page {
   href: string;
@@ -17,12 +19,16 @@ export interface Page {
 
 const MARKETS = '/markets';
 const CRYPTO = '/crypto';
+const STRATEGIES = '/strategies';
 export const stockPath = (symbol: string) => `${MARKETS}/${encodeURIComponent(symbol)}`;
 export const coinPath = (symbol: string) => `${CRYPTO}/${encodeURIComponent(symbol)}`;
+export const strategyPath = (key: string) => `${STRATEGIES}/${encodeURIComponent(key)}`;
 /** The stock in an address, or an empty text. */
 export const stockAt = (path: string) => partAfter(MARKETS, path);
 /** The coin in an address, or an empty text. */
 export const coinAt = (path: string) => partAfter(CRYPTO, path);
+/** The strategy in an address, or an empty text. */
+export const strategyAt = (path: string) => partAfter(STRATEGIES, path);
 
 const partAfter = (page: string, path: string) =>
   path.startsWith(`${page}/`) ? decode(path.slice(page.length + 1)) : '';
@@ -76,6 +82,15 @@ export const pages: Page[] = [
     },
   },
   {
+    href: STRATEGIES,
+    label: 'Strategies',
+    code: code(async () => {
+      const [page] = await Promise.all([import('./Strategies'), growthChart.load()]);
+      return page;
+    }),
+    fetchData: (client) => client.prefetchQuery(strategiesQuery),
+  },
+  {
     href: '/orders',
     label: 'Orders',
     code: code(() => import('./Orders')),
@@ -95,7 +110,10 @@ export const pages: Page[] = [
 export const pageAt = (path: string) =>
   pages.find(
     ({ href }) =>
-      href === path || (href === MARKETS && stockAt(path)) || (href === CRYPTO && coinAt(path)),
+      href === path ||
+      (href === MARKETS && stockAt(path)) ||
+      (href === CRYPTO && coinAt(path)) ||
+      (href === STRATEGIES && strategyAt(path)),
   );
 
 /** Gets a page ready before it is opened. Opening it tries again, and says what is wrong. */

@@ -370,6 +370,20 @@ pub struct PortfolioBacktestResult {
     pub asset_attribution: Vec<AssetAttribution>,
 }
 
+/// Replay any allocation rule over `bars` of a return panel. The portfolio opens at the close
+/// before the first of them, so an earlier bar has to exist.
+pub fn replay_allocation(
+    symbols: &[String],
+    returns: &[f64],
+    bars: std::ops::Range<usize>,
+    config: &PortfolioBacktestConfig,
+    allocate: &impl Fn(AllocationInput<'_>) -> Result<Vec<f64>, String>,
+) -> Result<PortfolioBacktestResult, String> {
+    // A rule brings its own scores.
+    let signals = vec![0.0; returns.len()];
+    portfolio::Replay::new(symbols, returns, &signals, config)?.run(bars, true, |_| 0, allocate)
+}
+
 /// Run a vectorised multi-asset portfolio backtest.
 ///
 /// # Arguments

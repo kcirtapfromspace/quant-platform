@@ -1,15 +1,16 @@
 import {
   CandlestickSeries,
-  createChart,
   HistogramSeries,
   type IChartApi,
   type ISeriesApi,
   type UTCTimestamp,
 } from 'lightweight-charts';
 import { useEffect, useRef, useState } from 'react';
+import { emptyChart, paintChart } from '../lib/chart';
 import { compact, day as dayName, price } from '../lib/format';
 import type { Bar } from '../lib/queries';
 import { useTheme } from '../lib/theme';
+import { ChartCredit } from './ChartCredit';
 
 const DAY = 86_400;
 const ranges = [
@@ -29,25 +30,6 @@ interface Parts {
 
 const candle = (bar: Bar) => ({ ...bar, time: bar.time as UTCTimestamp });
 
-/** The chart draws on a canvas, which needs the resolved colors of the current theme. */
-function themeColors(element: HTMLElement) {
-  const probe = element.appendChild(document.createElement('i'));
-  const color = (name: string) => {
-    probe.style.color = `var(${name})`;
-    return getComputedStyle(probe).color;
-  };
-  const colors = {
-    surface: color('--surface'),
-    text: color('--muted'),
-    line: color('--line'),
-    up: color('--up-mark'),
-    down: color('--down-mark'),
-    volume: color('--volume'),
-  };
-  probe.remove();
-  return colors;
-}
-
 interface Props {
   symbol: string;
   /** Finished days, oldest first. */
@@ -66,15 +48,7 @@ export default function PriceChart({ symbol, bars, today, volume: withVolume = t
   const theme = useTheme();
 
   useEffect(() => {
-    const chart = createChart(box.current!, {
-      autoSize: true,
-      // The link below the chart names TradingView, as the library's license asks.
-      layout: { fontFamily: 'inherit', attributionLogo: false, panes: { enableResize: false } },
-      rightPriceScale: { borderVisible: false },
-      timeScale: { borderVisible: false, minBarSpacing: 0.2 },
-      grid: { vertLines: { visible: false } },
-      handleScroll: { vertTouchDrag: false },
-    });
+    const chart = emptyChart(box.current!);
     const candles = chart.addSeries(CandlestickSeries, { priceLineVisible: false });
     const volume = withVolume
       ? chart.addSeries(
@@ -96,16 +70,7 @@ export default function PriceChart({ symbol, bars, today, volume: withVolume = t
   useEffect(() => {
     if (!parts.current) return;
     const { chart, candles, volume } = parts.current;
-    const colors = themeColors(box.current!);
-    chart.applyOptions({
-      layout: {
-        background: { color: colors.surface },
-        textColor: colors.text,
-        panes: { separatorColor: colors.line },
-        fontFamily: getComputedStyle(box.current!).fontFamily,
-      },
-      grid: { horzLines: { color: colors.line } },
-    });
+    const colors = paintChart(chart, box.current!);
     // Rising candles are hollow and falling ones filled, so they differ without color too.
     candles.applyOptions({
       upColor: colors.surface,
@@ -184,10 +149,7 @@ export default function PriceChart({ symbol, bars, today, volume: withVolume = t
           <summary>Last {Math.min(TABLE_ROWS, bars.length)} days as a table</summary>
           <PriceTable symbol={symbol} bars={bars} volume={withVolume} />
         </details>
-        <small>
-          Charts by <a href="https://www.tradingview.com/">TradingView</a>. Lightweight Charts™ ©
-          2025 TradingView, Inc.
-        </small>
+        <ChartCredit />
       </figcaption>
     </figure>
   );

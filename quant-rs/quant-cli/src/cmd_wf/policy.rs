@@ -1,7 +1,6 @@
 //! Run two policies on exactly the same aligned panel. The reference allocator
 //! remains available when the caller omits --optimizer.
 use super::WfArgs;
-use crate::allocation::Policy;
 use anyhow::{ensure, Result};
 use quant_backtest::{
     paired::paired_block_interval, try_run_walk_forward_with_allocator, PortfolioBacktestConfig,
@@ -9,6 +8,7 @@ use quant_backtest::{
 };
 use quant_portfolio::{estimate_covariance, OptimizationMethod};
 use quant_signals::pipeline::{compute_symbol_alpha, SignalFilter, WARMUP};
+use quant_strategy::allocation::Policy;
 use serde_json::{json, Value};
 
 pub(super) struct Panel<'a> {

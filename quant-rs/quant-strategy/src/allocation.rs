@@ -12,14 +12,14 @@ use serde::Serialize;
 
 #[derive(ValueEnum, Debug, Clone, Copy, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Penalty {
+pub enum Penalty {
     #[default]
     Total,
     Active,
 }
 
 #[derive(Args, Debug, Clone, Copy, Serialize)]
-pub(crate) struct Forecast {
+pub struct Forecast {
     /// Illustrative basis points per unit alpha over --forecast-horizon bars (mean_variance).
     #[arg(long, default_value_t = 40.0)]
     pub forecast_bps: f64,
@@ -49,7 +49,7 @@ impl Default for Forecast {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Policy {
+pub struct Policy {
     pub method: OptimizationMethod,
     pub forecast: Forecast,
     pub cost: f64,
@@ -157,7 +157,7 @@ impl Policy {
     }
 }
 
-pub(crate) fn parse_optimizer(s: &str) -> Result<OptimizationMethod, String> {
+pub fn parse_optimizer(s: &str) -> Result<OptimizationMethod, String> {
     match s {
         "equal_weight" => Ok(OptimizationMethod::EqualWeight),
         "risk_parity" => Ok(OptimizationMethod::RiskParity),

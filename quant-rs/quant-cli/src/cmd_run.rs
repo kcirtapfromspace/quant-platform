@@ -32,12 +32,15 @@ use clap::Args;
 use risk::RiskLimits;
 use tracing::info;
 
-use crate::allocation::{parse_optimizer, Forecast, Policy};
 use quant_data::MarketDataStore;
 use quant_oms::{AlpacaBrokerAdapter, Broker, OrderManagementSystem, SqliteStateStore};
 use quant_portfolio::{estimate_covariance, OptimizationMethod};
 use quant_risk::{DrawdownCircuitBreaker, ExposureLimits};
 use quant_signals::pipeline::{compute_symbol_alpha, SignalDecomposition, SignalFilter};
+use quant_strategy::{
+    allocation::{parse_optimizer, Forecast, Policy},
+    PROGRAM_STOCKS,
+};
 
 // ── CLI argument structs ───────────────────────────────────────────────────────
 
@@ -849,10 +852,7 @@ fn resolve_symbols(arg: Option<&str>) -> Vec<String> {
     if let Some(s) = arg {
         return s.split(',').map(|x| x.trim().to_uppercase()).collect();
     }
-    vec!["AAPL", "GOOG", "MSFT", "AMZN", "META", "NVDA", "JPM", "XOM"]
-        .into_iter()
-        .map(String::from)
-        .collect()
+    PROGRAM_STOCKS.map(String::from).to_vec()
 }
 
 // ── Metrics computation helpers ────────────────────────────────────────────────

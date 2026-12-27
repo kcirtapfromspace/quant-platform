@@ -2202,6 +2202,7 @@ dependencies = [
  "quant-oms",
  "quant-risk",
  "quant-signals",
+ "quant-strategy",
  "reqwest",
  "rusqlite",
  "serde",
@@ -2252,6 +2253,7 @@ dependencies = [
  "quant-portfolio",
  "quant-risk",
  "quant-signals",
+ "quant-strategy",
  "serde",
  "serde_json",
  "tempfile",
@@ -2325,6 +2327,21 @@ dependencies = [
  "quant-bayes",
  "quant-features",
  "quant-portfolio",
+]
+
+[[package]]
+name = "quant-strategy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "quant-backtest",
+ "quant-data",
+ "quant-portfolio",
+ "quant-risk",
+ "quant-signals",
+ "serde",
 ]
 
 [[package]]

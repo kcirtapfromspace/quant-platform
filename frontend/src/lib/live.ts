@@ -4,6 +4,7 @@ import { accountQuery, type Account } from './account';
 import { getApiKey } from './apiKey';
 import { cryptoQuery, type Crypto } from './crypto';
 import { LIVE, livePricesQuery, quotesQuery, type LivePrice, type Quote } from './queries';
+import { strategiesQuery } from './strategies';
 
 const FIRST_RETRY = 2_000;
 const SLOWEST_RETRY = 30_000;
@@ -56,6 +57,7 @@ export function useLiveUpdates(): boolean {
         }
         client.setQueryData(quotesQuery.queryKey, (quotes) => quotes && merge(quotes, news));
         void client.invalidateQueries({ queryKey: ['signals'] });
+        void client.invalidateQueries({ queryKey: strategiesQuery.queryKey });
       }
     }
 

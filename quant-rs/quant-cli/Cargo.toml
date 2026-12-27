@@ -23,6 +23,7 @@ quant-risk = { path = "../quant-risk" }
 quant-features = { path = "../quant-features" }
 quant-signals = { path = "../quant-signals" }
 quant-backtest = { path = "../quant-backtest" }
+quant-strategy = { path = "../quant-strategy" }
 clap = { version = "4", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"

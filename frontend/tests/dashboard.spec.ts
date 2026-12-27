@@ -3,6 +3,7 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { Account, Order, Position } from '../src/lib/account';
 import type { Crypto, CryptoPosition, Preview, Wallet } from '../src/lib/crypto';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
+import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
 
 const API_KEY = 'test-key';
 const LAST_DAY = Date.UTC(2026, 2, 27);
@@ -244,7 +245,66 @@ const PREVIEW: Preview = {
   liquidation_price: 1071.2,
 };
 
+const STRATEGY_DAYS = Array.from({ length: 300 }, (_, i) =>
+  new Date(LAST_DAY - (299 - i) * DAY).toISOString().slice(0, 10),
+);
+
+/** Its value grows by the same amount every day. */
+const strategy = (
+  key: string,
+  name: string,
+  growth: number,
+  book: Partial<Book> = {},
+): Strategy => {
+  const values = STRATEGY_DAYS.map((_, i) => 1 + i * growth);
+  const gain = values.at(-1)! - 1;
+  return {
+    key,
+    name,
+    rule: `The rule of ${name}.`,
+    since: '2026-03-20',
+    every: 5,
+    problem: null,
+    book: {
+      values,
+      all: { gain, yearly: gain, worst_fall: 0.1, volatility: 0.2, sharpe: 1 },
+      year: { gain, yearly: gain, worst_fall: 0.1, volatility: 0.2, sharpe: 1 },
+      since: { gain: 0.01, yearly: null, worst_fall: 0, volatility: null, sharpe: null },
+      traded_per_year: 40,
+      costs: 0.05,
+      invested: 0.9,
+      holdings: [
+        { symbol: 'NVDA', share: 0.5 },
+        { symbol: 'AAPL', share: 0.3 },
+      ],
+      next_in: 4,
+      changes: null,
+      ...book,
+    },
+  };
+};
+
+const STRATEGIES: StrategyResults = {
+  start: STRATEGY_DAYS[0]!,
+  as_of: '2026-03-27',
+  cost: 0.001,
+  days: STRATEGY_DAYS,
+  left_out: [],
+  strategies: [
+    strategy('equal', 'Equal shares', 0.001),
+    strategy('program', 'Trading program', 0.002, {
+      next_in: 1,
+      changes: [
+        { symbol: 'KO', from: 0, to: 0.2 },
+        { symbol: 'AAPL', from: 0.3, to: 0 },
+      ],
+    }),
+    strategy('trend', 'Trend', 0.0005),
+  ],
+};
+
 const ANSWERS: Record<string, unknown> = {
+  '/strategies/results': STRATEGIES,
   '/crypto': CRYPTO,
   '/crypto/preview': PREVIEW,
   '/strategies': [],
@@ -745,6 +805,83 @@ test.describe('crypto', () => {
   });
 });
 
+test.describe('strategies', () => {
+  const table = (page: Page) => page.getByRole('region', { name: 'Strategies' });
+  const reading = (page: Page) => page.locator('.chart .reading');
+
+  test('compares them with equal shares, and opens one', async ({ page }) => {
+    const { requests } = await open(page, '/strategies');
+    await expect(page.getByText(/^1 of 2 strategies gained more than equal shares/)).toContainText(
+      'since 1 Jun 2025, after costs. Measured against the ups and downs on the way, which is the Sharpe ratio, none did better.',
+    );
+    await expect(table(page).locator('tbody a')).toHaveText([
+      'Trading program',
+      'Equal shares',
+      'Trend',
+    ]);
+    await expect(table(page).locator('tbody tr').first()).toHaveText(
+      'Trading program+1.00%+59.80%+59.80%10%1.004%',
+    );
+    await expect(page.getByRole('heading', { level: 2 })).toHaveText('Trading program');
+
+    await table(page).getByRole('link', { name: 'Trend' }).click();
+    await expect(page).toHaveURL(/\/strategies\/trend$/);
+    await expect(page).toHaveTitle('Trend – Quant');
+    await expect(page.getByText('The rule of Trend.')).toBeVisible();
+    await expect(page.getByRole('img', { name: /What \$10,000 became with Trend/ })).toBeVisible();
+    await expect(page.getByText('It trades again in 4 trading days')).toBeVisible();
+    expect(requests.filter((path) => path === '/strategies/results')).toHaveLength(1);
+  });
+
+  test('starts both lines with the same money in every period', async ({ page }) => {
+    await open(page, '/strategies/program');
+    await expect(reading(page)).toHaveText(
+      '27 Mar 2026Trading program $15,980Equal shares $12,990',
+    );
+    await page.getByText('Since it was written').click();
+    // From 1.584 to 1.598, and from 1.292 to 1.299.
+    await expect(reading(page)).toHaveText(
+      '27 Mar 2026Trading program $10,088Equal shares $10,054',
+    );
+    await page.getByText('Each year as a table').click();
+    const years = page.getByRole('region', { name: 'Gain of each year' }).locator('tbody tr');
+    // 1.426 on the last day of 2025.
+    await expect(years).toHaveText([/^2026\+12\.06%/, /^2025\+42\.60%/]);
+  });
+
+  test('shows what the next trade changes', async ({ page }) => {
+    await open(page, '/strategies/program');
+    await expect(page.getByText('It trades at the next close.')).toBeVisible();
+    const stocks = page.getByRole('region', { name: 'Stocks of Trading program' });
+    await expect(stocks.locator('tbody tr')).toHaveText(['NVDA50%50%', 'AAPL30%0%', 'KO0%20%']);
+    await stocks.getByRole('link', { name: 'KO' }).click();
+    await expect(headline(page)).toHaveText('KO');
+  });
+
+  test('says when one has no results, or does not exist', async ({ page }) => {
+    const broken = { ...STRATEGIES.strategies[2]!, book: null, problem: 'a stock is missing' };
+    const strategies = [...STRATEGIES.strategies.slice(0, 2), broken];
+    const answers = { '/strategies/results': { ...STRATEGIES, strategies, left_out: ['ABC'] } };
+    await open(page, '/strategies/trend', { answers });
+    await expect(page.getByText('There are no results: a stock is missing.')).toBeVisible();
+    await expect(page.getByText(/^1 of 1 strategies/)).toBeVisible();
+    await expect(page.getByText(/^Left out, .*: ABC\.$/)).toBeVisible();
+    await page.goto('/strategies/nope');
+    await expect(headline(page)).toHaveText('There is no strategy at this address');
+  });
+
+  test('are asked for again when there are new prices', async ({ page }) => {
+    const { feeds, requests } = await open(page, '/strategies');
+    await expect(table(page)).toBeVisible();
+    const asked = () => requests.filter((path) => path === '/strategies/results').length;
+    expect(asked()).toBe(1);
+    await expect(async () => {
+      feeds.at(-1)!.send(JSON.stringify({ type: 'quote', data: quote('KO', 0.01) }));
+      await expect.poll(asked, { timeout: 500 }).toBeGreaterThan(1);
+    }).toPass();
+  });
+});
+
 test.describe('changing the paper account', () => {
   const HELD = POSITIONS[0]!;
   const WAITING: Order = { ...ORDERS[1]!, id: 'waiting', status: 'accepted', open: true };
@@ -1006,7 +1143,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       await page.setViewportSize({ width, height: 800 });
       await open(page);
-      for (const path of ['/', '/markets', '/markets/NVDA', '/crypto', '/orders', '/signals']) {
+      for (const path of [
+        '/',
+        '/markets',
+        '/markets/NVDA',
+        '/crypto',
+        '/strategies',
+        '/orders',
+        '/signals',
+      ]) {
         await page.goto(path);
         await expect(page.locator('.ticker').first()).toBeAttached();
         await expect(page.locator('.loading')).toHaveCount(0);

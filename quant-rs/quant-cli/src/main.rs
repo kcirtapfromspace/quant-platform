@@ -25,7 +25,6 @@
 ))]
 use antithesis_instrumentation as _;
 
-mod allocation;
 mod cmd_backtest;
 mod cmd_benchmark;
 mod cmd_ingest;

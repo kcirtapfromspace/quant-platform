@@ -256,6 +256,14 @@
       grid-template-columns: minmax(0, 1fr);
     }
   }
+  .holdings {
+    display: grid;
+    align-content: start;
+    gap: var(--s3);
+    & .table {
+      max-height: 26rem;
+    }
+  }
   .trade {
     display: grid;
     align-content: start;
@@ -297,7 +305,9 @@
         background: var(--bg);
       }
       & nav a {
-        padding: var(--s3) var(--s2);
+        padding: var(--s3) var(--s1);
+        font-size: clamp(0.75rem, 3.5vw, 0.9375rem);
+        font-stretch: 82%;
         border-bottom: 0;
         border-top: 2px solid transparent;
       }
@@ -701,6 +711,18 @@
       max-width: none;
       font-stretch: 90%;
       color: var(--muted);
+    }
+    /* The line in front of a name looks like the one in the chart. */
+    & .key::before {
+      content: '';
+      display: inline-block;
+      width: 1.25rem;
+      margin-right: var(--s1);
+      border-top: 2px solid var(--accent);
+      vertical-align: 0.25em;
+    }
+    & .key.other::before {
+      border-top: 2px dashed var(--edge);
     }
     & .canvas {
       height: clamp(18rem, 56dvh, 40rem);

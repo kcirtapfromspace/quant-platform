@@ -28,6 +28,7 @@ quant-rs/              # Rust compute kernels (required)
 ├── quant-risk/        # Position sizing, exposure limits, circuit breaker
 ├── quant-signals/     # Momentum, mean-reversion, trend-following kernels
 ├── quant-backtest/    # Vectorised backtest loop + performance metrics
+├── quant-strategy/    # The strategies, and one replay that treats all of them the same
 └── src/               # PyO3 extension module (quant_rs Python package)
 ```
 
@@ -162,6 +163,16 @@ uv run alembic downgrade -1
 ```
 
 ---
+
+### Adding a strategy
+
+A strategy is one entry in `quant-rs/quant-strategy/src/catalogue.rs`: a name, its rule in words, how
+often it decides, and a function that turns past prices into the share of the account for each
+stock. The dashboard then shows it next to the others, with the same start, the same costs and no
+sight of later prices.
+
+Set `since` to the day on which you write it, and do not change the rule afterwards. Its results
+before that day are hindsight. A better rule is a new strategy.
 
 ## Monitoring Stack
 

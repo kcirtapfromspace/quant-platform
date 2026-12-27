@@ -14,6 +14,7 @@ quant-oms = { path = "../quant-oms" }
 quant-risk = { path = "../quant-risk" }
 quant-features = { path = "../quant-features" }
 quant-signals = { path = "../quant-signals" }
+quant-strategy = { path = "../quant-strategy" }
 axum = { version = "0.8", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "compression-gzip"] }

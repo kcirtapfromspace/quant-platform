@@ -1,0 +1,16 @@
+[package]
+name = "quant-strategy"
+version = "0.1.0"
+edition = "2021"
+description = "The strategies, and one replay that treats all of them the same"
+
+[dependencies]
+quant-backtest = { path = "../quant-backtest" }
+quant-data = { path = "../quant-data" }
+quant-portfolio = { path = "../quant-portfolio" }
+quant-risk = { path = "../quant-risk" }
+quant-signals = { path = "../quant-signals" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
