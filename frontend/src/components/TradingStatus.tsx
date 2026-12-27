@@ -3,10 +3,16 @@ import { day } from '../lib/format';
 import { riskSnapshotQuery } from '../lib/queries';
 import { WarningIcon } from './WarningIcon';
 
-/** Preserve a recorded halt even when the latest refresh failed. */
+/**
+ * The loss limits of the program that places orders. Preserve a recorded halt even when the
+ * latest refresh failed.
+ */
 export function TradingStatus() {
   const { data, isPending, isError } = useQuery(riskSnapshotQuery);
-  if (isPending) return <p className="muted">Checking trading status…</p>;
+  if (isPending) return <p className="muted">Checking automatic orders…</p>;
+  if (!isError && data.dataStatus === 'unavailable' && data.circuitBreakerArmed === null) {
+    return <p className="muted">Automatic orders: nothing reported yet.</p>;
+  }
   const halted = data?.circuitBreakerArmed === true;
   const current = !isError && data?.dataStatus === 'available' && !!data.marketSession;
   let status = 'Halt status unknown';
@@ -20,7 +26,7 @@ export function TradingStatus() {
   const detail = isError ? 'refresh failed' : (data?.dataStatus ?? 'unavailable');
   return (
     <p className={halted ? 'down' : 'muted'}>
-      {(halted || !current) && <WarningIcon />} <strong>{status}</strong>
+      {(halted || !current) && <WarningIcon />} Automatic orders: <strong>{status}</strong>
       {data?.marketSession && ` · ${day(data.marketSession)}`}
       {!current && ` · Risk snapshot ${detail === 'available' ? 'undated' : detail}`}
     </p>

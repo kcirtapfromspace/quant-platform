@@ -11,6 +11,7 @@
 
 pub mod alpaca;
 pub mod auth;
+pub mod controls;
 pub mod crypto;
 pub mod error;
 pub mod gmx;
@@ -55,6 +56,8 @@ pub struct AppState {
     pub live: live::Live,
     /// The paper account for crypto. Empty unless [`crypto::start`] was called.
     pub crypto: crypto::Crypto,
+    /// Changes to the account at Alpaca. Refuses them unless [`live::start`] was called.
+    pub controls: controls::Controls,
 }
 
 impl AppState {
@@ -95,6 +98,7 @@ impl AppState {
             broadcast_tx,
             live: live::Live::default(),
             crypto: crypto::Crypto::default(),
+            controls: controls::Controls::default(),
         })
     }
 }
@@ -118,6 +122,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(routes::portfolio::get_portfolio_history),
         )
         .route("/account", get(routes::account::get_account))
+        .route(
+            "/account/positions/{symbol}/close",
+            post(routes::account::close_position),
+        )
+        .route(
+            "/account/orders/{id}/cancel",
+            post(routes::account::cancel_order),
+        )
+        .route("/account/stop", post(routes::account::stop_trading))
+        .route("/account/resume", post(routes::account::resume_trading))
         .route("/orders", get(routes::orders::get_orders))
         .route("/risk", get(routes::risk::get_risk))
         .route("/risk/snapshot", get(routes::risk::get_risk_snapshot))

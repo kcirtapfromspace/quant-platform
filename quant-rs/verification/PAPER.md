@@ -35,6 +35,12 @@ The dashboard distinguishes price dates from recording times and simulated fills
 - Buys reserve settled cash, buying power and gross capacity without sale proceeds. The default one-way cost estimate is 10 bp. Local fills deduct costs. Broker purchases use day limits at or below the reference mark and can expire. Exits and required trims can bypass the order minimum. Market sells can fill at adverse prices. See the [broker order contract](https://docs.alpaca.markets/us/reference/postorder) and [fractional share rules](https://docs.alpaca.markets/us/v1.1/docs/fractional-trading).
 - The metrics scraper expects `quant-metrics-secret`, key `token`, in the same namespace. Configure `QUANT_METRICS_TOKEN` separately from `QUANT_API_KEY`. A metrics bearer token works only on `/metrics`. Without a valid distinct token that endpoint still requires the normal API key. Never put the API key into the scrape configuration.
 
+## Stopping and closing by hand
+
+The dashboard can stop trading, cancel an open order and close a position. A stop is the account setting `suspend_trade` at Alpaca, so it holds for every program and every restart until a person lifts it. The runner checks it as `trade_suspended_by_user` and places nothing while it is set. It is independent of the loss limits: lifting it does not clear a halt.
+
+A position closed by hand differs from the runner's ledger. The next session then ends with "unreconciled position" and places no orders until the ledger is corrected.
+
 ## How execution is recorded
 
 Local simulation reserves cash before trading. It rejects a fee or cash change that would vanish in floating-point arithmetic, a monetary rounding error over $0.0000001 per step, or a quantity rounding error of half a nanoshare or more. These are precision guards on the accepted inputs. The [verification guide](README.md) describes the numeric limits. A rejected batch leaves the local session available for a corrected retry. The session claim, simulated orders and fills, positions, cash and risk entries commit together.

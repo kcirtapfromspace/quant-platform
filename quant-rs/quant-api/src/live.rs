@@ -79,6 +79,8 @@ pub struct SummaryView {
     pub n_short: usize,
     /// Alpaca does not accept orders for this account.
     pub blocked: bool,
+    /// A person stopped trading: Alpaca refuses new orders until that is lifted.
+    pub stopped: bool,
     /// From the values at the end of each day. Missing until Alpaca has sent them.
     pub past: Option<PastView>,
 }
@@ -106,6 +108,8 @@ pub struct PositionView {
     pub day_pnl: f64,
     /// Share of the account's value.
     pub weight: f64,
+    /// An order that closes it is waiting.
+    pub closing: bool,
 }
 
 /// The same shape as an item of `/api/v1/orders`.
@@ -121,6 +125,8 @@ pub struct OrderView {
     pub limit_price: Option<f64>,
     pub fill_price: Option<f64>,
     pub status: String,
+    /// It can still be filled, or cancelled.
+    pub open: bool,
     pub created_at: i64,
     pub filled_at: Option<i64>,
 }
@@ -234,6 +240,7 @@ impl Live {
 /// Starts asking Alpaca, for as long as the server runs.
 pub fn start(state: Arc<AppState>, alpaca: Alpaca) {
     state.live.write().account.connected = true;
+    state.controls.connect(alpaca.clone());
     tokio::spawn(async move {
         // Each builds on the one before: the account needs its past, and the prices need to know
         // which stocks are stored and held.
@@ -320,7 +327,7 @@ fn pause(state: &AppState, health: &Health, open: Duration) -> Duration {
     }
 }
 
-async fn refresh_account(state: &AppState, alpaca: &Alpaca) -> anyhow::Result<()> {
+pub(crate) async fn refresh_account(state: &AppState, alpaca: &Alpaca) -> anyhow::Result<()> {
     let (clock, account, positions, orders) = tokio::try_join!(
         alpaca.clock(),
         alpaca.account(),
@@ -405,6 +412,7 @@ fn account_view(
         .into_iter()
         .map(|position| PositionView {
             weight: ratio(position.market_value, account.equity),
+            closing: orders.iter().any(|order| order.closes(&position)),
             symbol: position.symbol,
             quantity: position.qty,
             avg_cost: position.avg_entry_price,
@@ -428,10 +436,8 @@ fn account_view(
         net_exposure: positions.iter().map(|p| p.market_value).sum(),
         n_long: positions.iter().filter(|p| p.quantity > 0.0).count(),
         n_short: positions.iter().filter(|p| p.quantity < 0.0).count(),
-        blocked: account.status != "ACTIVE"
-            || account.trading_blocked
-            || account.account_blocked
-            || account.trade_suspended_by_user,
+        blocked: account.status != "ACTIVE" || account.trading_blocked || account.account_blocked,
+        stopped: account.trade_suspended_by_user,
         past: past(closes, account.equity),
     };
     AccountView {
@@ -451,6 +457,7 @@ fn account_view(
 
 fn order_view(order: Order) -> OrderView {
     OrderView {
+        open: order.is_open(),
         id: order.id,
         symbol: order.symbol,
         side: order.side,
@@ -628,7 +635,7 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
     gauge(
         "quant_account_blocked",
         "Whether Alpaca refuses orders for the account.",
-        &[("", summary.map(|s| flag(s.blocked)))],
+        &[("", summary.map(|s| flag(s.blocked || s.stopped)))],
     );
 
     if crypto.active {

@@ -49,6 +49,7 @@ const ORDERS: Order[] = [
     limitPrice: 1,
     fillPrice: null,
     status: 'cancelled',
+    open: false,
     createdAt: LAST_DAY + 5 * DAY,
     filledAt: null,
   },
@@ -62,6 +63,7 @@ const ORDERS: Order[] = [
     limitPrice: null,
     fillPrice: 170.25,
     status: 'filled',
+    open: false,
     createdAt: LAST_DAY + 3 * DAY,
     filledAt: LAST_DAY + 3 * DAY,
   },
@@ -77,6 +79,7 @@ const POSITIONS: Position[] = [
     unrealized_pnl: 175.2,
     day_pnl: -12.5,
     weight: 0.4188,
+    closing: false,
   },
 ];
 
@@ -101,6 +104,7 @@ const ACCOUNT: Account = {
     n_long: 1,
     n_short: 0,
     blocked: false,
+    stopped: false,
     past: {
       highest: 5000,
       highest_on: '2026-03-20',
@@ -741,6 +745,118 @@ test.describe('crypto', () => {
   });
 });
 
+test.describe('changing the paper account', () => {
+  const HELD = POSITIONS[0]!;
+  const WAITING: Order = { ...ORDERS[1]!, id: 'waiting', status: 'accepted', open: true };
+  const STOPPED: Account = { ...ACCOUNT, summary: { ...ACCOUNT.summary!, stopped: true } };
+
+  /** Paths of the changes that the page asked for, in order. */
+  function changes(page: Page) {
+    const paths: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST') paths.push(new URL(request.url()).pathname);
+    });
+    return paths;
+  }
+
+  test('a position is closed only after a yes', async ({ page }) => {
+    const path = `/account/positions/${HELD.symbol}/close`;
+    const after = {
+      ...ACCOUNT,
+      positions: [{ ...HELD, closing: true }],
+      orders: [{ ...WAITING, symbol: HELD.symbol }, ...ORDERS],
+    };
+    await open(page, '/', { answers: { [path]: after } });
+    const asked = changes(page);
+    const button = page.getByRole('button', { name: `Close ${HELD.symbol}` });
+    await button.click();
+    const dialog = page.getByRole('dialog', { name: `Sell all 10 ${HELD.symbol}?` });
+    await expect(dialog).toContainText('The market is closed, so the order waits until it opens');
+    // Enter must not sell anything by accident.
+    await expect(dialog.getByRole('button', { name: 'Keep it' })).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(dialog).toBeHidden();
+    await expect(button).toBeFocused();
+    expect(asked).toEqual([]);
+
+    await button.click();
+    await dialog.getByRole('button', { name: `Sell 10 ${HELD.symbol}` }).click();
+    await expect(dialog).toBeHidden();
+    const row = page.getByRole('region', { name: 'Open positions' }).locator('tbody tr');
+    await expect(row).toContainText('Closing');
+    await expect(button).toHaveCount(0);
+    expect(asked).toEqual([`/api/v1${path}`]);
+  });
+
+  test('says why a position was not closed', async ({ page }) => {
+    await open(page, '/', { answers: { '/account': { ...STOPPED, market: OPEN_MARKET.market } } });
+    const reason = 'Alpaca refused this: new orders are blocked';
+    await page.route('**/account/positions/*/close', (route) =>
+      route.fulfill({ status: 422, json: { error: reason } }),
+    );
+    await page.getByRole('button', { name: `Close ${HELD.symbol}` }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('At the market price, about $1,675.20 now.');
+    await expect(dialog).toContainText('Trading is stopped, so Alpaca can refuse this.');
+    await dialog.getByRole('button', { name: /^Sell/ }).click();
+    await expect(dialog.getByRole('alert')).toContainText(reason);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+  });
+
+  test('a short position is bought back', async ({ page }) => {
+    const short = { ...HELD, quantity: -10, market_value: -1675.2 };
+    await open(page, '/', { answers: { '/account': { ...ACCOUNT, positions: [short] } } });
+    await page.getByRole('button', { name: `Close ${HELD.symbol}` }).click();
+    const dialog = page.getByRole('dialog', { name: `Buy back 10 ${HELD.symbol}?` });
+    await expect(dialog.getByRole('button', { name: `Buy 10 ${HELD.symbol}` })).toBeVisible();
+  });
+
+  test('trading is stopped and allowed again', async ({ page }) => {
+    await open(page, '/', {
+      answers: {
+        '/account': { ...ACCOUNT, orders: [WAITING, ...ORDERS] },
+        '/account/stop': STOPPED,
+        '/account/resume': ACCOUNT,
+      },
+    });
+    const asked = changes(page);
+    await page.getByRole('button', { name: 'Stop trading' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('It also cancels the open order.');
+    await dialog.getByRole('button', { name: 'Stop trading' }).click();
+    await expect(page.getByText('Trading is stopped.')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Allow trading' }).click();
+    await dialog.getByRole('button', { name: 'Allow trading' }).click();
+    await expect(page.getByText('Trading is stopped.')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Stop trading' })).toBeVisible();
+    expect(asked).toEqual(['/api/v1/account/stop', '/api/v1/account/resume']);
+  });
+
+  test('trading can be stopped while the account cannot be read', async ({ page }) => {
+    const unread: Account = { ...ACCOUNT, summary: null, positions: [], orders: [] };
+    const problem = 'Alpaca could not be reached';
+    await open(page, '/', { answers: { '/account': { ...unread, problem } } });
+    await expect(page.getByRole('button', { name: 'Stop trading' })).toBeVisible();
+    await open(page, '/', { answers: { '/account': { ...unread, connected: false } } });
+    await expect(page.getByText('No trading account is connected.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Stop trading' })).toHaveCount(0);
+  });
+
+  test('an open order is cancelled', async ({ page }) => {
+    const path = `/account/orders/${WAITING.id}/cancel`;
+    const answers = { '/account': { ...ACCOUNT, orders: [WAITING, ...ORDERS] }, [path]: ACCOUNT };
+    await open(page, '/orders', { answers });
+    const asked = changes(page);
+    // Only an open order has a button.
+    await expect(page.getByRole('button', { name: /^Cancel/ })).toHaveCount(1);
+    await page.getByRole('button', { name: /^Cancel/ }).click();
+    await expect(page.getByRole('button', { name: /^Cancel/ })).toHaveCount(0);
+    expect(asked).toEqual([`/api/v1${path}`]);
+  });
+});
+
 test('orders can be filtered by status', async ({ page }) => {
   await open(page, '/orders');
   const rows = page.getByRole('region', { name: 'Orders' }).locator('tbody tr');
@@ -829,7 +945,13 @@ test('a failed refresh never clears a reported halt', async ({ page }) => {
 });
 
 test('a partly filled order shows how many shares were filled', async ({ page }) => {
-  const order = { ...ORDERS[1], status: 'partially_filled', filledQuantity: 1e-9, filledAt: null };
+  const order = {
+    ...ORDERS[1],
+    status: 'partially_filled',
+    open: true,
+    filledQuantity: 1e-9,
+    filledAt: null,
+  };
   await open(page, '/orders', { answers: { '/account': { ...ACCOUNT, orders: [order] } } });
   const row = page.getByRole('row', { name: /Partially filled/ });
   await expect(row.getByRole('cell', { name: '12', exact: true })).toBeVisible();
@@ -894,6 +1016,14 @@ for (const colorScheme of ['light', 'dark'] as const) {
           () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
         );
         expect(overflow, `${path} scrolls sideways`).toBe(0);
+      }
+      await page.goto('/');
+      for (const name of [/^Close/, 'Stop trading']) {
+        await page.getByRole('button', { name }).click();
+        const { violations } = await new AxeBuilder({ page }).analyze();
+        expect(violations.map(({ id, nodes }) => `${name} ${id}: ${nodes[0]?.html}`)).toEqual([]);
+        await page.keyboard.press('Escape');
+        await expect(page.getByRole('dialog')).toHaveCount(0);
       }
     });
   }

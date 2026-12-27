@@ -1,5 +1,5 @@
-import { queryOptions } from '@tanstack/react-query';
-import { apiGet } from './apiClient';
+import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
+import { apiGet, apiPost } from './apiClient';
 import { LIVE } from './queries';
 
 export interface Position {
@@ -13,6 +13,8 @@ export interface Position {
   day_pnl: number;
   /** Share of the account's value. */
   weight: number;
+  /** An order that closes it is waiting. */
+  closing: boolean;
 }
 
 export interface Order {
@@ -25,6 +27,8 @@ export interface Order {
   limitPrice: number | null;
   fillPrice: number | null;
   status: string;
+  /** It can still be filled, or cancelled. */
+  open: boolean;
   createdAt: number;
   filledAt: number | null;
 }
@@ -43,6 +47,8 @@ export interface Summary {
   n_short: number;
   /** Alpaca accepts no orders for this account. */
   blocked: boolean;
+  /** A person stopped trading: Alpaca refuses new orders until that is lifted. */
+  stopped: boolean;
   past: {
     highest: number;
     /** Null when the account has never been worth more than now. */
@@ -69,3 +75,20 @@ export const accountQuery = queryOptions({
   queryKey: [LIVE, 'account'],
   queryFn: () => apiGet<Account>('/account'),
 });
+
+const change = (path: string) => apiPost<Account>(`/account/${path}`, {});
+
+export const closePosition = (symbol: string) =>
+  change(`positions/${encodeURIComponent(symbol)}/close`);
+export const cancelOrder = (id: string) => change(`orders/${encodeURIComponent(id)}/cancel`);
+export const stopTrading = () => change('stop');
+export const resumeTrading = () => change('resume');
+
+/** Runs a change, and shows the account that comes back. */
+export function useAccountChange(run: () => Promise<Account>) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: run,
+    onSuccess: (account) => client.setQueryData(accountQuery.queryKey, account),
+  });
+}

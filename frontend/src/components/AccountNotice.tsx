@@ -17,6 +17,13 @@ export function AccountNotice({ account }: { account: Account }) {
     );
   }
   if (!account.summary) return <p className="muted">Asking Alpaca…</p>;
+  if (account.summary.stopped) {
+    return (
+      <p className="warning">
+        <WarningIcon /> Trading is stopped. Alpaca refuses new orders for this account.
+      </p>
+    );
+  }
   if (account.summary.blocked) {
     return (
       <p className="warning">

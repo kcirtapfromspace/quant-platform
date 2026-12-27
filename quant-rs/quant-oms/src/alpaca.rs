@@ -129,6 +129,8 @@ struct AlpacaAccountResponse {
     last_equity: String,
     trading_blocked: bool,
     account_blocked: bool,
+    /// A person stopped trading, on the dashboard or at Alpaca.
+    trade_suspended_by_user: bool,
     cash: String,
     buying_power: String,
     portfolio_value: String,
@@ -216,6 +218,11 @@ impl Broker for AlpacaBrokerAdapter {
         let body: AlpacaAccountResponse = resp.json()?;
         if body.trading_blocked || body.account_blocked {
             return Err(BrokerError::Config("broker account is blocked".into()));
+        }
+        if body.trade_suspended_by_user {
+            return Err(BrokerError::Config(
+                "trading was stopped by a person".into(),
+            ));
         }
         Ok(AccountInfo {
             id: body.id,
@@ -606,6 +613,7 @@ mod tests {
                     "last_equity": "123000.00",
                     "account_blocked": false,
                     "trading_blocked": false,
+                    "trade_suspended_by_user": false,
                     "cash": "50000.00",
                     "buying_power": "200000.00",
                     "portfolio_value": "125000.50",
@@ -741,7 +749,11 @@ mod tests {
         for raw in ["", "NaN", "-inf", "garbage"] {
             assert!(parse_f64(raw).is_err());
         }
-        for (blocked, equity) in [(true, "12500"), (false, "")] {
+        for (blocked, stopped, equity) in [
+            (true, false, "12500"),
+            (false, true, "12500"),
+            (false, false, ""),
+        ] {
             let mut server = Server::new();
             let mock = server
                 .mock("GET", "/v2/account")
@@ -749,6 +761,7 @@ mod tests {
                 .with_body(
                     serde_json::json!({
                         "id":"account","account_blocked":false,"trading_blocked":blocked,
+                        "trade_suspended_by_user":stopped,
                         "equity":equity,"last_equity":"12500","portfolio_value":"12500",
                         "buying_power":"12400","cash":"12400","currency":"USD","status":"ACTIVE"
                     })

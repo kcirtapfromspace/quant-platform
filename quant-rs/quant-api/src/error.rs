@@ -17,18 +17,30 @@ pub enum ApiError {
     Unavailable(String),
 }
 
+impl ApiError {
+    /// What to tell the person who asked.
+    pub fn reason(&self) -> String {
+        match self {
+            ApiError::Internal(e) => e.to_string(),
+            ApiError::NotFound(text) | ApiError::Refused(text) | ApiError::Unavailable(text) => {
+                text.clone()
+            }
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
+        let status = match &self {
             ApiError::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
-                (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                StatusCode::INTERNAL_SERVER_ERROR
             }
-            ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
-            ApiError::Refused(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
-            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Refused(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
         };
-        (status, Json(json!({ "error": message }))).into_response()
+        (status, Json(json!({ "error": self.reason() }))).into_response()
     }
 }
 

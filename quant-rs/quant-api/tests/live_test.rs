@@ -206,13 +206,14 @@ async fn shows_the_account_as_alpaca_reports_it() {
     assert_eq!(account["positions"][0]["symbol"], "NVDA");
     assert_eq!(account["positions"][0]["quantity"], -100.0);
     assert_eq!(account["positions"][0]["weight"], -0.15);
+    assert_eq!(account["positions"][0]["closing"], false);
     assert_eq!(account["positions"][1]["day_pnl"], -120.5);
     assert_eq!(
         account["orders"][0],
         json!({
             "id": "order-2", "symbol": "AMD", "side": "buy", "type": "market",
             "quantity": 1.25, "filledQuantity": 1.25, "limitPrice": null, "fillPrice": 400.1,
-            "status": "partially_filled", "createdAt": 1_798_556_400_500_i64,
+            "status": "partially_filled", "open": true, "createdAt": 1_798_556_400_500_i64,
             "filledAt": 1_798_556_401_000_i64,
         })
     );

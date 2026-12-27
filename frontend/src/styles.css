@@ -379,6 +379,31 @@
     color: var(--on-accent);
     font-weight: 600;
   }
+  /* It can stand in a table, whose cells do not wrap and can be aligned to the right. */
+  dialog {
+    width: min(28rem, calc(100vw - 2 * var(--s4)));
+    margin: auto;
+    padding: var(--s6);
+    border: 1px solid var(--line);
+    border-radius: 0.5rem;
+    background: var(--surface);
+    color: var(--text);
+    white-space: normal;
+    text-align: start;
+    &[open] {
+      display: grid;
+      gap: var(--s3);
+    }
+    &::backdrop {
+      background: rgb(0 0 0 / 50%);
+    }
+    & form {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--s2);
+      margin-top: var(--s2);
+    }
+  }
   button.quiet {
     border-color: transparent;
     background: none;

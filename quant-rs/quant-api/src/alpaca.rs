@@ -1,22 +1,29 @@
-//! Reads the Alpaca paper account and live prices.
+//! The Alpaca paper account and live prices.
 //!
-//! This can only ask: nothing here places, changes or cancels an order. The address is that of
-//! the paper account, so a key for real money gets no answer.
+//! The address is that of the paper account, so a key for real money gets no answer. What changes
+//! the account is at the end of `impl Alpaca`: it can only end things, not open a position.
 
 use std::{collections::HashMap, time::Duration};
 
 use anyhow::{ensure, Context};
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::{
+    header::{HeaderMap, HeaderValue},
+    RequestBuilder,
+};
 use serde::{
     de::{DeserializeOwned, Error},
     Deserialize, Deserializer,
 };
+use serde_json::json;
+
+use crate::error::ApiError;
 
 const TRADING: &str = "https://paper-api.alpaca.markets/v2";
 const DATA: &str = "https://data.alpaca.markets/v2";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
 pub struct Alpaca {
     http: reqwest::Client,
     trading: String,
@@ -122,6 +129,75 @@ impl Alpaca {
             .filter_map(|(symbol, snapshot)| Some((symbol, snapshot?)))
             .collect())
     }
+
+    /// Orders that can still be filled, of one stock or of all.
+    pub async fn open_orders(&self, symbol: Option<&str>) -> anyhow::Result<Vec<Order>> {
+        let one = symbol.map(|symbol| format!("&symbols={symbol}"));
+        self.get(format!(
+            "{}/orders?status=open&limit=500{}",
+            self.trading,
+            one.unwrap_or_default()
+        ))
+        .await
+    }
+
+    /// Sends a change. The answer is only that Alpaca took it, not that it is done.
+    async fn change(&self, request: RequestBuilder) -> Result<String, ApiError> {
+        let lost = |problem: reqwest::Error| {
+            tracing::warn!("a change got no answer: {}", problem.without_url());
+            ApiError::Unavailable(
+                "Alpaca did not answer, so it is not known whether this was done. It is safe to try again."
+                    .into(),
+            )
+        };
+        let answer = request.send().await.map_err(lost)?;
+        let status = answer.status();
+        let body = answer.text().await.map_err(lost)?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        #[derive(Deserialize)]
+        struct Reason {
+            message: String,
+        }
+        let reason = serde_json::from_str(&body)
+            .map_or_else(|_| format!("error {status}"), |Reason { message }| message);
+        Err(if status.is_client_error() {
+            ApiError::Refused(format!("Alpaca refused this: {reason}"))
+        } else {
+            ApiError::Unavailable(format!("Alpaca could not do this: {reason}"))
+        })
+    }
+
+    /// Makes Alpaca refuse every new order for the account, whichever program sends it, or
+    /// accept them again. It stays that way until it is changed.
+    pub async fn suspend(&self, suspend: bool) -> Result<(), ApiError> {
+        #[derive(Deserialize)]
+        struct Settings {
+            suspend_trade: bool,
+        }
+        let url = format!("{}/account/configurations", self.trading);
+        let body = json!({ "suspend_trade": suspend });
+        let answer = self.change(self.http.patch(url).json(&body)).await?;
+        match serde_json::from_str::<Settings>(&answer) {
+            Ok(now) if now.suspend_trade == suspend => Ok(()),
+            _ => Err(ApiError::Unavailable(
+                "Alpaca did not confirm the change. Try again.".into(),
+            )),
+        }
+    }
+
+    pub async fn cancel(&self, order: &str) -> Result<(), ApiError> {
+        let url = format!("{}/orders/{order}", self.trading);
+        self.change(self.http.delete(url)).await.map(drop)
+    }
+
+    /// Sends a market order over the whole position. Alpaca knows its size at that moment, so
+    /// this cannot sell more than there is, however often it is sent.
+    pub async fn close(&self, symbol: &str) -> Result<(), ApiError> {
+        let url = format!("{}/positions/{symbol}", self.trading);
+        self.change(self.http.delete(url)).await.map(drop)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -187,6 +263,27 @@ pub struct Order {
     pub status: String,
     pub created_at: DateTime<Utc>,
     pub filled_at: Option<DateTime<Utc>>,
+}
+
+impl Order {
+    /// Whether it can still be filled. A state that is not known here counts as open.
+    pub fn is_open(&self) -> bool {
+        !matches!(
+            self.status.as_str(),
+            "filled" | "canceled" | "expired" | "rejected" | "replaced"
+        )
+    }
+
+    /// Whether it is about to close the whole position.
+    pub fn closes(&self, position: &Position) -> bool {
+        let side = if position.qty > 0.0 { "sell" } else { "buy" };
+        let left = self.qty.map_or(0.0, |qty| qty - self.filled_qty);
+        self.is_open()
+            && self.symbol == position.symbol
+            && self.kind == "market"
+            && self.side == side
+            && left >= position.qty.abs()
+    }
 }
 
 #[derive(Debug, Deserialize)]

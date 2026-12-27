@@ -3,7 +3,8 @@ import { useState } from 'react';
 import { AccountNotice } from '../components/AccountNotice';
 import { DataTable, type Column } from '../components/DataTable';
 import { StockLink } from '../components/StockLink';
-import { accountQuery, type Order } from '../lib/account';
+import { TradingSwitch } from '../components/TradingSwitch';
+import { accountQuery, cancelOrder, useAccountChange, type Order } from '../lib/account';
 import { count, moment, money, sentence } from '../lib/format';
 
 const optionalMoney = (value: number | null) => (value === null ? '–' : money(value));
@@ -40,6 +41,32 @@ const columns: Column<Order>[] = [
   { label: 'Status', value: (o) => o.status, show: (o) => sentence(o.status) },
 ];
 
+const cancelColumn: Column<Order> = {
+  label: 'Cancel',
+  show: (order) => order.open && <CancelButton order={order} />,
+};
+
+function CancelButton({ order }: { order: Order }) {
+  const cancel = useAccountChange(() => cancelOrder(order.id));
+  return (
+    <>
+      <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
+        {cancel.isPending ? 'Cancelling…' : 'Cancel'}
+        <span className="unseen">
+          {' '}
+          the order to {order.side} {order.symbol}
+        </span>
+      </button>
+      {cancel.isError && (
+        <span className="warning" role="alert">
+          {' '}
+          {cancel.error.message}
+        </span>
+      )}
+    </>
+  );
+}
+
 export default function Orders() {
   const { data: account } = useSuspenseQuery(accountQuery);
   const { orders } = account;
@@ -57,10 +84,11 @@ export default function Orders() {
       <title>Orders – Quant</title>
       <h1>{orders.length === 0 ? 'No orders yet' : 'Orders'}</h1>
       <p className="muted">
-        The newest orders of your paper account at Alpaca. Placing and cancelling them is not
-        possible here yet.
+        The newest orders of your paper account at Alpaca. You can close a position on the{' '}
+        <a href="/">overview</a>. Placing other orders is not possible here yet.
       </p>
       <AccountNotice account={account} />
+      <TradingSwitch account={account} />
       {statuses.length > 1 && (
         <fieldset className="choices">
           <legend className="unseen">Show orders by status</legend>
@@ -81,7 +109,7 @@ export default function Orders() {
         <DataTable
           caption="Orders"
           rows={shown}
-          columns={columns}
+          columns={shown.some((order) => order.open) ? [...columns, cancelColumn] : columns}
           rowKey={(o) => o.id}
           sortedBy={{ label: 'Placed', descending: true }}
         />

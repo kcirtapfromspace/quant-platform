@@ -1,13 +1,21 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { AccountNotice } from '../components/AccountNotice';
 import { Change } from '../components/Change';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { DataTable, type Column } from '../components/DataTable';
 import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
 import { TradingStatus } from '../components/TradingStatus';
-import { accountQuery, type Position, type Summary } from '../lib/account';
+import { TradingSwitch } from '../components/TradingSwitch';
+import {
+  accountQuery,
+  closePosition,
+  type Account,
+  type Position,
+  type Summary,
+} from '../lib/account';
 import {
   change,
   count,
@@ -18,6 +26,7 @@ import {
   price,
   sentence,
   share,
+  soon,
   weekday,
 } from '../lib/format';
 import {
@@ -224,19 +233,30 @@ const positionColumns: Column<Position>[] = [
 function PaperAccount() {
   const { data: account } = useSuspenseQuery(accountQuery);
   const { summary, positions, orders } = account;
-  if (!summary) return <AccountNotice account={account} />;
   const last = orders[0];
+  if (!summary) {
+    return (
+      <>
+        <AccountNotice account={account} />
+        <TradingSwitch account={account} />
+      </>
+    );
+  }
   return (
     <>
       <AccountNotice account={account} />
       <Worth summary={summary} />
+      <TradingSwitch account={account} />
       {positions.length === 0 ? (
         <p>No open positions.</p>
       ) : (
         <DataTable
           caption="Open positions"
           rows={positions}
-          columns={positionColumns}
+          columns={[
+            ...positionColumns,
+            { label: 'Close', show: (p) => <CloseButton position={p} account={account} /> },
+          ]}
           rowKey={(p) => p.symbol}
           sortedBy={{ label: 'Value', descending: true }}
         />
@@ -250,6 +270,34 @@ function PaperAccount() {
         <p>No orders yet.</p>
       )}
     </>
+  );
+}
+
+function CloseButton({ position, account }: { position: Position; account: Account }) {
+  const { symbol, quantity, market_value: value, closing } = position;
+  if (closing) return <span className="muted">Closing</span>;
+  const { market, orders, summary } = account;
+  const shares = `${count(Math.abs(quantity))} ${symbol}`;
+  const waits = market && !market.open;
+  return (
+    <ConfirmButton
+      label="Close"
+      about={symbol}
+      question={quantity > 0 ? `Sell all ${shares}?` : `Buy back ${shares}?`}
+      confirm={quantity > 0 ? `Sell ${shares}` : `Buy ${shares}`}
+      cancel="Keep it"
+      act={() => closePosition(symbol)}
+    >
+      <p>
+        {waits
+          ? `The market is closed, so the order waits until it opens, ${soon(market.next_open)}. It then gets the price of that moment. At the last close this was worth ${money(Math.abs(value))}.`
+          : `At the market price, about ${money(Math.abs(value))} now.`}
+      </p>
+      {orders.some((order) => order.open && order.symbol === symbol) && (
+        <p>Its open orders are cancelled first.</p>
+      )}
+      {summary?.stopped && <p>Trading is stopped, so Alpaca can refuse this.</p>}
+    </ConfirmButton>
   );
 }
 
