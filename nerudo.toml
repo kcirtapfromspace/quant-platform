@@ -1,0 +1,15 @@
+# Landing rules of kcirtapfromspace/quant-platform. Only the nerudo sequencer writes main: agents and people
+# push branches (each push opens a pull request), and the sequencer merges them in
+# batches. A change to this file waits for a maintainer's seal.
+
+[seals]
+governance = ["nerudo.toml"]
+
+[seals.require]
+governance = { roles = ["maintainer"], count = 1 }
+
+[[approvers]]
+name = "kcirtapfromspace"
+key = "1d730dd50c58b92e09f4e4250653b59056a768f191394f4945c9228e380696c8"
+roles = ["maintainer"]
+account = { id = "nrd_4cfff9be55edd8ce9f96ae9038ac1e13", issuer = "73066c885366090b095509cef328494ed43d6c104c018685fc35fccd0701b2eb" }
