@@ -13,11 +13,11 @@ concurrency:
 jobs:
   # ---------------------------------------------------------------------------
   # Rust — fmt, clippy, and tests for all workspace crates
-  # Runs on self-hosted ARM64 runner (Turing Pi cluster, native, no QEMU).
+  # Runs on a GitHub-hosted ARM64 runner (native, no QEMU).
   # ---------------------------------------------------------------------------
   rust:
     name: Rust
-    runs-on: [self-hosted, linux, arm64]
+    runs-on: ubuntu-24.04-arm
     defaults:
       run:
         working-directory: quant-rs
