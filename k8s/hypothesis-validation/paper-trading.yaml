@@ -25,8 +25,6 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
     spec:
-      imagePullSecrets:
-        - name: ghcr-creds
       securityContext:
         fsGroup: 999
         runAsUser: 999
@@ -45,7 +43,7 @@ spec:
         # quant serve is now the full REST+WebSocket API gateway (quant-api crate).
         # Port 8080. Requires QUANT_API_KEY and QUANT_API_CORS_ORIGIN.
         - name: quant-server
-          image: ghcr.io/kcirtapfromspace/quant-rs:latest
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
           imagePullPolicy: Always
           command:
             - /usr/local/bin/quant
@@ -97,7 +95,7 @@ spec:
         #   QUANT_DD_CIRCUIT_BREAKER=0.08  → 8% MaxDD hard stop
         #   QUANT_DAILY_PNL_HALT=-0.03     → -3% daily P&L halt
         - name: run-e
-          image: ghcr.io/kcirtapfromspace/quant-rs:latest
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
           imagePullPolicy: Always
           command:
             - /usr/local/bin/quant

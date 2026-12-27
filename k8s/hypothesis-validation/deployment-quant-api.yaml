@@ -1,6 +1,6 @@
 # quant-api: Axum REST + WebSocket gateway for the trading dashboard
 # Namespace: hypothesis-validation
-# Image: ghcr.io/kcirtapfromspace/quant-api:latest (ARM64)
+# Image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-api:latest (ARM64)
 # QUA-111 delivers the image; QUA-109 deploys it here.
 apiVersion: apps/v1
 kind: Deployment
@@ -27,8 +27,6 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
     spec:
-      imagePullSecrets:
-        - name: ghcr-creds
       securityContext:
         fsGroup: 999
         runAsUser: 999
@@ -45,7 +43,7 @@ spec:
         # on talos-ssm-o4m (engine stopped, reattach pending). Re-add once Longhorn stabilizes.
       containers:
         - name: quant-api
-          image: ghcr.io/kcirtapfromspace/quant-api:latest
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-api:latest
           imagePullPolicy: Always
           env:
             - name: PORT

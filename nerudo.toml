@@ -1,12 +1,27 @@
-# Landing rules of kcirtapfromspace/quant-platform. Only the nerudo sequencer writes main: agents and people
-# push branches (each push opens a pull request), and the sequencer merges them in
-# batches. A change to this file waits for a maintainer's seal.
+# Landing rules of kcirtapfromspace/quant-platform. Only Nerudo's sequencer writes main:
+# pushing a branch opens a pull request, and it lands once the jobs below pass.
 
+# What decides how changes are checked and published waits for the owner's passkey. That
+# includes .github: main is copied to GitHub, which would run any workflow found there.
 [seals]
-governance = ["nerudo.toml"]
+governance = ["nerudo.toml", ".nerudo/**", ".github/**"]
 
 [seals.require]
 governance = { roles = ["maintainer"], count = 1 }
+
+# Checks before landing, each in a fresh VM on our own runner.
+[ci]
+workflow = ".nerudo/workflows/ci.yml"
+jobs = ["rust", "web"]
+labels = ["quant-ci"]
+timeout = 2700
+
+# After landing, on our deploy runner only: push the images to the cluster's registry, and
+# copy main to github.com/kcirtapfromspace/quant-platform, which is a read-only mirror.
+[deploy]
+workflow = ".nerudo/workflows/deploy.yml"
+jobs = ["images", "mirror"]
+timeout = 3600
 
 [[approvers]]
 name = "kcirtapfromspace"

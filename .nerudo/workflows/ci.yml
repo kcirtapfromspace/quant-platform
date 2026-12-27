@@ -1,0 +1,67 @@
+# Checks a change must pass before it lands. nerudo.toml selects this file and its jobs;
+# the trigger below is not read. Each job runs in a fresh VM from .nerudo/ci/Dockerfile.
+name: ci
+on: merge_group
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# The root filesystem is read-only and every job starts empty, so caches live in the workspace.
+env:
+  CARGO_HOME: /workspace/.cache/cargo
+  CARGO_TARGET_DIR: /workspace/.cache/target
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  npm_config_cache: /workspace/.cache/npm
+  npm_config_audit: "false"
+  npm_config_fund: "false"
+  # Debug information is most of a debug build's size, and nothing here reads it.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  rust:
+    runs-on: quant-ci
+    timeout-minutes: 45
+    steps:
+      - &checkout
+        name: Check out the change
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          header="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$header"
+          git init -q .
+          git fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+$GITHUB_REF:refs/remotes/origin/job"
+          git checkout -q --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='%H %s'
+
+      - name: Format
+        working-directory: quant-rs
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: quant-rs
+        run: cargo clippy --workspace --locked -- -D warnings
+
+      - name: Tests
+        working-directory: quant-rs
+        run: cargo test --workspace --locked
+
+  web:
+    runs-on: quant-ci
+    timeout-minutes: 15
+    steps:
+      - *checkout
+
+      - name: Build the trading frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Build the dashboard
+        working-directory: demo
+        run: npm ci && npm run build

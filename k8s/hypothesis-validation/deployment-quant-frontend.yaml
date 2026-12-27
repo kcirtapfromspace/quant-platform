@@ -1,7 +1,7 @@
 # quant-frontend: nginx serving the React 19 trading dashboard SPA
 # Proxies /api/ and /ws to the quant-api service (cluster-internal)
 # Namespace: hypothesis-validation
-# Image: ghcr.io/kcirtapfromspace/quant-frontend:latest (ARM64)
+# Image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-frontend:latest (ARM64)
 # QUA-110 delivers the image; QUA-109 deploys it here.
 apiVersion: apps/v1
 kind: Deployment
@@ -27,15 +27,13 @@ spec:
         app: quant-frontend
         component: frontend
     spec:
-      imagePullSecrets:
-        - name: ghcr-creds
       volumes:
         - name: nginx-config
           configMap:
             name: nginx-frontend-config
       containers:
         - name: quant-frontend
-          image: ghcr.io/kcirtapfromspace/quant-frontend:latest
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-frontend:latest
           imagePullPolicy: Always
           volumeMounts:
             - name: nginx-config

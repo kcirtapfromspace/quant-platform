@@ -177,15 +177,15 @@ docker compose up -d
 
 ## CI/CD
 
-GitHub Actions runs on every push and PR to `main` / `develop`:
+The repository lives on [Nerudo](https://nerudo.dev/kcirtapfromspace/quant-platform). GitHub
+is a read-only mirror: `main` is copied there after each landing. Push a branch to Nerudo to
+open a pull request; it lands once these pass:
 
-1. **Rust** — `cargo fmt --check` + `cargo clippy` + `cargo test` for all Rust crates
-2. **Lint** — `ruff check` + `ruff format --check`
-3. **Type Check** — `mypy`
-4. **Tests** — `maturin develop --release` then `pytest` with TimescaleDB + Redis service containers
-5. **Docker Build** — validates the image builds cleanly (depends on all prior jobs)
+1. **Rust**: `cargo fmt --check`, `cargo clippy` and `cargo test`
+2. **Web**: builds of the trading frontend and the dashboard
 
-See `.github/workflows/ci.yml` for full configuration.
+After a landing, the images are built and pushed to the cluster's registry. See `nerudo.toml`
+and `.nerudo/workflows/`.
 
 ---
 

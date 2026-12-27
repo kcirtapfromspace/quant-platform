@@ -22,8 +22,6 @@ spec:
       annotations:
         prometheus.io/scrape: "false"
     spec:
-      imagePullSecrets:
-        - name: ghcr-creds
       securityContext:
         fsGroup: 999
         runAsUser: 999
@@ -35,7 +33,7 @@ spec:
             readOnly: true
       containers:
         - name: quant-dashboard
-          image: ghcr.io/kcirtapfromspace/quant-dashboard:latest
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-dashboard:latest
           imagePullPolicy: Always
           ports:
             - name: http
