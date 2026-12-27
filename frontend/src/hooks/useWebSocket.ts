@@ -1,4 +1,5 @@
 import { useEffect, useRef, useCallback, useState } from 'react';
+import { getApiKey } from '../lib/apiKey';
 import type { Quote, Order, Portfolio, OhlcvBar, OrderBook, StrategyState, WsMessage } from '../types';
 
 interface UseWebSocketReturn {
@@ -31,7 +32,9 @@ export function useWebSocket(): UseWebSocketReturn {
 
   const connect = useCallback(() => {
     const wsUrl = resolveWsUrl();
-    const ws = new WebSocket(wsUrl);
+    // A browser cannot set headers here, and a key in the URL would end up in logs, so the
+    // key travels as a subprotocol. The API answers with the first one.
+    const ws = new WebSocket(wsUrl, ['quant', `api-key.${getApiKey()}`]);
     wsRef.current = ws;
 
     ws.onopen = () => setConnected(true);

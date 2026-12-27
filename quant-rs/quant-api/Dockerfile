@@ -46,8 +46,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /build/target/release/quant-api /usr/local/bin/quant-api
 
 # Environment defaults — override at runtime via k8s env / docker -e.
-ENV QUANT_API_KEY=changeme \
-    QUANT_DB_PATH=/data/quant.duckdb \
+# QUANT_API_KEY has none on purpose: without it the server refuses every request.
+ENV QUANT_DB_PATH=/data/quant.duckdb \
     OMS_DB_PATH=/data/oms.db \
     METRICS_PATH=/data/metrics.prom \
     BACKTEST_RESULTS_DIR=/data/backtest-results \

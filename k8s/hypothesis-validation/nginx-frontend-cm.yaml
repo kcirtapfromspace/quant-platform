@@ -1,5 +1,7 @@
 # nginx ConfigMap for quant-frontend: overrides the Dockerfile-embedded config.
 # Listens on 8080, proxies /api/ and /ws to quant-api (cluster-internal).
+# Never add X-API-Key here: nginx would then vouch for every visitor. The dashboard asks
+# each user for the key and sends it.
 # QUA-109: Dockerfile bakes a port-80-only config; this ConfigMap override fixes it.
 apiVersion: v1
 kind: ConfigMap

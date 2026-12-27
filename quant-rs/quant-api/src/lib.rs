@@ -3,7 +3,7 @@
 //! # Architecture
 //!
 //! - [`AppState`] is shared across all handlers via `Arc`.
-//! - REST routes are under `/api/v1/` and are reachable from the frontend ingress.
+//! - REST routes are under `/api/v1/` and need the API key, like `/ws`.
 //! - The WebSocket endpoint at `/ws` pushes live price ticks and position updates.
 //! - A background Tokio task drives the WebSocket broadcast channel.
 
@@ -15,7 +15,8 @@ pub mod ws;
 use std::sync::Arc;
 
 use axum::{
-    http::{header, HeaderValue, Method},
+    http::{header, HeaderName, HeaderValue, Method},
+    middleware,
     routing::get,
     Router,
 };
@@ -83,11 +84,13 @@ impl AppState {
 ///
 /// Security properties:
 /// - `/health` is public (k8s liveness probe).
-/// - `/api/v1/*` routes are exposed behind the cluster ingress/Tailscale perimeter.
-/// - `/ws` is exposed for browser clients without custom header requirements.
+/// - `/api/v1/*` and `/ws` need the API key and refuse every request when none is
+///   configured. See [`auth::require_api_key`] for how clients send it.
 /// - CORS is restricted to `QUANT_API_CORS_ORIGIN` env var (default:
 ///   `https://dashboard.tail16ecc2.ts.net`).  Wildcard origin is rejected.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let auth_layer = middleware::from_fn_with_state(state.clone(), auth::require_api_key);
+
     let api_routes = Router::new()
         .route("/portfolio", get(routes::portfolio::get_portfolio))
         .route(
@@ -106,7 +109,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/market/quotes", get(routes::market::get_quotes))
         .route("/market/ohlcv", get(routes::market::get_ohlcv))
-        .route("/watchlist", get(routes::market::get_watchlist));
+        .route("/watchlist", get(routes::market::get_watchlist))
+        .route_layer(auth_layer.clone());
 
     // CORS: read allowed origin from env; no wildcard fallback.
     let cors_origin = std::env::var("QUANT_API_CORS_ORIGIN")
@@ -118,12 +122,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(routes::health::health))
         .nest("/api/v1", api_routes)
-        .route("/ws", get(ws::ws_handler))
+        .route("/ws", get(ws::ws_handler).route_layer(auth_layer))
         .layer(
             CorsLayer::new()
                 .allow_origin(allowed_origin)
                 .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-                .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+                .allow_headers([
+                    header::CONTENT_TYPE,
+                    header::AUTHORIZATION,
+                    HeaderName::from_static("x-api-key"),
+                ])
                 .allow_credentials(false),
         )
         .layer(CompressionLayer::new())

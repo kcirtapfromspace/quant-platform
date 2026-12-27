@@ -51,7 +51,9 @@ pub fn new_broadcast() -> (broadcast::Sender<WsEvent>, broadcast::Receiver<WsEve
 }
 
 pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    // Browsers drop the connection unless the answer names a protocol they offered.
+    ws.protocols(["quant"])
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {

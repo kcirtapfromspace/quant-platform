@@ -6,6 +6,8 @@ type MockFrame = {
   delayMs?: number;
 };
 
+const API_KEY = 'test-key';
+
 const DEFAULT_QUOTES = [
   {
     symbol: 'AAPL',
@@ -233,6 +235,7 @@ async function installMockWebSocket(page: Page, frames: MockFrame[] = DEFAULT_WS
       static CLOSED = 3;
 
       url: string;
+      protocols: string[];
       readyState = MockWebSocket.CONNECTING;
       onopen: ((event: Event) => void) | null = null;
       onmessage: ((event: MessageEvent) => void) | null = null;
@@ -245,8 +248,9 @@ async function installMockWebSocket(page: Page, frames: MockFrame[] = DEFAULT_WS
         error: new Set(),
       };
 
-      constructor(url: string) {
+      constructor(url: string, protocols: string[] = []) {
         this.url = url;
+        this.protocols = protocols;
         MockWebSocket.instances.push(this);
         window.setTimeout(() => {
           this.readyState = MockWebSocket.OPEN;
@@ -304,8 +308,11 @@ async function installMockWebSocket(page: Page, frames: MockFrame[] = DEFAULT_WS
   }, frames);
 }
 
-async function mockApi(page: Page) {
+async function mockApi(page: Page, acceptedKey = () => API_KEY) {
   await page.route('**/api/v1/**', async (route) => {
+    if (route.request().headers()['x-api-key'] !== acceptedKey()) {
+      return route.fulfill({ status: 401, json: { error: 'invalid or missing X-API-Key' } });
+    }
     const url = new URL(route.request().url());
     const path = url.pathname.replace('/api/v1', '');
 
@@ -348,6 +355,7 @@ async function mockApi(page: Page) {
 }
 
 async function gotoDashboard(page: Page) {
+  await page.addInitScript((key) => localStorage.setItem('quant-api-key', key), API_KEY);
   await installMockWebSocket(page);
   await mockApi(page);
   await page.goto('/');
@@ -358,6 +366,49 @@ async function gotoDashboard(page: Page) {
 async function openSidebarView(page: Page, label: string) {
   await page.getByRole('button', { name: label }).click();
 }
+
+test('asks for the API key, checks it and remembers it', async ({ page }) => {
+  await installMockWebSocket(page);
+  await mockApi(page);
+  await page.goto('/');
+
+  const keyInput = page.getByLabel('API key');
+  await keyInput.fill('wrong-key');
+  await page.getByRole('button', { name: 'Open dashboard' }).click();
+  await expect(page.getByRole('alert')).toHaveText('The API did not accept this key.');
+  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeHidden();
+
+  await keyInput.fill(` ${API_KEY} `);
+  await page.getByRole('button', { name: 'Open dashboard' }).click();
+  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
+  // Vite's own socket goes through the mock too; the dashboard's is the one at /ws.
+  const sockets = await page.evaluate(() =>
+    (window.WebSocket as unknown as { instances: { url: string; protocols: string[] }[] }).instances
+      .filter((socket) => new URL(socket.url).pathname === '/ws')
+      .map(({ url, protocols }) => ({ url, protocols })),
+  );
+  expect(sockets.length).toBeGreaterThan(0);
+  for (const socket of sockets) {
+    expect(socket.protocols).toEqual(['quant', `api-key.${API_KEY}`]);
+    expect(socket.url).not.toContain(API_KEY);
+  }
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
+});
+
+test('asks again when the API stops accepting the key', async ({ page }) => {
+  let accepted = API_KEY;
+  await installMockWebSocket(page);
+  await mockApi(page, () => accepted);
+  await page.goto('/');
+  await page.getByLabel('API key').fill(API_KEY);
+  await page.getByRole('button', { name: 'Open dashboard' }).click();
+  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
+
+  accepted = 'new-key';
+  await expect(page.getByLabel('API key')).toBeVisible({ timeout: 15_000 });
+});
 
 test('live trading updates quotes over websocket without a refresh', async ({ page }) => {
   await gotoDashboard(page);

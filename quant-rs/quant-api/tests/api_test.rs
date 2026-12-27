@@ -202,31 +202,110 @@ async fn health_returns_public_status_payload() {
     assert!(json["version"].as_str().is_some());
 }
 
+const PROTECTED: [&str; 13] = [
+    "/api/v1/portfolio",
+    "/api/v1/portfolio/history",
+    "/api/v1/orders",
+    "/api/v1/risk",
+    "/api/v1/risk/snapshot",
+    "/api/v1/signals",
+    "/api/v1/strategies",
+    "/api/v1/history/AAPL",
+    "/api/v1/backtest/latest",
+    "/api/v1/market/quotes",
+    "/api/v1/market/ohlcv?symbol=AAPL&interval=5m",
+    "/api/v1/watchlist",
+    "/ws",
+];
+
 #[tokio::test]
-async fn api_routes_are_public_for_ingress_clients() {
+async fn api_routes_and_websocket_need_the_key() {
+    let fixture = TestFixture::seeded();
+
+    for uri in PROTECTED {
+        for key in [None, Some("wrong-key"), Some("")] {
+            let response = send_request(fixture.state.clone(), uri, key).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri} with {key:?}"
+            );
+        }
+        let response = send_request(fixture.state.clone(), uri, Some(API_KEY)).await;
+        assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_in_the_url_is_not_accepted() {
     let fixture = TestFixture::auth_only();
 
-    for uri in [
-        "/api/v1/portfolio",
-        "/api/v1/orders",
-        "/api/v1/risk",
-        "/api/v1/signals",
-        "/api/v1/market/quotes",
-        "/api/v1/backtest/latest",
-    ] {
-        let (missing_status, _missing_json) = json_response(fixture.state.clone(), uri, None).await;
-        assert_ne!(missing_status, StatusCode::UNAUTHORIZED, "{uri}");
+    for path in ["/ws", "/api/v1/orders"] {
+        let uri = format!("{path}?api_key={API_KEY}");
+        let response = send_request(fixture.state.clone(), &uri, None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
 
-        let (wrong_status, _wrong_json) =
-            json_response(fixture.state.clone(), uri, Some("wrong-key")).await;
-        assert_ne!(wrong_status, StatusCode::UNAUTHORIZED, "{uri}");
+#[tokio::test]
+async fn nothing_is_served_when_the_server_has_no_key() {
+    for configured in [None, Some(String::new())] {
+        let state = quant_api::AppState::new_with_key(":memory:", None, "", "", configured.clone());
+        for key in [None, Some(""), Some(API_KEY)] {
+            let response = send_request(state.clone(), "/api/v1/orders", key).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "server key {configured:?}, client key {key:?}"
+            );
+        }
+    }
+}
+
+/// Over a real connection, as a browser does it: the key is a subprotocol, and the answer
+/// must name one that the browser offered.
+#[tokio::test]
+async fn websocket_takes_the_key_as_a_subprotocol() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = TestFixture::auth_only();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = quant_api::build_router(fixture.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for (offered, status) in [
+        (format!("quant, api-key.{API_KEY}"), "101"),
+        ("quant, api-key.wrong-key".to_string(), "401"),
+        ("quant".to_string(), "401"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: {offered}\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buffer = [0; 1024];
+        let read = stream.read(&mut buffer).await.unwrap();
+        let answer = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+
+        assert!(
+            answer.starts_with(&format!("http/1.1 {status} ")),
+            "{offered}: {answer}"
+        );
+        assert_eq!(
+            answer.contains("sec-websocket-protocol: quant\r\n"),
+            status == "101",
+            "{answer}"
+        );
     }
 }
 
 #[tokio::test]
 async fn portfolio_returns_positions_and_weights() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/portfolio", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/portfolio", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["n_positions"], 1);
@@ -244,7 +323,7 @@ async fn portfolio_returns_positions_and_weights() {
 #[tokio::test]
 async fn orders_returns_recent_oms_rows() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/orders", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/orders", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     let orders = json.as_array().unwrap();
@@ -255,7 +334,7 @@ async fn orders_returns_recent_oms_rows() {
 #[tokio::test]
 async fn risk_returns_metrics_and_prometheus_gauges() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/risk", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/risk", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["n_long"], 1);
@@ -269,7 +348,7 @@ async fn risk_returns_metrics_and_prometheus_gauges() {
 #[tokio::test]
 async fn signals_returns_ranked_signal_views() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/signals", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/signals", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     let signals = json.as_array().unwrap();
@@ -283,7 +362,7 @@ async fn signals_returns_ranked_signal_views() {
 #[tokio::test]
 async fn market_quotes_returns_latest_bar_per_symbol() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/market/quotes", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/market/quotes", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     let quotes = json.as_array().unwrap();
@@ -296,7 +375,8 @@ async fn market_quotes_returns_latest_bar_per_symbol() {
 #[tokio::test]
 async fn backtest_latest_returns_latest_results_fixture() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/backtest/latest", None).await;
+    let (status, json) =
+        json_response(fixture.state, "/api/v1/backtest/latest", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["symbol"], "AAPL");
@@ -307,7 +387,8 @@ async fn backtest_latest_returns_latest_results_fixture() {
 #[tokio::test]
 async fn backtest_latest_returns_not_found_when_results_are_missing() {
     let fixture = TestFixture::auth_only();
-    let (status, json) = json_response(fixture.state, "/api/v1/backtest/latest", None).await;
+    let (status, json) =
+        json_response(fixture.state, "/api/v1/backtest/latest", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(json["error"], "no backtest results found");
@@ -316,7 +397,7 @@ async fn backtest_latest_returns_not_found_when_results_are_missing() {
 #[tokio::test]
 async fn risk_snapshot_uses_frontend_camel_case_shape() {
     let fixture = TestFixture::seeded();
-    let (status, json) = json_response(fixture.state, "/api/v1/risk/snapshot", None).await;
+    let (status, json) = json_response(fixture.state, "/api/v1/risk/snapshot", Some(API_KEY)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert!(json.get("maxDrawdown").is_some());
@@ -329,7 +410,7 @@ async fn ohlcv_and_watchlist_routes_match_frontend_contract() {
     let fixture = TestFixture::seeded();
 
     let (watchlist_status, watchlist_json) =
-        json_response(fixture.state.clone(), "/api/v1/watchlist", None).await;
+        json_response(fixture.state.clone(), "/api/v1/watchlist", Some(API_KEY)).await;
     assert_eq!(watchlist_status, StatusCode::OK);
     let watchlist = watchlist_json.as_array().unwrap();
     assert_eq!(watchlist.first().unwrap(), "AAPL");
@@ -338,7 +419,7 @@ async fn ohlcv_and_watchlist_routes_match_frontend_contract() {
     let (ohlcv_status, ohlcv_json) = json_response(
         fixture.state,
         "/api/v1/market/ohlcv?symbol=AAPL&interval=5m",
-        None,
+        Some(API_KEY),
     )
     .await;
     assert_eq!(ohlcv_status, StatusCode::OK);
