@@ -80,14 +80,15 @@ jobs:
       - name: Copy main to GitHub
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_MIRROR_KEY: ${{ secrets.GITHUB_MIRROR_KEY }}
+          MIRROR_KEY: ${{ secrets.MIRROR_KEY }}
         run: |
           header="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
           export GIT_TERMINAL_PROMPT=0
           git init -q .
           git -c http.extraHeader="$header" fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+$GITHUB_REF:refs/heads/copy"
           ssh=$(mktemp -d)
-          (umask 077; printf '%s\n' "$GITHUB_MIRROR_KEY" > "$ssh/key")
+          # In base64, because the runner passes a step only values of one line.
+          (umask 077; printf '%s' "$MIRROR_KEY" | base64 -d > "$ssh/key")
           # GitHub's key, as published at https://api.github.com/meta
           echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh/known_hosts"
           export GIT_SSH_COMMAND="ssh -F none -i $ssh/key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh/known_hosts"
