@@ -1,0 +1,78 @@
+# price-import: fetches the daily prices of every stored stock from Yahoo Finance after the US
+# market closes, and puts them in place of the old price file in one step. See
+# quant-rs/quant-data/src/refresh.rs for why it fetches the whole history each time.
+#
+# Run it by hand:
+#   kubectl -n hypothesis-validation create job --from=cronjob/price-import price-import-manual
+# Add stocks: the same command as below with `--symbols AAA,BBB`, once.
+# Go back to the prices before the last run: /data/quant.duckdb.previous
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: price-import
+  namespace: hypothesis-validation
+  labels:
+    app: price-import
+spec:
+  # Half an hour after the close. On a holiday it stores the same days again.
+  schedule: "30 16 * * 1-5"
+  timeZone: America/New_York
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 21600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app: price-import
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          # Only one node at a time can mount the volume, and quant-api has it.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      app: quant-api
+          volumes:
+            - name: market-data
+              persistentVolumeClaim:
+                claimName: market-data
+          containers:
+            - name: price-import
+              image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
+              imagePullPolicy: Always
+              command:
+                - /usr/local/bin/quant
+                - ingest
+                - refresh
+                - --db
+                - /data/quant.duckdb
+              volumeMounts:
+                - name: market-data
+                  mountPath: /data
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              resources:
+                requests:
+                  cpu: "100m"
+                  memory: "128Mi"
+                limits:
+                  cpu: "1"
+                  memory: "512Mi"

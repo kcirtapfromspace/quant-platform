@@ -6,6 +6,7 @@
 //!
 //! ```
 //! quant ingest run    --db <path> [--mode full] [--start YYYY-MM-DD] [--symbols A,B]
+//! quant ingest refresh --db <path> [--symbols A,B]
 //! quant ingest status --db <path>
 //! quant run once      --db <path> [--cash 1000000] [--optimizer risk_parity] [--signals momentum,mean_reversion,trend]
 //! quant run loop      --db <path> --schedule 16:05 [--cash 1000000] [--optimizer risk_parity] [--oms-db ./quant_oms.db]
@@ -75,6 +76,8 @@ pub enum BenchmarkSuite {
 pub enum IngestAction {
     /// Fetch and store OHLCV data.
     Run(cmd_ingest::IngestRunArgs),
+    /// Fetch the whole history again and replace the store. Run this one daily.
+    Refresh(cmd_ingest::IngestRefreshArgs),
     /// Show database coverage summary.
     Status(cmd_ingest::IngestStatusArgs),
 }
@@ -103,6 +106,7 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Ingest { action } => match action {
             IngestAction::Run(args) => cmd_ingest::run_ingest(args),
+            IngestAction::Refresh(args) => cmd_ingest::run_refresh(args),
             IngestAction::Status(args) => cmd_ingest::run_status(args),
         },
         Commands::Run { action } => match action {

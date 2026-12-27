@@ -84,6 +84,38 @@ impl MarketDataStore {
         Ok(count)
     }
 
+    /// Add bars to a store that has none of them yet. Much faster than `upsert`.
+    pub fn append<'a>(
+        &self,
+        records: impl Iterator<Item = &'a OhlcvRecord>,
+    ) -> Result<(), DataError> {
+        let mut appender = self.conn.appender("ohlcv")?;
+        for r in records {
+            appender.append_row(params![
+                r.symbol,
+                r.date.format("%Y-%m-%d").to_string(),
+                r.open,
+                r.high,
+                r.low,
+                r.close,
+                r.volume,
+                r.adj_close,
+            ])?;
+        }
+        Ok(appender.flush()?)
+    }
+
+    /// Every bar in the store, by symbol and then by date.
+    pub fn all_bars(&self) -> Result<Vec<OhlcvRecord>, DataError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol, date, open, high, low, close, volume, adj_close
+             FROM ohlcv
+             ORDER BY symbol, date",
+        )?;
+        let rows = stmt.query_map([], row_to_record)?;
+        rows.map(|r| r.map_err(DataError::DuckDb)).collect()
+    }
+
     /// Return OHLCV bars for `symbol` in the inclusive date range [start, end].
     pub fn query(
         &self,

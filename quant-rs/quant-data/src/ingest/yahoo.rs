@@ -18,6 +18,12 @@ use crate::ingest::DataSource;
 use crate::models::OhlcvRecord;
 
 const DELAY_BETWEEN_SYMBOLS: Duration = Duration::from_millis(300);
+/// Waits before the second and third try for a symbol.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(15)];
+/// After this many symbols in a row without an answer, the fault is not with the symbol.
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+/// Yahoo shows prices late and corrects the close shortly after the bell.
+const SETTLING_SECONDS: i64 = 20 * 60;
 
 // Yahoo Finance chart API response shapes ─────────────────────────────────
 
@@ -34,8 +40,29 @@ struct YfChart {
 
 #[derive(Deserialize)]
 struct YfResult {
+    meta: Option<YfMeta>,
+    /// Missing when there is no price in the range.
+    #[serde(default)]
     timestamp: Vec<i64>,
     indicators: YfIndicators,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct YfMeta {
+    current_trading_period: Option<YfTradingPeriods>,
+}
+
+#[derive(Deserialize)]
+struct YfTradingPeriods {
+    regular: YfTradingPeriod,
+}
+
+/// The trading day that is on, or the nearest one, in Unix seconds.
+#[derive(Deserialize)]
+struct YfTradingPeriod {
+    start: i64,
+    end: i64,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +133,25 @@ impl YahooFinanceSource {
             .json()
             .map_err(DataError::Http)?;
 
-        parse_yahoo_records(symbol, start, resp)
+        parse_yahoo_records(symbol, start, resp, Utc::now().timestamp())
+    }
+
+    fn fetch_with_retries(
+        &self,
+        symbol: &str,
+        start: NaiveDate,
+        end: NaiveDate,
+    ) -> Result<Vec<OhlcvRecord>, DataError> {
+        for delay in RETRY_DELAYS {
+            match self.fetch_one(symbol, start, end) {
+                Err(DataError::Http(e)) if e.status().is_none_or(|s| s.as_u16() != 404) => {
+                    debug!("{}: trying again after {}", symbol, e);
+                    thread::sleep(delay);
+                }
+                done => return done,
+            }
+        }
+        self.fetch_one(symbol, start, end)
     }
 }
 
@@ -129,16 +174,23 @@ impl DataSource for YahooFinanceSource {
     ) -> Result<Vec<OhlcvRecord>, DataError> {
         let mut all: Vec<OhlcvRecord> = Vec::new();
         let mut errors: HashMap<String, String> = HashMap::new();
+        let mut failures_in_a_row = 0;
 
         for (i, symbol) in symbols.iter().enumerate() {
-            match self.fetch_one(symbol, start, end) {
+            match self.fetch_with_retries(symbol, start, end) {
                 Ok(records) => {
                     debug!("{}: {} bars", symbol, records.len());
+                    failures_in_a_row = 0;
                     all.extend(records);
                 }
                 Err(e) => {
                     warn!("Failed to fetch {}: {}", symbol, e);
                     errors.insert(symbol.clone(), e.to_string());
+                    failures_in_a_row += 1;
+                    if failures_in_a_row == MAX_FAILURES_IN_A_ROW {
+                        warn!("Stopping after {} failures in a row", failures_in_a_row);
+                        break;
+                    }
                 }
             }
 
@@ -160,6 +212,7 @@ fn parse_yahoo_records(
     symbol: &str,
     start: NaiveDate,
     resp: YfResponse,
+    now: i64,
 ) -> Result<Vec<OhlcvRecord>, DataError> {
     if let Some(err) = resp.chart.error {
         return Err(DataError::Parse(format!(
@@ -186,8 +239,19 @@ fn parse_yahoo_records(
         .map(|a| a.adjclose.clone())
         .unwrap_or_default();
 
+    // During the day Yahoo adds a bar with the price of the moment. It is not a day's price yet.
+    let unfinished = result
+        .meta
+        .as_ref()
+        .and_then(|m| m.current_trading_period.as_ref())
+        .filter(|day| now < day.regular.end + SETTLING_SECONDS)
+        .map(|day| day.regular.start);
+
     let mut records = Vec::new();
     for (i, &ts) in result.timestamp.iter().enumerate() {
+        if unfinished.is_some_and(|start| ts >= start) {
+            continue;
+        }
         let open = match quote.open.get(i).copied().flatten() {
             Some(v) => v,
             None => continue,
@@ -251,6 +315,7 @@ mod tests {
         YfResponse {
             chart: YfChart {
                 result: Some(vec![YfResult {
+                    meta: None,
                     timestamp: timestamps,
                     indicators: YfIndicators {
                         quote: vec![YfQuote {
@@ -277,7 +342,7 @@ mod tests {
             },
         };
 
-        let err = parse_yahoo_records("msft", nd(2024, 1, 2), resp).unwrap_err();
+        let err = parse_yahoo_records("msft", nd(2024, 1, 2), resp, 0).unwrap_err();
 
         match err {
             DataError::Parse(message) => {
@@ -310,12 +375,37 @@ mod tests {
             Some(vec![Some(11.4), Some(10.9)]),
         );
 
-        let records = parse_yahoo_records("aapl", nd(2024, 1, 1), resp).unwrap();
+        let records = parse_yahoo_records("aapl", nd(2024, 1, 1), resp, 0).unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].symbol, "AAPL");
         assert_eq!(records[0].date, nd(2024, 1, 3));
         assert_eq!(records[0].adj_close, 11.4);
+    }
+
+    #[test]
+    fn the_day_that_is_still_trading_is_left_out() {
+        let (open, close) = (1_798_209_000, 1_798_232_400);
+        let answer = || -> YfResponse {
+            serde_json::from_value(json!({"chart": {"error": null, "result": [{
+                "meta": {"currentTradingPeriod": {"regular": {"start": open, "end": close}}},
+                "timestamp": [open - 86_400, open + 3_600],
+                "indicators": {
+                    "quote": [{"open": [1.0, 2.0], "high": [1.0, 2.0], "low": [1.0, 2.0],
+                               "close": [1.0, 2.0], "volume": [5, 6]}],
+                    "adjclose": [{"adjclose": [1.0, 2.0]}],
+                },
+            }]}}))
+            .unwrap()
+        };
+        let days = |now| {
+            parse_yahoo_records("spy", nd(2024, 1, 1), answer(), now)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(days(open + 3_600), 1);
+        assert_eq!(days(close + 60), 1);
+        assert_eq!(days(close + SETTLING_SECONDS), 2);
     }
 
     #[test]
@@ -330,7 +420,7 @@ mod tests {
             None,
         );
 
-        let records = parse_yahoo_records("spy", nd(2024, 2, 5), resp).unwrap();
+        let records = parse_yahoo_records("spy", nd(2024, 2, 5), resp, 0).unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].date, nd(2024, 2, 5));

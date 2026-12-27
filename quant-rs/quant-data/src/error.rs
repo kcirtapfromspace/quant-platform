@@ -11,6 +11,13 @@ pub enum DataError {
     #[error("Parse error: {0}")]
     Parse(String),
 
+    #[error("File error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The new prices are not good enough to replace the stored ones.
+    #[error("Prices not replaced: {0}")]
+    Refused(String),
+
     #[error("No data returned for symbols: {0:?}")]
     NoData(Vec<String>),
 }

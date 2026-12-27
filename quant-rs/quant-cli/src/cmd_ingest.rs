@@ -56,6 +56,53 @@ pub fn run_ingest(args: IngestRunArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ── ingest refresh ────────────────────────────────────────────────────────────
+
+#[derive(Args)]
+pub struct IngestRefreshArgs {
+    /// Path to the DuckDB market data file.
+    #[arg(long)]
+    pub db: String,
+
+    /// Comma-separated symbols to add to the ones already stored.
+    #[arg(long)]
+    pub symbols: Option<String>,
+
+    /// First day (YYYY-MM-DD, default: the first stored day).
+    #[arg(long)]
+    pub start: Option<String>,
+}
+
+pub fn run_refresh(args: IngestRefreshArgs) -> anyhow::Result<()> {
+    let extra = args
+        .symbols
+        .as_deref()
+        .map(|s| resolve_symbols(Some(s)))
+        .unwrap_or_default();
+    let start = args.start.as_deref().map(parse_date).transpose()?;
+    let report = quant_data::refresh(
+        args.db.as_ref(),
+        &YahooFinanceSource::new(),
+        &extra,
+        start,
+        chrono::Utc::now().date_naive(),
+    )?;
+    println!(
+        "Stored {} bars of {} symbols, {} to {}. New trading days: {}.",
+        report.bars, report.symbols, report.first, report.newest, report.new_days
+    );
+    for (symbol, problem) in &report.problems {
+        println!("  {symbol}: {problem}");
+    }
+    // The good prices are stored. Failing makes the job try again and shows up in monitoring.
+    anyhow::ensure!(
+        report.problems.is_empty(),
+        "{} symbol(s) need a look",
+        report.problems.len()
+    );
+    Ok(())
+}
+
 // ── ingest status ─────────────────────────────────────────────────────────────
 
 #[derive(Args)]
