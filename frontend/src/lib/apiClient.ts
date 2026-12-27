@@ -2,36 +2,37 @@ import { getApiKey, rejectApiKey } from './apiKey';
 
 // Base URL for all REST requests. VITE_API_URL defaults to '' (relative paths),
 // which lets Nginx proxy /api/v1/* to the backend in production.
-const API_BASE = (import.meta.env.VITE_API_URL as string) ?? '';
+const API_BASE = import.meta.env.VITE_API_URL ?? '';
 
 export const API_V1 = `${API_BASE}/api/v1`;
 
-/** fetch with the API key. A refused key is forgotten, so the dashboard asks for it again. */
-async function authFetch(path: string, init?: RequestInit): Promise<Response> {
+/**
+ * fetch with the API key, if this browser has one. A refused key is forgotten, so the
+ * dashboard asks for it again. Without a key it was the GitHub login that let us in, so a
+ * refusal means that it ended: loading the page again signs in again.
+ */
+async function authFetch(path: string): Promise<Response> {
   const key = getApiKey();
-  const res = await fetch(`${API_V1}${path}`, {
-    ...init,
-    headers: { 'X-API-Key': key, ...init?.headers },
+  const headers: HeadersInit = key ? { 'X-API-Key': key } : {};
+  const res = await fetch(`${API_V1}${path}`, { headers }).catch(() => {
+    throw new ApiError('The API could not be reached.');
   });
-  if (res.status === 401) rejectApiKey(key);
+  if (res.status === 401) {
+    if (key) rejectApiKey(key);
+    else window.location.reload();
+  }
   return res;
 }
 
-export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await authFetch(path, {
-    ...init,
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
-  });
+/** The API refused or could not be reached. Asking again may help. */
+export class ApiError extends Error {}
+
+/** Reads one answer of the API. */
+export async function apiGet<T>(path: string): Promise<T> {
+  const res = await authFetch(path);
   if (!res.ok) {
-    const body = await res.text().catch(() => res.statusText);
-    throw new Error(body || res.statusText);
+    const body = await res.text().catch(() => '');
+    throw new ApiError(body || `The API answered with error ${res.status}.`);
   }
   return res.json() as Promise<T>;
-}
-
-export async function apiDelete(path: string): Promise<void> {
-  const res = await authFetch(path, { method: 'DELETE' });
-  if (!res.ok) {
-    throw new Error(res.statusText);
-  }
 }

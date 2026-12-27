@@ -1,6 +1,7 @@
-# Tailscale Ingress: exposes quant-frontend on the tailnet as quant.tail16ecc2.ts.net
+# Tailscale Ingress: exposes the dashboard on the tailnet as quant.tail16ecc2.ts.net
 # QUA-109: updated from quant-server (bare health page) to quant-frontend (full dashboard)
-# nginx inside quant-frontend proxies /api/ and /ws to quant-api service.
+# Everything goes through quant-login, which asks for the GitHub login and passes the rest on
+# to quant-frontend. nginx in there proxies /api/ and /ws to the quant-api service.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -12,7 +13,7 @@ spec:
   ingressClassName: tailscale
   defaultBackend:
     service:
-      name: quant-frontend
+      name: quant-login
       port:
         number: 80
   tls:

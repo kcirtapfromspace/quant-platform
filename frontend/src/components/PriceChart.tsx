@@ -1,128 +1,203 @@
+import {
+  CandlestickSeries,
+  createChart,
+  HistogramSeries,
+  type IChartApi,
+  type ISeriesApi,
+  type UTCTimestamp,
+} from 'lightweight-charts';
 import { useEffect, useRef, useState } from 'react';
-import { createChart, IChartApi, ISeriesApi, CandlestickData, Time } from 'lightweight-charts';
-import { fetchHistory } from '../hooks/useApi';
-import type { Quote } from '../types';
+import { compact, day, price } from '../lib/format';
+import type { Bar } from '../lib/queries';
+import { useTheme } from '../lib/theme';
 
-interface PriceChartProps {
-  symbol: string;
-  currentQuote?: Quote;
+const DAY = 86_400;
+const ranges = [
+  { label: '3 months', days: 91 },
+  { label: '6 months', days: 182 },
+  { label: '1 year', days: 365 },
+  { label: '2 years', days: 730 },
+  { label: 'All', days: Infinity },
+];
+const TABLE_ROWS = 60;
+
+interface Parts {
+  chart: IChartApi;
+  candles: ISeriesApi<'Candlestick'>;
+  volume: ISeriesApi<'Histogram'>;
 }
 
-export function PriceChart({ symbol, currentQuote }: PriceChartProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const chartRef = useRef<IChartApi | null>(null);
-  const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+/** The chart draws on a canvas, which needs the resolved colors of the current theme. */
+function themeColors(element: HTMLElement) {
+  const probe = element.appendChild(document.createElement('i'));
+  const color = (name: string) => {
+    probe.style.color = `var(${name})`;
+    return getComputedStyle(probe).color;
+  };
+  const colors = {
+    surface: color('--surface'),
+    text: color('--muted'),
+    line: color('--line'),
+    up: color('--up-mark'),
+    down: color('--down-mark'),
+    volume: color('--volume'),
+  };
+  probe.remove();
+  return colors;
+}
+
+export default function PriceChart({ symbol, bars }: { symbol: string; bars: Bar[] }) {
+  const box = useRef<HTMLDivElement>(null);
+  const parts = useRef<Parts>(undefined);
+  const [days, setDays] = useState(365);
+  const [pointed, setPointed] = useState<number>();
+  const theme = useTheme();
 
   useEffect(() => {
-    if (!containerRef.current) return;
-
-    const chart = createChart(containerRef.current, {
-      layout: {
-        background: { color: '#0f172a' },
-        textColor: '#94a3b8',
-        fontSize: 12,
-        fontFamily: 'JetBrains Mono, monospace',
-      },
-      grid: {
-        vertLines: { color: '#1e293b' },
-        horzLines: { color: '#1e293b' },
-      },
-      crosshair: {
-        mode: 0,
-        vertLine: { color: '#475569', labelBackgroundColor: '#334155' },
-        horzLine: { color: '#475569', labelBackgroundColor: '#334155' },
-      },
-      timeScale: { borderColor: '#1e293b', timeVisible: false },
-      rightPriceScale: { borderColor: '#1e293b' },
+    const chart = createChart(box.current!, {
+      autoSize: true,
+      // The link below the chart names TradingView, as the library's license asks.
+      layout: { fontFamily: 'inherit', attributionLogo: false, panes: { enableResize: false } },
+      rightPriceScale: { borderVisible: false },
+      timeScale: { borderVisible: false, minBarSpacing: 0.2 },
+      grid: { vertLines: { visible: false } },
+      handleScroll: { vertTouchDrag: false },
     });
-
-    const series = chart.addCandlestickSeries({
-      upColor: '#22c55e',
-      downColor: '#ef4444',
-      borderDownColor: '#ef4444',
-      borderUpColor: '#22c55e',
-      wickDownColor: '#ef4444',
-      wickUpColor: '#22c55e',
-    });
-
-    chartRef.current = chart;
-    seriesRef.current = series;
-
-    const handleResize = () => {
-      if (containerRef.current) chart.applyOptions({ width: containerRef.current.clientWidth });
-    };
-    window.addEventListener('resize', handleResize);
-
+    const candles = chart.addSeries(CandlestickSeries, { priceLineVisible: false });
+    const volume = chart.addSeries(
+      HistogramSeries,
+      { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false },
+      1,
+    );
+    chart.panes()[0]?.setStretchFactor(4);
+    chart.panes()[1]?.setStretchFactor(1);
+    chart.subscribeCrosshairMove(({ time }) => setPointed(time as number | undefined));
+    parts.current = { chart, candles, volume };
     return () => {
-      window.removeEventListener('resize', handleResize);
+      parts.current = undefined;
       chart.remove();
-      chartRef.current = null;
-      seriesRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (!seriesRef.current) return;
-    setLoading(true);
-    setError(null);
+    if (!parts.current) return;
+    const { chart, candles, volume } = parts.current;
+    const colors = themeColors(box.current!);
+    chart.applyOptions({
+      layout: {
+        background: { color: colors.surface },
+        textColor: colors.text,
+        panes: { separatorColor: colors.line },
+        fontFamily: getComputedStyle(box.current!).fontFamily,
+      },
+      grid: { horzLines: { color: colors.line } },
+    });
+    // Rising candles are hollow and falling ones filled, so they differ without color too.
+    candles.applyOptions({
+      upColor: colors.surface,
+      downColor: colors.down,
+      borderUpColor: colors.up,
+      borderDownColor: colors.down,
+      wickUpColor: colors.up,
+      wickDownColor: colors.down,
+    });
+    volume.applyOptions({ color: colors.volume });
+  }, [theme]);
 
-    fetchHistory(symbol, '6mo')
-      .then((bars) => {
-        if (!seriesRef.current) return;
-        const data: CandlestickData<Time>[] = bars.map((b) => ({
-          time: b.time as Time,
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-        }));
-        seriesRef.current.setData(data);
-        chartRef.current?.timeScale().fitContent();
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : 'Failed to load chart'))
-      .finally(() => setLoading(false));
-  }, [symbol]);
+  useEffect(() => {
+    if (!parts.current) return;
+    const { candles, volume } = parts.current;
+    candles.setData(bars.map((bar) => ({ ...bar, time: bar.time as UTCTimestamp })));
+    volume.setData(bars.map((bar) => ({ time: bar.time as UTCTimestamp, value: bar.volume })));
+  }, [bars]);
 
+  useEffect(() => {
+    const [first, last] = [bars[0], bars.at(-1)];
+    if (!parts.current || !first || !last) return;
+    parts.current.chart.timeScale().setVisibleRange({
+      from: Math.max(first.time, last.time - days * DAY) as UTCTimestamp,
+      to: last.time as UTCTimestamp,
+    });
+  }, [bars, days]);
+
+  const bar = bars.find(({ time }) => time === pointed) ?? bars.at(-1)!;
   return (
-    <div className="bg-surface-800 rounded-lg border border-slate-700/50 overflow-hidden flex flex-col">
-      <div className="px-4 py-2.5 border-b border-slate-700/50 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <h2 className="text-base font-semibold">{symbol}</h2>
-          {currentQuote && (
-            <>
-              <span className="font-mono text-lg font-semibold">${currentQuote.price.toFixed(2)}</span>
-              <span className={`font-mono text-sm ${currentQuote.change >= 0 ? 'text-gain' : 'text-loss'}`}>
-                {currentQuote.change >= 0 ? '+' : ''}{currentQuote.change.toFixed(2)}
-                ({currentQuote.change >= 0 ? '+' : ''}{currentQuote.changePercent.toFixed(2)}%)
-              </span>
-            </>
-          )}
-        </div>
-        <div className="flex items-center gap-2 text-xs text-slate-500">
-          {currentQuote && (
-            <>
-              <span>O {currentQuote.open.toFixed(2)}</span>
-              <span>H {currentQuote.high.toFixed(2)}</span>
-              <span>L {currentQuote.low.toFixed(2)}</span>
-            </>
-          )}
-        </div>
+    <figure className="chart">
+      <div className="controls">
+        <fieldset className="choices">
+          <legend className="unseen">Period</legend>
+          {ranges.map((range) => (
+            <label key={range.label}>
+              <input
+                type="radio"
+                name="period"
+                checked={days === range.days}
+                onChange={() => setDays(range.days)}
+              />
+              {range.label}
+            </label>
+          ))}
+        </fieldset>
+        <p className="reading">
+          <span>{day(bar.time)}</span>
+          <span>Open {price(bar.open)}</span>
+          <span>High {price(bar.high)}</span>
+          <span>Low {price(bar.low)}</span>
+          <span>Close {price(bar.close)}</span>
+          <span>Volume {compact(bar.volume)}</span>
+        </p>
       </div>
-      <div className="relative flex-1 min-h-[350px]">
-        {loading && (
-          <div className="absolute inset-0 flex items-center justify-center bg-surface-800/80 z-10">
-            <div className="text-slate-400 text-sm">Loading chart…</div>
-          </div>
-        )}
-        {error && (
-          <div className="absolute inset-0 flex items-center justify-center z-10">
-            <div className="text-red-400 text-sm">{error}</div>
-          </div>
-        )}
-        <div ref={containerRef} className="w-full h-full" style={{ minHeight: 350 }} />
-      </div>
+      <div
+        ref={box}
+        className="canvas"
+        role="img"
+        aria-label={`Daily prices and volume of ${symbol}. The table below has the numbers.`}
+      />
+      <figcaption>
+        <details>
+          <summary>Last {Math.min(TABLE_ROWS, bars.length)} days as a table</summary>
+          <PriceTable symbol={symbol} bars={bars} />
+        </details>
+        <small>
+          Charts by <a href="https://www.tradingview.com/">TradingView</a>. Lightweight Charts™ ©
+          2025 TradingView, Inc.
+        </small>
+      </figcaption>
+    </figure>
+  );
+}
+
+function PriceTable({ symbol, bars }: { symbol: string; bars: Bar[] }) {
+  return (
+    <div className="table" role="region" aria-label={`Prices of ${symbol}`} tabIndex={0}>
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Day</th>
+            {['Open', 'High', 'Low', 'Close', 'Volume'].map((label) => (
+              <th key={label} scope="col" className="numeric">
+                {label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {bars
+            .slice(-TABLE_ROWS)
+            .reverse()
+            .map((bar) => (
+              <tr key={bar.time}>
+                <td>{day(bar.time)}</td>
+                {[bar.open, bar.high, bar.low, bar.close].map((value, i) => (
+                  <td key={i} className="numeric">
+                    {price(value)}
+                  </td>
+                ))}
+                <td className="numeric">{compact(bar.volume)}</td>
+              </tr>
+            ))}
+        </tbody>
+      </table>
     </div>
   );
 }

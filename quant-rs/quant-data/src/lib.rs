@@ -5,6 +5,6 @@ pub mod pipeline;
 pub mod store;
 
 pub use error::DataError;
-pub use models::OhlcvRecord;
+pub use models::{LatestBar, OhlcvRecord};
 pub use pipeline::{IngestMode, IngestionPipeline, PipelineResult};
 pub use store::MarketDataStore;

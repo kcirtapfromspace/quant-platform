@@ -1,0 +1,160 @@
+# quant-login: GitHub login (oauth2-proxy) in front of the dashboard at quant.tail16ecc2.ts.net
+#
+#   Tailscale ingress -> quant-login -> quant-frontend (nginx) -> quant-api
+#
+# Only the GitHub accounts under `users` get in. For them the proxy adds the API key, and it
+# drops an X-API-Key header that a visitor sends. Never add a skip-auth route: the proxy
+# would add the key there for everyone. The services behind it still refuse requests without
+# the key, so programs inside the cluster call http://quant-api:8080 with it as before.
+#
+# Needs the secret quant-login; see quant-login-secret-template.yaml. The proxy reads its
+# settings and secrets when it starts: after a change, run
+#   kubectl -n hypothesis-validation rollout restart deploy/quant-login
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: quant-login-config
+  namespace: hypothesis-validation
+data:
+  # oauth2-proxy can add a fixed header only with this "alpha" format, which may change
+  # between releases. Test it before you raise the image version.
+  config.yaml: |
+    server:
+      bindAddress: 0.0.0.0:4180
+    upstreamConfig:
+      upstreams:
+        - id: dashboard
+          path: /
+          uri: http://quant-frontend
+    injectRequestHeaders:
+      - name: X-API-Key
+        values:
+          - secretSource:
+              fromEnv: QUANT_API_KEY
+    providers:
+      - id: github
+        provider: github
+        clientID: ${GITHUB_CLIENT_ID}
+        clientSecret: ${GITHUB_CLIENT_SECRET}
+        githubConfig:
+          users:
+            - kcirtapfromspace
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quant-login
+  namespace: hypothesis-validation
+  labels:
+    app: quant-login
+    component: frontend
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: quant-login
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: quant-login
+        component: frontend
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: config
+          configMap:
+            name: quant-login-config
+      containers:
+        - name: oauth2-proxy
+          image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+          args:
+            - --alpha-config=/etc/quant-login/config.yaml
+            # Any address, because the list of GitHub accounts decides who gets in.
+            - --email-domain=*
+            - --redirect-url=https://quant.tail16ecc2.ts.net/oauth2/callback
+            - --skip-provider-button=true
+            # Answer these with 401 instead of a redirect; the dashboard then signs in again.
+            - --api-route=^/(api/|ws$)
+            - --cookie-name=__Host-quant_login
+            - --cookie-samesite=lax
+            - --cookie-expire=168h
+            # Ask GitHub again every hour, so access revoked there ends here too.
+            - --cookie-refresh=1h
+            - --request-logging=false
+          env:
+            - name: GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: quant-login
+                  key: client_id
+            - name: GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: quant-login
+                  key: client_secret
+            - name: OAUTH2_PROXY_COOKIE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: quant-login
+                  key: cookie_secret
+            - name: QUANT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: quant-api-secret
+                  key: api_key
+          volumeMounts:
+            - name: config
+              mountPath: /etc/quant-login
+              readOnly: true
+          ports:
+            - name: http
+              containerPort: 4180
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: "10m"
+              memory: "32Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+          livenessProbe:
+            httpGet:
+              path: /ping
+              port: http
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quant-login
+  namespace: hypothesis-validation
+  labels:
+    app: quant-login
+spec:
+  selector:
+    app: quant-login
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+  type: ClusterIP

@@ -1,0 +1,74 @@
+import { useSuspenseQuery } from '@tanstack/react-query';
+import { useState } from 'react';
+import { DataTable, type Column } from '../components/DataTable';
+import { StockLink } from '../components/StockLink';
+import { count, moment, money, sentence } from '../lib/format';
+import { ordersQuery, type Order } from '../lib/queries';
+
+const optionalMoney = (value: number | null) => (value === null ? '–' : money(value));
+
+const columns: Column<Order>[] = [
+  { label: 'Placed', value: (o) => o.createdAt, show: (o) => moment(o.createdAt) },
+  { label: 'Stock', value: (o) => o.symbol, show: (o) => <StockLink symbol={o.symbol} /> },
+  { label: 'Side', value: (o) => o.side, show: (o) => sentence(o.side) },
+  { label: 'Shares', numeric: true, value: (o) => o.quantity, show: (o) => count(o.quantity) },
+  { label: 'Type', value: (o) => o.type, show: (o) => sentence(o.type) },
+  {
+    label: 'Limit',
+    numeric: true,
+    value: (o) => o.limitPrice,
+    show: (o) => optionalMoney(o.limitPrice),
+  },
+  {
+    label: 'Filled at',
+    numeric: true,
+    value: (o) => o.fillPrice,
+    show: (o) => optionalMoney(o.fillPrice),
+  },
+  { label: 'Status', value: (o) => o.status, show: (o) => sentence(o.status) },
+];
+
+export default function Orders() {
+  const { data: orders } = useSuspenseQuery(ordersQuery);
+  const [chosen, setChosen] = useState<string>();
+  const statuses = [...Map.groupBy(orders, (order) => order.status)];
+  const shown = chosen ? orders.filter((order) => order.status === chosen) : orders;
+  const filters = [
+    { status: undefined, label: 'All', total: orders.length },
+    ...statuses.map(([status, { length }]) => ({ status, label: sentence(status), total: length })),
+  ];
+  return (
+    <>
+      <title>Orders – Quant</title>
+      <h1>{orders.length === 0 ? 'No orders yet' : 'Orders'}</h1>
+      <p className="muted">
+        This page shows orders. Placing and cancelling them is not possible here yet.
+      </p>
+      {statuses.length > 1 && (
+        <fieldset className="choices">
+          <legend className="unseen">Show orders by status</legend>
+          {filters.map(({ status, label, total }) => (
+            <label key={label}>
+              <input
+                type="radio"
+                name="status"
+                checked={status === chosen}
+                onChange={() => setChosen(status)}
+              />
+              {label} {total}
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {orders.length > 0 && (
+        <DataTable
+          caption="Orders"
+          rows={shown}
+          columns={columns}
+          rowKey={(o) => o.id}
+          sortedBy={{ label: 'Placed', descending: true }}
+        />
+      )}
+    </>
+  );
+}

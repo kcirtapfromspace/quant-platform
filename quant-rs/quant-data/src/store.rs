@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use duckdb::{params, AccessMode, Config, Connection};
 
 use crate::error::DataError;
-use crate::models::OhlcvRecord;
+use crate::models::{LatestBar, OhlcvRecord};
 
 // Store dates as VARCHAR (ISO 8601) to avoid DuckDB Rust binding Date32 issues.
 // Range queries on VARCHAR ISO dates work correctly because the format is
@@ -125,6 +125,51 @@ impl MarketDataStore {
                 Ok(Some(d))
             }
         }
+    }
+
+    /// The newest bar of every symbol with the close before it, in one query.
+    pub fn latest_bars(&self) -> Result<Vec<LatestBar>, DataError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol, date, open, high, low, close, volume, adj_close, previous_close
+             FROM (
+                 SELECT *,
+                        LAG(adj_close) OVER (PARTITION BY symbol ORDER BY date) AS previous_close,
+                        ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS age
+                 FROM ohlcv
+             )
+             WHERE age = 1
+             ORDER BY symbol",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(LatestBar {
+                bar: row_to_record(row)?,
+                previous_close: row.get(8)?,
+            })
+        })?;
+        rows.map(|r| r.map_err(DataError::DuckDb)).collect()
+    }
+
+    /// Bars of every symbol in the last `days` calendar days before the newest bar in the
+    /// store, by symbol and then by date. It counts from the data and not from today, so it
+    /// also answers when nothing has been imported for a while.
+    pub fn recent_bars(&self, days: i64) -> Result<Vec<OhlcvRecord>, DataError> {
+        let newest: Option<String> =
+            self.conn
+                .query_row("SELECT MAX(date) FROM ohlcv", [], |row| row.get(0))?;
+        let Some(newest) = newest else {
+            return Ok(Vec::new());
+        };
+        let newest = NaiveDate::parse_from_str(&newest, "%Y-%m-%d")
+            .map_err(|e| DataError::Parse(e.to_string()))?;
+        let start = newest - chrono::Duration::days(days);
+        let mut stmt = self.conn.prepare(
+            "SELECT symbol, date, open, high, low, close, volume, adj_close
+             FROM ohlcv
+             WHERE date >= ?
+             ORDER BY symbol, date",
+        )?;
+        let rows = stmt.query_map(params![start.format("%Y-%m-%d").to_string()], row_to_record)?;
+        rows.map(|r| r.map_err(DataError::DuckDb)).collect()
     }
 
     /// Return all distinct symbols present in the store.
@@ -251,6 +296,58 @@ mod tests {
     fn latest_date_none_when_empty() {
         let store = MarketDataStore::open(":memory:").unwrap();
         assert!(store.latest_date("AAPL").unwrap().is_none());
+    }
+
+    #[test]
+    fn latest_bars_carry_the_close_before() {
+        let store = MarketDataStore::open(":memory:").unwrap();
+        assert!(store.latest_bars().unwrap().is_empty());
+        let bar = |symbol: &str, day, adj_close| OhlcvRecord {
+            adj_close,
+            ..sample_record(symbol, nd(2024, 1, day))
+        };
+        store
+            .upsert(&[
+                bar("MSFT", 5, 30.0),
+                bar("AAPL", 2, 10.0),
+                bar("AAPL", 5, 12.0),
+            ])
+            .unwrap();
+        let latest = store.latest_bars().unwrap();
+        let seen: Vec<_> = latest
+            .iter()
+            .map(|l| {
+                (
+                    l.bar.symbol.as_str(),
+                    l.bar.date,
+                    l.bar.adj_close,
+                    l.previous_close,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("AAPL", nd(2024, 1, 5), 12.0, Some(10.0)),
+                ("MSFT", nd(2024, 1, 5), 30.0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn recent_bars_count_from_the_newest_bar() {
+        let store = MarketDataStore::open(":memory:").unwrap();
+        assert!(store.recent_bars(10).unwrap().is_empty());
+        store
+            .upsert(&[
+                sample_record("MSFT", nd(2020, 1, 20)),
+                sample_record("AAPL", nd(2020, 1, 5)),
+                sample_record("AAPL", nd(2020, 1, 15)),
+            ])
+            .unwrap();
+        let recent = store.recent_bars(10).unwrap();
+        let seen: Vec<_> = recent.iter().map(|r| (r.symbol.as_str(), r.date)).collect();
+        assert_eq!(seen, [("AAPL", nd(2020, 1, 15)), ("MSFT", nd(2020, 1, 20))]);
     }
 
     #[test]

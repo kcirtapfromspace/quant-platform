@@ -6,8 +6,9 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
+use quant_data::LatestBar;
 use serde::Serialize;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 
 use crate::AppState;
@@ -16,34 +17,9 @@ use crate::AppState;
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum WsEvent {
-    Quote(QuotePayload),
-    Ohlcv(OhlcvPayload),
+    /// The same shape as an item of `/api/v1/market/quotes`.
+    Quote(LatestBar),
     Heartbeat,
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QuotePayload {
-    pub symbol: String,
-    pub price: f64,
-    pub change: f64,
-    pub change_percent: f64,
-    pub high: f64,
-    pub low: f64,
-    pub open: f64,
-    pub previous_close: f64,
-    pub volume: f64,
-    pub timestamp: i64,
-}
-
-#[derive(Clone, Serialize)]
-pub struct OhlcvPayload {
-    pub time: i64,
-    pub open: f64,
-    pub high: f64,
-    pub low: f64,
-    pub close: f64,
-    pub volume: f64,
 }
 
 pub fn new_broadcast() -> (broadcast::Sender<WsEvent>, broadcast::Receiver<WsEvent>) {
@@ -94,73 +70,88 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
-/// Background task: polls DuckDB for latest quotes and OMS for positions,
-/// broadcasts updates every second.
+/// How often the store is read for new prices. They are daily bars.
+const POLL: Duration = Duration::from_secs(5);
+
+/// Sends a heartbeat on every tick, and a quote for each symbol whose newest bar changed. A
+/// client reads the current prices from `/api/v1/market/quotes` when it connects.
 pub async fn broadcast_task(state: Arc<AppState>) {
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+    let mut interval = tokio::time::interval(POLL);
+    let mut sent: Option<HashMap<String, LatestBar>> = None;
     loop {
         interval.tick().await;
-
-        // Broadcast heartbeat so clients know the connection is alive
         let _ = state.broadcast_tx.send(WsEvent::Heartbeat);
-
-        // Fetch latest OHLCV quotes from DuckDB
-        let db_path = state.db_path.clone();
-        let quotes = tokio::task::spawn_blocking(move || {
-            let store = quant_data::MarketDataStore::open_read_only(&db_path).ok()?;
-            let symbols = store.symbols().ok()?;
-            let mut result = Vec::new();
-            for sym in &symbols {
-                if let Ok(Some(date)) = store.latest_date(sym) {
-                    if let Ok(bars) = store.query(sym, date, date) {
-                        if let Some(bar) = bars.into_iter().next() {
-                            result.push(bar);
-                        }
-                    }
-                }
-            }
-            Some(result)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-        for bar in quotes {
-            let previous_close = bar.open;
-            let price = bar.adj_close;
-            let change = price - previous_close;
-            let change_percent = if previous_close.abs() > f64::EPSILON {
-                (change / previous_close) * 100.0
-            } else {
-                0.0
-            };
-            let timestamp = bar.date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-
-            let _ = state.broadcast_tx.send(WsEvent::Quote(QuotePayload {
-                symbol: bar.symbol.clone(),
-                price,
-                change,
-                change_percent,
-                high: bar.high,
-                low: bar.low,
-                open: bar.open,
-                previous_close,
-                volume: bar.volume,
-                timestamp,
-            }));
-
-            let _ = state.broadcast_tx.send(WsEvent::Ohlcv(OhlcvPayload {
-                time: timestamp,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: price,
-                volume: bar.volume,
-            }));
+        if state.broadcast_tx.receiver_count() == 0 {
+            continue;
         }
 
-        // TODO: add explicit portfolio/orderbook strategy_state websocket payloads if/when
-        // frontend consumers require live updates beyond quote/ohlcv streaming.
+        let db_path = state.db_path.clone();
+        let latest = tokio::task::spawn_blocking(move || {
+            quant_data::MarketDataStore::open_read_only(&db_path)?.latest_bars()
+        })
+        .await;
+        // The importer may hold the store right now; the next tick tries again.
+        let Ok(Ok(latest)) = latest else { continue };
+
+        for quote in changed_quotes(&mut sent, latest) {
+            let _ = state.broadcast_tx.send(WsEvent::Quote(quote));
+        }
+    }
+}
+
+/// The quotes that differ from the ones seen last. The first call only remembers them.
+fn changed_quotes(
+    sent: &mut Option<HashMap<String, LatestBar>>,
+    latest: Vec<LatestBar>,
+) -> Vec<LatestBar> {
+    let changed = match sent {
+        None => Vec::new(),
+        Some(sent) => latest
+            .iter()
+            .filter(|quote| sent.get(&quote.bar.symbol) != Some(quote))
+            .cloned()
+            .collect(),
+    };
+    *sent = Some(
+        latest
+            .into_iter()
+            .map(|quote| (quote.bar.symbol.clone(), quote))
+            .collect(),
+    );
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quote(symbol: &str, close: f64) -> LatestBar {
+        LatestBar {
+            bar: quant_data::OhlcvRecord {
+                symbol: symbol.to_string(),
+                date: chrono::NaiveDate::from_ymd_opt(2024, 1, 5).unwrap(),
+                open: 1.0,
+                high: 1.0,
+                low: 1.0,
+                close,
+                volume: 1.0,
+                adj_close: close,
+            },
+            previous_close: Some(1.0),
+        }
+    }
+
+    #[test]
+    fn only_changed_quotes_are_sent() {
+        let mut sent = None;
+        assert!(changed_quotes(&mut sent, vec![quote("AAPL", 1.0), quote("MSFT", 2.0)]).is_empty());
+        assert!(changed_quotes(&mut sent, vec![quote("AAPL", 1.0), quote("MSFT", 2.0)]).is_empty());
+        assert_eq!(
+            changed_quotes(
+                &mut sent,
+                vec![quote("AAPL", 1.5), quote("MSFT", 2.0), quote("NVDA", 3.0)]
+            ),
+            [quote("AAPL", 1.5), quote("NVDA", 3.0)]
+        );
     }
 }

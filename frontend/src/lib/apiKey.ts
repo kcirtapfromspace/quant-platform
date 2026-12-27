@@ -12,6 +12,11 @@ export function saveApiKey(key: string): void {
   listeners.forEach((notify) => notify());
 }
 
+/** Forget the key: the GitHub login in front of the dashboard makes it unnecessary. */
+export function forgetApiKey(): void {
+  rejectApiKey(getApiKey());
+}
+
 /** Forget `key` after the API refused it, unless a newer one has replaced it meanwhile. */
 export function rejectApiKey(key: string): void {
   if (getApiKey() !== key) return;

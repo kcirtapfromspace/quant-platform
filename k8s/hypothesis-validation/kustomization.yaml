@@ -10,6 +10,7 @@ resources:
   - paper-trading.yaml
   - deployment-quant-api.yaml
   - deployment-quant-frontend.yaml
+  - quant-login.yaml
   - tailscale-ingress.yaml
   # backtest-job-template.yaml is not listed here — it is instantiated
   # dynamically by k8s_hypothesis_sweep.py, not applied directly.

@@ -1,7 +1,7 @@
 # nginx ConfigMap for quant-frontend: overrides the Dockerfile-embedded config.
 # Listens on 8080, proxies /api/ and /ws to quant-api (cluster-internal).
-# Never add X-API-Key here: nginx would then vouch for every visitor. The dashboard asks
-# each user for the key and sends it.
+# Never add X-API-Key here: nginx would then vouch for every visitor. quant-login adds it
+# after the GitHub login; without that login the dashboard asks for the key and sends it.
 # QUA-109: Dockerfile bakes a port-80-only config; this ConfigMap override fixes it.
 apiVersion: v1
 kind: ConfigMap
@@ -15,8 +15,22 @@ data:
       root /usr/share/nginx/html;
       index index.html;
 
+      # Prices and scripts shrink to about a third.
+      gzip on;
+      gzip_proxied any;
+      gzip_vary on;
+      gzip_types application/json application/javascript text/css image/svg+xml;
+
       location / {
+        # The page names the current scripts, so it is checked each time.
+        add_header Cache-Control "no-cache";
         try_files $uri $uri/ /index.html;
+      }
+
+      # These names change with their content.
+      location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
       }
 
       # Health checks bypass the /api/ prefix rewrite
@@ -39,6 +53,13 @@ data:
       }
 
       location /ws {
+        # Browsers send the login cookie from every site on the tailnet, and nothing else
+        # stops such a page from reading this feed. So the page must come from this host.
+        # Programs send no Origin.
+        set $origin_and_host "$http_origin|$http_host";
+        if ($origin_and_host !~ "^(https?://([^|]+)[|]\2|[|].*)$") {
+          return 403;
+        }
         proxy_pass http://quant-api:8080/ws;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

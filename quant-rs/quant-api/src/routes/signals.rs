@@ -1,10 +1,14 @@
 use axum::{extract::State, Json};
+use chrono::NaiveDate;
+use quant_data::OhlcvRecord;
 use serde::Serialize;
 use std::sync::Arc;
 
 use crate::{error::ApiResult, AppState};
 
 const LOOKBACK: usize = 252;
+/// Calendar days that hold LOOKBACK trading days, with room for holidays.
+const LOOKBACK_DAYS: i64 = 400;
 const RSI_PERIOD: usize = 14;
 const MACD_FAST: usize = 12;
 const MACD_SLOW: usize = 26;
@@ -15,6 +19,8 @@ const BB_STD: f64 = 2.0;
 #[derive(Serialize)]
 pub struct SignalView {
     pub symbol: String,
+    /// The trading day of the newest price behind these scores.
+    pub date: NaiveDate,
     pub momentum_score: f64,
     pub momentum_confidence: f64,
     pub mean_reversion_score: f64,
@@ -30,22 +36,16 @@ pub async fn get_signals(State(state): State<Arc<AppState>>) -> ApiResult<Json<V
 
     let signals = tokio::task::spawn_blocking(move || {
         let store = quant_data::MarketDataStore::open_read_only(&db_path)?;
-        let symbols = store.symbols()?;
+        let bars = store.recent_bars(LOOKBACK_DAYS)?;
 
-        let end = chrono::Local::now().date_naive();
-        let start = end - chrono::Duration::days((LOOKBACK + 60) as i64);
-
-        let mut views = Vec::new();
-        for sym in &symbols {
-            if let Ok(bars) = store.query(sym, start, end) {
-                if bars.len() < LOOKBACK {
-                    continue;
-                }
+        let mut views: Vec<SignalView> = bars
+            .chunk_by(|a, b| a.symbol == b.symbol)
+            .filter(|bars| bars.len() >= LOOKBACK)
+            .map(|bars| {
                 let closes: Vec<f64> = bars.iter().map(|b| b.adj_close).collect();
-                let view = compute_signals_for(sym, &closes);
-                views.push(view);
-            }
-        }
+                compute_signals_for(&bars[bars.len() - 1], &closes)
+            })
+            .collect();
         views.sort_by(|a, b| {
             b.combined_target
                 .abs()
@@ -59,7 +59,7 @@ pub async fn get_signals(State(state): State<Arc<AppState>>) -> ApiResult<Json<V
     Ok(Json(signals))
 }
 
-fn compute_signals_for(symbol: &str, closes: &[f64]) -> SignalView {
+fn compute_signals_for(newest: &OhlcvRecord, closes: &[f64]) -> SignalView {
     use quant_features as qf;
     use quant_signals::{mean_reversion_signal, momentum_signal, trend_following_signal};
 
@@ -88,7 +88,8 @@ fn compute_signals_for(symbol: &str, closes: &[f64]) -> SignalView {
         .unwrap_or(50.0);
 
     SignalView {
-        symbol: symbol.to_string(),
+        symbol: newest.symbol.clone(),
+        date: newest.date,
         momentum_score: mom_score,
         momentum_confidence: mom_conf,
         mean_reversion_score: mr_score,

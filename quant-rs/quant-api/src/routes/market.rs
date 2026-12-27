@@ -3,7 +3,7 @@ use axum::{
     Json,
 };
 use chrono::Local;
-use quant_data::OhlcvRecord;
+use quant_data::{LatestBar, OhlcvRecord};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -57,13 +57,22 @@ fn interval_days(interval: &str) -> i64 {
 fn ohlcv_view_from_records(records: Vec<OhlcvRecord>) -> Vec<OhlcvBarView> {
     records
         .into_iter()
-        .map(|r| OhlcvBarView {
-            time: r.date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
-            open: r.open,
-            high: r.high,
-            low: r.low,
-            close: r.adj_close,
-            volume: r.volume,
+        .map(|r| {
+            // The close is adjusted for dividends and splits, so the rest of the bar has to be
+            // too: otherwise old bars close outside their own high and low.
+            let adjust = if r.close > 0.0 {
+                r.adj_close / r.close
+            } else {
+                1.0
+            };
+            OhlcvBarView {
+                time: r.date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                open: r.open * adjust,
+                high: r.high * adjust,
+                low: r.low * adjust,
+                close: r.adj_close,
+                volume: r.volume,
+            }
         })
         .collect()
 }
@@ -89,25 +98,15 @@ pub async fn get_history(
     Ok(Json(bars))
 }
 
-pub async fn get_quotes(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<OhlcvRecord>>> {
+/// The newest bar of every symbol, with the close before it.
+pub async fn get_quotes(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<LatestBar>>> {
     let db_path = state.db_path.clone();
 
     let quotes = tokio::task::spawn_blocking(move || {
-        let store = quant_data::MarketDataStore::open_read_only(&db_path)?;
-        let symbols = store.symbols()?;
-
-        let mut result = Vec::new();
-        for sym in &symbols {
-            if let Ok(Some(date)) = store.latest_date(sym) {
-                if let Ok(mut bars) = store.query(sym, date, date) {
-                    result.append(&mut bars);
-                }
-            }
-        }
-        result.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-        Ok::<_, anyhow::Error>(result)
+        quant_data::MarketDataStore::open_read_only(&db_path)?.latest_bars()
     })
-    .await??;
+    .await?
+    .map_err(anyhow::Error::from)?;
 
     Ok(Json(quotes))
 }
@@ -146,4 +145,28 @@ pub async fn get_watchlist(State(state): State<Arc<AppState>>) -> ApiResult<Json
     .await??;
 
     Ok(Json(symbols))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_whole_bar_is_adjusted_like_its_close() {
+        let bars = ohlcv_view_from_records(vec![OhlcvRecord {
+            symbol: "AAPL".to_string(),
+            date: chrono::NaiveDate::from_ymd_opt(2024, 1, 5).unwrap(),
+            open: 100.0,
+            high: 110.0,
+            low: 90.0,
+            close: 100.0,
+            volume: 1000.0,
+            adj_close: 50.0,
+        }]);
+        let bar = &bars[0];
+        assert_eq!(
+            [bar.open, bar.high, bar.low, bar.close, bar.volume],
+            [50.0, 55.0, 45.0, 50.0, 1000.0]
+        );
+    }
 }

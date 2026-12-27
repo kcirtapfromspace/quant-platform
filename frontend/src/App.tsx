@@ -1,130 +1,116 @@
-import { useState, useCallback } from 'react';
-import { useWebSocket } from './hooks/useWebSocket';
-import { Header } from './components/Header';
-import { Sidebar, type View } from './components/Sidebar';
-import { Watchlist } from './components/Watchlist';
-import { PriceChart } from './components/PriceChart';
-import { OrderPanel } from './components/OrderPanel';
-import { Positions } from './components/Positions';
-import { OrderHistory } from './components/OrderHistory';
-import { ErrorBoundary } from './components/ErrorBoundary';
-import { BacktestPage } from './pages/BacktestPage';
-import { PortfolioDashboard } from './pages/PortfolioDashboard';
-import { MarketDataPage } from './pages/MarketDataPage';
-import { TradeBlotterPage } from './pages/TradeBlotterPage';
-import { AnalyticsPage } from './pages/AnalyticsPage';
-import { StrategyMonitorPage } from './pages/StrategyMonitorPage';
-import { RiskDashboardPage } from './pages/RiskDashboardPage';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ViewTransition } from 'react';
+import { Section } from './components/Section';
+import { WarningIcon } from './components/WarningIcon';
+import { day, daysSince } from './lib/format';
+import { useLiveQuotes } from './lib/live';
+import { useCode } from './lib/loadCode';
+import { newestDay, quotesQuery } from './lib/queries';
+import { Router, useRoute } from './lib/router';
+import { chooseTheme, useTheme } from './lib/theme';
+import { pageAt, pages, preparePage, type Page } from './pages';
 
-export default function App() {
-  const { quotes, portfolio, lastFill, lastOhlcv, orderBooks, connected } = useWebSocket();
-  const [selectedSymbol, setSelectedSymbol] = useState('AAPL');
-  const [orderRefresh, setOrderRefresh] = useState(0);
-  const [view, setView] = useState<View>('trading');
+/** A long weekend is normal. After this many days without prices, something is wrong. */
+const STALE_AFTER_DAYS = 4;
 
-  const handleOrderPlaced = useCallback(() => {
-    setOrderRefresh((n) => n + 1);
-  }, []);
+const isPage = (path: string) => pageAt(path) !== undefined;
 
-  const currentQuote = quotes.get(selectedSymbol);
-
+export function App() {
   return (
-    <div className="flex flex-col h-screen bg-surface-900 text-slate-100">
-      <Header
-        connected={connected}
-        totalValue={portfolio?.totalValue ?? 1_000_000}
-        dailyPnl={portfolio?.dailyPnl ?? 0}
-        dailyPnlPercent={portfolio?.dailyPnlPercent ?? 0}
-      />
+    <Router handles={isPage}>
+      <Header />
+      <CurrentPage />
+    </Router>
+  );
+}
 
-      <div className="flex flex-1 overflow-hidden">
-        <Sidebar view={view} onViewChange={setView} />
+function CurrentPage() {
+  const page = pageAt(useRoute().path);
+  if (!page) {
+    return (
+      <main className="page">
+        <title>Page not found – Quant</title>
+        <h1>There is no page at this address</h1>
+        <p>
+          <a href="/">Open the overview</a>
+        </p>
+      </main>
+    );
+  }
+  // The section stays while pages change, so the old page is there until the new one is ready.
+  return (
+    <Section subject={page.href} loading="Loading…">
+      <ViewTransition key={page.href} default="none" enter="page" exit="page">
+        <main className="page">
+          <Content page={page} />
+        </main>
+      </ViewTransition>
+    </Section>
+  );
+}
 
-        {view === 'trading' && (
-          <div className="flex-1 flex overflow-hidden">
-            <div className="w-64 flex-shrink-0 p-3 overflow-y-auto border-r border-slate-700/50">
-              <Watchlist quotes={quotes} selectedSymbol={selectedSymbol} onSelect={setSelectedSymbol} />
-            </div>
+function Content({ page }: { page: Page }) {
+  const Component = useCode(page.code);
+  return <Component />;
+}
 
-            <div className="flex-1 flex flex-col overflow-y-auto p-3 gap-3">
-              <ErrorBoundary>
-                <PriceChart symbol={selectedSymbol} currentQuote={currentQuote} />
-              </ErrorBoundary>
-              <div className="grid grid-cols-1 gap-3">
-                <ErrorBoundary>
-                  <Positions portfolio={portfolio} />
-                </ErrorBoundary>
-                <ErrorBoundary>
-                  <OrderHistory refreshTrigger={orderRefresh} />
-                </ErrorBoundary>
-              </div>
-            </div>
+function Header() {
+  const client = useQueryClient();
+  const { path, nextPath } = useRoute();
+  const current = pageAt(nextPath);
+  return (
+    <header className="top" data-opening={path !== nextPath}>
+      <nav aria-label="Pages">
+        {pages.map((page) => {
+          const prepare = () => void preparePage(client, page.href);
+          return (
+            <a
+              key={page.href}
+              href={page.href}
+              aria-current={page === current ? 'page' : undefined}
+              onPointerEnter={prepare}
+              onFocus={prepare}
+            >
+              {page.label}
+            </a>
+          );
+        })}
+      </nav>
+      <DataStatus />
+      <ThemeButton />
+    </header>
+  );
+}
 
-            <div className="w-72 flex-shrink-0 p-3 overflow-y-auto border-l border-slate-700/50">
-              <ErrorBoundary>
-                <OrderPanel
-                  symbol={selectedSymbol}
-                  currentQuote={currentQuote}
-                  cash={portfolio?.cash ?? 1_000_000}
-                  onOrderPlaced={handleOrderPlaced}
-                />
-              </ErrorBoundary>
-            </div>
-          </div>
-        )}
+/** How old the prices are: everything on the pages depends on it. */
+function DataStatus() {
+  const connected = useLiveQuotes();
+  const { data: quotes } = useQuery(quotesQuery);
+  const newest = quotes && newestDay(quotes);
+  const age = newest ? daysSince(newest) : 0;
+  return (
+    <p className="status" role="status">
+      {newest && <span>Prices to {day(newest)}</span>}
+      {age > STALE_AFTER_DAYS && (
+        <strong>
+          <WarningIcon /> {age} days old
+        </strong>
+      )}
+      {!connected && (
+        <strong>
+          <WarningIcon /> Live updates lost, reconnecting
+        </strong>
+      )}
+    </p>
+  );
+}
 
-        {view === 'portfolio' && (
-          <ErrorBoundary>
-            <PortfolioDashboard portfolio={portfolio} />
-          </ErrorBoundary>
-        )}
-
-        {view === 'market-data' && (
-          <ErrorBoundary>
-            <MarketDataPage quotes={quotes} orderBooks={orderBooks} lastOhlcv={lastOhlcv} />
-          </ErrorBoundary>
-        )}
-
-        {view === 'trade-blotter' && (
-          <div className="flex-1 overflow-y-auto flex">
-            <ErrorBoundary>
-              <TradeBlotterPage lastFill={lastFill} />
-            </ErrorBoundary>
-          </div>
-        )}
-
-        {view === 'backtest' && (
-          <div className="flex-1 overflow-y-auto">
-            <ErrorBoundary>
-              <BacktestPage />
-            </ErrorBoundary>
-          </div>
-        )}
-
-        {view === 'analytics' && (
-          <div className="flex-1 overflow-y-auto">
-            <ErrorBoundary>
-              <AnalyticsPage />
-            </ErrorBoundary>
-          </div>
-        )}
-
-        {view === 'strategy-monitor' && (
-          <div className="flex-1 overflow-y-auto">
-            <ErrorBoundary>
-              <StrategyMonitorPage />
-            </ErrorBoundary>
-          </div>
-        )}
-
-        {view === 'risk' && (
-          <div className="flex-1 overflow-y-auto">
-            <ErrorBoundary>
-              <RiskDashboardPage />
-            </ErrorBoundary>
-          </div>
-        )}
-      </div>
-    </div>
+function ThemeButton() {
+  const other = useTheme() === 'dark' ? 'light' : 'dark';
+  return (
+    <button type="button" className="quiet" onClick={() => chooseTheme(other)}>
+      {other === 'dark' ? 'Dark' : 'Light'}
+      <span className="unseen"> colors</span>
+    </button>
   );
 }

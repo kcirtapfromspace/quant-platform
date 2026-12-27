@@ -1,501 +1,452 @@
-import { expect, test, type Page } from '@playwright/test';
-
-type MockFrame = {
-  type: string;
-  data: unknown;
-  delayMs?: number;
-};
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import type { Bar, Order, Position, Quote, Risk, Signal } from '../src/lib/queries';
 
 const API_KEY = 'test-key';
+const LAST_DAY = Date.UTC(2026, 2, 27);
+const DAY = 86_400_000;
 
-const DEFAULT_QUOTES = [
-  {
-    symbol: 'AAPL',
-    price: 189.42,
-    change: 2.15,
-    changePercent: 1.15,
-    high: 190.12,
-    low: 186.8,
-    open: 187.01,
-    previousClose: 187.27,
-    volume: 12_400_000,
-    timestamp: 1_711_000_000,
-  },
-  {
-    symbol: 'NVDA',
-    price: 921.13,
-    change: 14.8,
-    changePercent: 1.63,
-    high: 925.4,
-    low: 903.5,
-    open: 906.3,
-    previousClose: 906.33,
-    volume: 18_200_000,
-    timestamp: 1_711_000_000,
-  },
+const quote = (symbol: string, change: number, close = 100): Quote => ({
+  symbol,
+  date: '2026-03-27',
+  open: close,
+  high: close + 1,
+  low: close - 5,
+  volume: 47_842_500,
+  adj_close: close,
+  previous_close: close / (1 + change),
+});
+
+const QUOTES = [
+  quote('AAPL', -0.0162, 248.8),
+  quote('KO', 0.0042),
+  quote('MSFT', -0.0251),
+  quote('NVDA', -0.0217, 167.52),
+  quote('TSLA', -0.12),
+  quote('XOM', 0.0336),
 ];
 
-const PORTFOLIO = {
-  cash: 245_000,
-  equity: 760_452.18,
-  totalValue: 1_005_452.18,
-  dailyPnl: 12_481.24,
-  dailyPnlPercent: 1.26,
-  positions: [
-    {
-      symbol: 'AAPL',
-      quantity: 250,
-      avgCost: 181.25,
-      currentPrice: 189.42,
-      marketValue: 47_355,
-      unrealizedPnl: 2_042.5,
-      unrealizedPnlPercent: 4.51,
-    },
-    {
-      symbol: 'NVDA',
-      quantity: 80,
-      avgCost: 884.5,
-      currentPrice: 921.13,
-      marketValue: 73_690.4,
-      unrealizedPnl: 2_930.4,
-      unrealizedPnlPercent: 4.14,
-    },
-  ],
-};
+const SIGNALS: Signal[] = QUOTES.map(({ symbol, date }, i) => ({
+  symbol,
+  date,
+  momentum_score: 1 - i * 0.4,
+  mean_reversion_score: -0.1,
+  trend_score: 0.5,
+  combined_target: 0.9 - i * 0.35,
+  rsi: 70 - i * 5,
+}));
 
-const ORDERS = [
+const ORDERS: Order[] = [
   {
     id: 'ord-1',
     symbol: 'AAPL',
     side: 'buy',
     type: 'limit',
-    quantity: 100,
-    limitPrice: 188.5,
-    fillPrice: 188.42,
-    status: 'filled',
-    createdAt: 1_711_000_100,
-    filledAt: 1_711_000_160,
+    quantity: 1,
+    limitPrice: 1,
+    fillPrice: null,
+    status: 'cancelled',
+    createdAt: LAST_DAY + 5 * DAY,
+    filledAt: null,
   },
   {
     id: 'ord-2',
     symbol: 'NVDA',
     side: 'sell',
     type: 'market',
-    quantity: 20,
-    status: 'pending',
-    createdAt: 1_711_000_220,
+    quantity: 12,
+    limitPrice: null,
+    fillPrice: 170.25,
+    status: 'filled',
+    createdAt: LAST_DAY + 3 * DAY,
+    filledAt: LAST_DAY + 3 * DAY,
   },
 ];
 
-const STRATEGIES = [
+const POSITIONS: Position[] = [
   {
-    strategy_key: 'mom_aapl',
-    name: 'Alpha Momentum',
-    status: 'active',
-    regime: 'bull',
-    signal_confidence: 0.82,
-    daily_pnl: 4200,
-    positions: 3,
-    category: 'Time-series',
-  },
-  {
-    strategy_key: 'value_nvda',
-    name: 'Beta Value',
-    status: 'paper',
-    regime: 'sideways',
-    signal_confidence: 0.61,
-    daily_pnl: -850,
-    positions: 2,
-    category: 'Factor',
-  },
-  {
-    strategy_key: 'stat_arb',
-    name: 'Gamma Spread',
-    status: 'backtesting',
-    regime: 'bear',
-    signal_confidence: 0.48,
-    daily_pnl: 325,
-    positions: 1,
-    category: 'Cross-sectional',
+    symbol: 'NVDA',
+    quantity: 10,
+    avg_cost: 150,
+    market_price: 167.52,
+    market_value: 1675.2,
+    unrealized_pnl: 175.2,
+    weight: 1,
   },
 ];
 
-const RISK_SNAPSHOT = {
-  var95: 0.018,
-  var99: 0.029,
-  drawdown: 0.041,
-  maxDrawdown: 0.127,
-  circuitBreakerArmed: false,
-  positionLimitUtilization: [
-    { symbol: 'AAPL', utilization: 0.52 },
-    { symbol: 'NVDA', utilization: 0.74 },
-  ],
+const RISK: Risk = {
+  gross_exposure: 1675.2,
+  net_exposure: 1675.2,
+  unrealized_pnl: 175.2,
+  n_long: 1,
+  n_short: 0,
+  rolling_vol_30d: null,
+  max_drawdown: -0.042,
 };
 
-const HISTORY = [
-  { time: 1_710_000_000, open: 180.1, high: 181.4, low: 179.8, close: 181.1, volume: 1_100_000 },
-  { time: 1_710_086_400, open: 181.1, high: 183.2, low: 180.5, close: 182.7, volume: 1_280_000 },
-  { time: 1_710_172_800, open: 182.7, high: 184.5, low: 181.9, close: 183.9, volume: 1_340_000 },
-  { time: 1_710_259_200, open: 183.9, high: 186.2, low: 183.1, close: 185.8, volume: 1_410_000 },
-  { time: 1_710_345_600, open: 185.8, high: 189.9, low: 185.2, close: 189.4, volume: 1_580_000 },
-];
+const HISTORY: Bar[] = Array.from({ length: 500 }, (_, i) => {
+  const close = 100 + 20 * Math.sin(i / 40) + i / 10;
+  return {
+    time: (LAST_DAY - (499 - i) * DAY) / 1000,
+    open: close - 1,
+    high: close + 2,
+    low: close - 2,
+    close,
+    volume: 1_000_000 + i * 1000,
+  };
+});
 
-const NVDA_HISTORY = [
-  { time: 1_710_000_000, open: 890, high: 901, low: 886, close: 899, volume: 2_100_000 },
-  { time: 1_710_086_400, open: 899, high: 910, low: 894, close: 906, volume: 2_340_000 },
-  { time: 1_710_172_800, open: 906, high: 922, low: 904, close: 918, volume: 2_510_000 },
-  { time: 1_710_259_200, open: 918, high: 926, low: 912, close: 923, volume: 2_760_000 },
-  { time: 1_710_345_600, open: 923, high: 930, low: 919, close: 921, volume: 2_880_000 },
-];
+const ANSWERS: Record<string, unknown> = {
+  '/strategies': [],
+  '/market/quotes': QUOTES,
+  '/signals': SIGNALS,
+  '/orders': ORDERS,
+  '/portfolio': { positions: POSITIONS },
+  '/risk': RISK,
+};
 
-const PORTFOLIO_HISTORY = [
-  { time: 1_710_000_000, value: 950_000 },
-  { time: 1_710_086_400, value: 963_500 },
-  { time: 1_710_172_800, value: 978_200 },
-  { time: 1_710_259_200, value: 991_750 },
-  { time: 1_710_345_600, value: 1_005_452.18 },
-];
-
-const DEFAULT_WS_FRAMES: MockFrame[] = [
-  { type: 'portfolio', data: PORTFOLIO, delayMs: 5 },
-  { type: 'quote', data: DEFAULT_QUOTES[0], delayMs: 10 },
-  { type: 'quote', data: DEFAULT_QUOTES[1], delayMs: 12 },
-  {
-    type: 'orderbook',
-    data: {
-      symbol: 'AAPL',
-      bids: [
-        { price: 189.4, size: 1200 },
-        { price: 189.35, size: 950 },
-      ],
-      asks: [
-        { price: 189.45, size: 1100 },
-        { price: 189.5, size: 1500 },
-      ],
-    },
-    delayMs: 15,
-  },
-  {
-    type: 'orderbook',
-    data: {
-      symbol: 'NVDA',
-      bids: [
-        { price: 921.1, size: 600 },
-        { price: 920.8, size: 540 },
-      ],
-      asks: [
-        { price: 921.3, size: 580 },
-        { price: 921.6, size: 710 },
-      ],
-    },
-    delayMs: 18,
-  },
-  {
-    type: 'ohlcv',
-    data: {
-      time: 1_710_432_000,
-      open: 188.9,
-      high: 189.8,
-      low: 188.1,
-      close: 189.4,
-      volume: 1_660_000,
-    },
-    delayMs: 20,
-  },
-  {
-    type: 'fill',
-    data: {
-      id: 'ord-3',
-      symbol: 'MSFT',
-      side: 'buy',
-      type: 'limit',
-      quantity: 50,
-      limitPrice: 411.5,
-      fillPrice: 411.2,
-      status: 'filled',
-      createdAt: 1_711_000_300,
-      filledAt: 1_711_000_360,
-    },
-    delayMs: 22,
-  },
-  { type: 'strategy_state', data: STRATEGIES[0], delayMs: 25 },
-  { type: 'strategy_state', data: STRATEGIES[1], delayMs: 30 },
-  { type: 'strategy_state', data: STRATEGIES[2], delayMs: 35 },
-];
-
-async function installMockWebSocket(page: Page, frames: MockFrame[] = DEFAULT_WS_FRAMES) {
-  await page.addInitScript((initialFrames: MockFrame[]) => {
-    type ListenerMap = Record<string, Set<(event: Event | MessageEvent) => void>>;
-
-    class MockWebSocket {
-      static instances: MockWebSocket[] = [];
-      static CONNECTING = 0;
-      static OPEN = 1;
-      static CLOSING = 2;
-      static CLOSED = 3;
-
-      url: string;
-      protocols: string[];
-      readyState = MockWebSocket.CONNECTING;
-      onopen: ((event: Event) => void) | null = null;
-      onmessage: ((event: MessageEvent) => void) | null = null;
-      onclose: ((event: Event) => void) | null = null;
-      onerror: ((event: Event) => void) | null = null;
-      private listeners: ListenerMap = {
-        open: new Set(),
-        message: new Set(),
-        close: new Set(),
-        error: new Set(),
-      };
-
-      constructor(url: string, protocols: string[] = []) {
-        this.url = url;
-        this.protocols = protocols;
-        MockWebSocket.instances.push(this);
-        window.setTimeout(() => {
-          this.readyState = MockWebSocket.OPEN;
-          this.dispatch('open', new Event('open'));
-
-          initialFrames.forEach((frame, index) => {
-            window.setTimeout(() => {
-              if (this.readyState !== MockWebSocket.OPEN) return;
-              this.dispatch(
-                'message',
-                new MessageEvent('message', { data: JSON.stringify({ type: frame.type, data: frame.data }) }),
-              );
-            }, frame.delayMs ?? index * 10);
-          });
-        }, 0);
-      }
-
-      addEventListener(type: string, handler: (event: Event | MessageEvent) => void) {
-        this.listeners[type]?.add(handler);
-      }
-
-      removeEventListener(type: string, handler: (event: Event | MessageEvent) => void) {
-        this.listeners[type]?.delete(handler);
-      }
-
-      send() {}
-
-      close() {
-        this.readyState = MockWebSocket.CLOSED;
-        this.dispatch('close', new Event('close'));
-      }
-
-      dispatch(type: string, event: Event | MessageEvent) {
-        if (type === 'open') this.onopen?.(event as Event);
-        if (type === 'message') this.onmessage?.(event as MessageEvent);
-        if (type === 'close') this.onclose?.(event as Event);
-        if (type === 'error') this.onerror?.(event as Event);
-        this.listeners[type]?.forEach((listener) => listener(event));
-      }
-    }
-
-    Object.assign(window, {
-      WebSocket: MockWebSocket,
-      __pushMockWsFrame(frame: MockFrame) {
-        const message = new MessageEvent('message', {
-          data: JSON.stringify({ type: frame.type, data: frame.data }),
-        });
-        MockWebSocket.instances.forEach((instance) => {
-          if (instance.readyState === MockWebSocket.OPEN) {
-            instance.dispatch('message', message);
-          }
-        });
-      },
-    });
-  }, frames);
+interface Setup {
+  /** Undefined for the GitHub login: its proxy needs no key from the page. */
+  acceptedKey?: () => string | undefined;
+  answers?: Record<string, unknown>;
 }
 
-async function mockApi(page: Page, acceptedKey = () => API_KEY) {
-  await page.route('**/api/v1/**', async (route) => {
+/** Answers like the API, and collects the dashboard's requests and live feeds. */
+async function mockApi(page: Page, { acceptedKey = () => API_KEY, answers = {} }: Setup = {}) {
+  const requests: string[] = [];
+  const feeds: WebSocketRoute[] = [];
+  await page.routeWebSocket('**/ws', (feed) => void feeds.push(feed));
+  await page.route('**/api/v1/**', (route) => {
     if (route.request().headers()['x-api-key'] !== acceptedKey()) {
       return route.fulfill({ status: 401, json: { error: 'invalid or missing X-API-Key' } });
     }
-    const url = new URL(route.request().url());
-    const path = url.pathname.replace('/api/v1', '');
-
-    const jsonResponse = (payload: unknown) =>
-      route.fulfill({
-        status: 200,
-        contentType: 'application/json',
-        body: JSON.stringify(payload),
-      });
-
-    if (path.startsWith('/history/')) {
-      const symbol = path.split('/').pop();
-      return jsonResponse(symbol === 'NVDA' ? NVDA_HISTORY : HISTORY);
-    }
-
-    switch (path) {
-      case '/watchlist':
-        return jsonResponse(['AAPL', 'NVDA', 'MSFT']);
-      case '/orders':
-        if (route.request().method() === 'DELETE') {
-          return route.fulfill({ status: 204, body: '' });
-        }
-        return jsonResponse(ORDERS);
-      case '/strategies':
-        return jsonResponse(STRATEGIES);
-      case '/portfolio/history':
-        return jsonResponse(PORTFOLIO_HISTORY);
-      case '/risk/snapshot':
-        return jsonResponse(RISK_SNAPSHOT);
-      case '/market/ohlcv':
-        return jsonResponse(url.searchParams.get('symbol') === 'NVDA' ? NVDA_HISTORY : HISTORY);
-      default:
-        return route.fulfill({
-          status: 404,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: `Unhandled mock route for ${path}` }),
-        });
-    }
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    requests.push(path);
+    const answer = { ...ANSWERS, ...answers }[path];
+    if (answer !== undefined) return route.fulfill({ json: answer });
+    if (path.startsWith('/history/')) return route.fulfill({ json: HISTORY });
+    return route.fulfill({ status: 404, json: { error: `no answer for ${path}` } });
   });
+  return { requests, feeds };
 }
 
-async function gotoDashboard(page: Page) {
+async function open(page: Page, path = '/', setup?: Setup) {
   await page.addInitScript((key) => localStorage.setItem('quant-api-key', key), API_KEY);
-  await installMockWebSocket(page);
-  await mockApi(page);
-  await page.goto('/');
-  await expect(page.getByRole('heading', { name: 'QUA Trading' })).toBeVisible();
-  await expect(page.getByText('Live', { exact: true })).toBeVisible();
+  const mock = await mockApi(page, setup);
+  await page.goto(path);
+  return mock;
 }
 
-async function openSidebarView(page: Page, label: string) {
-  await page.getByRole('button', { name: label }).click();
-}
+const headline = (page: Page) => page.getByRole('heading', { level: 1 });
 
-test('asks for the API key, checks it and remembers it', async ({ page }) => {
-  await installMockWebSocket(page);
-  await mockApi(page);
-  await page.goto('/');
+test.describe('login', () => {
+  test('asks for the API key, checks it and remembers it', async ({ page }) => {
+    const { feeds } = await mockApi(page);
+    await page.goto('/');
 
-  const keyInput = page.getByLabel('API key');
-  await keyInput.fill('wrong-key');
-  await page.getByRole('button', { name: 'Open dashboard' }).click();
-  await expect(page.getByRole('alert')).toHaveText('The API did not accept this key.');
-  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeHidden();
+    const keyInput = page.getByLabel('API key');
+    await keyInput.fill('wrong-key');
+    await page.getByRole('button', { name: 'Open dashboard' }).click();
+    await expect(page.getByRole('alert')).toHaveText('The API did not accept this key.');
+    await expect(page.getByRole('navigation')).toBeHidden();
 
-  await keyInput.fill(` ${API_KEY} `);
-  await page.getByRole('button', { name: 'Open dashboard' }).click();
-  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
-  // Vite's own socket goes through the mock too; the dashboard's is the one at /ws.
-  const sockets = await page.evaluate(() =>
-    (window.WebSocket as unknown as { instances: { url: string; protocols: string[] }[] }).instances
-      .filter((socket) => new URL(socket.url).pathname === '/ws')
-      .map(({ url, protocols }) => ({ url, protocols })),
-  );
-  expect(sockets.length).toBeGreaterThan(0);
-  for (const socket of sockets) {
-    expect(socket.protocols).toEqual(['quant', `api-key.${API_KEY}`]);
-    expect(socket.url).not.toContain(API_KEY);
-  }
+    await keyInput.fill(` ${API_KEY} `);
+    await page.getByRole('button', { name: 'Open dashboard' }).click();
+    await expect(headline(page)).toContainText('stocks rose');
+    expect(feeds.length).toBeGreaterThan(0);
+    for (const feed of feeds) {
+      expect(feed.protocols()).toEqual(['quant', `api-key.${API_KEY}`]);
+      expect(feed.url()).not.toContain(API_KEY);
+    }
 
-  await page.reload();
-  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
+    await page.reload();
+    await expect(headline(page)).toContainText('stocks rose');
+  });
+
+  test('asks again when the API stops accepting the key', async ({ page }) => {
+    let accepted = API_KEY;
+    await open(page, '/', { acceptedKey: () => accepted });
+    await expect(headline(page)).toContainText('stocks rose');
+    accepted = 'new-key';
+    await page.getByRole('link', { name: 'KO' }).first().click();
+    await expect(page.getByLabel('API key')).toBeVisible();
+  });
+
+  test('opens without a key behind the GitHub login and forgets an old key', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('quant-api-key', 'old-key'));
+    await mockApi(page);
+    await page.route('**/api/v1/**', (route) =>
+      route.fulfill({ json: route.request().url().includes('portfolio') ? { positions: [] } : [] }),
+    );
+    await page.goto('/');
+    await expect(page.getByRole('navigation')).toBeVisible();
+    await expect(page.getByLabel('API key')).toBeHidden();
+    expect(await page.evaluate(() => localStorage.getItem('quant-api-key'))).toBeNull();
+  });
+
+  test('loads the page again when the GitHub login ends', async ({ page }) => {
+    let signedIn = true;
+    const { feeds } = await mockApi(page, { acceptedKey: () => (signedIn ? undefined : API_KEY) });
+    await page.goto('/');
+    await expect(headline(page)).toContainText('stocks rose');
+
+    for (const feed of feeds) expect(feed.protocols()).toEqual(['quant']);
+
+    // The real proxy answers this page load with GitHub's login. Losing the feed is enough to
+    // notice: nobody has to click anything.
+    signedIn = false;
+    const reloaded = page.waitForEvent('framenavigated');
+    await feeds.at(-1)!.close();
+    await reloaded;
+    await expect(page.getByLabel('API key')).toBeVisible();
+  });
 });
 
-test('asks again when the API stops accepting the key', async ({ page }) => {
-  let accepted = API_KEY;
-  await installMockWebSocket(page);
-  await mockApi(page, () => accepted);
-  await page.goto('/');
-  await page.getByLabel('API key').fill(API_KEY);
-  await page.getByRole('button', { name: 'Open dashboard' }).click();
-  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
+test.describe('overview', () => {
+  test('sorts the stocks by how far they moved on the last day', async ({ page }) => {
+    await open(page);
+    await expect(headline(page)).toHaveText('2 of 6 stocks rose on Friday 27 March');
+    const plot = page.getByRole('list', { name: 'Stocks by the size of their move' });
+    const rows = await plot
+      .locator('> li')
+      .evaluateAll((items) =>
+        items.map((item) => [
+          item.querySelector('.stem')!.textContent,
+          ...[...item.querySelectorAll('a')].map((link) => link.textContent),
+        ]),
+      );
+    expect(rows).toEqual([
+      ['+3 to +4%', 'XOM'],
+      ['+2 to +3%'],
+      ['+1 to +2%'],
+      ['0 to +1%', 'KO'],
+      ['0 to −1%'],
+      ['−1 to −2%', 'AAPL'],
+      ['−2 to −3%', 'NVDA', 'MSFT'],
+      ['−3 to −4%'],
+      ['−4 to −5%'],
+      ['−5% or more', 'TSLA'],
+    ]);
+  });
 
-  accepted = 'new-key';
-  await expect(page.getByLabel('API key')).toBeVisible({ timeout: 15_000 });
-});
+  test('says how old the prices are', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-03-30T12:00:00Z'));
+    await open(page);
+    await expect(page.getByRole('status')).toHaveText('Prices to 27 Mar 2026');
+    await page.clock.setFixedTime(new Date('2026-12-27T12:00:00Z'));
+    await page.reload();
+    await expect(page.getByRole('status')).toContainText('275 days old');
+  });
 
-test('live trading updates quotes over websocket without a refresh', async ({ page }) => {
-  await gotoDashboard(page);
-  const aaplWatchlistRow = page.getByRole('button', { name: /AAPL Vol/ });
+  test('shows new prices from the live feed, and when the feed is lost', async ({ page }) => {
+    const { feeds, requests } = await open(page);
+    await expect(headline(page)).toContainText('2 of 6');
+    for (const symbol of ['AAPL', 'MSFT']) {
+      feeds.at(-1)!.send(JSON.stringify({ type: 'quote', data: quote(symbol, 0.01) }));
+    }
+    feeds.at(-1)!.send(JSON.stringify({ type: 'heartbeat' }));
+    await expect(headline(page)).toContainText('4 of 6');
 
-  await expect(page.getByRole('heading', { name: 'Watchlist' })).toBeVisible();
-  await expect(aaplWatchlistRow).toBeVisible();
-  await expect(aaplWatchlistRow).toContainText('$189.42');
+    const before = requests.filter((path) => path === '/orders').length;
+    await feeds.at(-1)!.close();
+    await expect(page.getByRole('status')).toContainText('Live updates lost');
+    await expect(page.getByRole('status')).not.toContainText('Live updates lost');
+    // Something may have changed meanwhile, so everything on the page is asked for again.
+    await expect
+      .poll(() => requests.filter((path) => path === '/orders').length)
+      .toBeGreaterThan(before);
+  });
 
-  await page.evaluate(() => {
-    (window as Window & { __pushMockWsFrame: (frame: MockFrame) => void }).__pushMockWsFrame({
-      type: 'quote',
-      data: {
-        symbol: 'AAPL',
-        price: 190.1,
-        change: 2.83,
-        changePercent: 1.51,
-        high: 190.4,
-        low: 186.8,
-        open: 187.01,
-        previousClose: 187.27,
-        volume: 12_700_000,
-        timestamp: 1_711_000_500,
+  test('says so when there are no prices, positions or orders', async ({ page }) => {
+    await open(page, '/', {
+      answers: {
+        '/market/quotes': [],
+        '/signals': [],
+        '/orders': [],
+        '/portfolio': { positions: [] },
       },
     });
+    await expect(headline(page)).toHaveText('No prices yet');
+    await expect(page.getByText('No open positions.')).toBeVisible();
+    await expect(page.getByText('No orders yet.')).toBeVisible();
+    await expect(page.getByText('about a year of prices')).toBeVisible();
   });
 
-  await expect(aaplWatchlistRow).toContainText('$190.10');
+  test('needs two days of prices to show a move', async ({ page }) => {
+    const answers = { '/market/quotes': QUOTES.map((q) => ({ ...q, previous_close: null })) };
+    await open(page, '/', { answers });
+    await expect(headline(page)).toHaveText('No daily moves yet');
+    await page.goto('/markets/NVDA');
+    await expect(page.getByText('$167.52')).toBeVisible();
+  });
+
+  test('a part that fails does not take the page down, and can be tried again', async ({
+    page,
+  }) => {
+    let broken = true;
+    await open(page);
+    await page.route('**/api/v1/signals', (route) =>
+      broken ? route.fulfill({ status: 500, body: 'out of memory' }) : route.fallback(),
+    );
+    await page.reload();
+    await expect(page.getByRole('alert')).toContainText('out of memory');
+    await expect(headline(page)).toContainText('stocks rose');
+    broken = false;
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByText('All 6 signals')).toBeVisible();
+  });
 });
 
-test('portfolio dashboard renders equity and positions data', async ({ page }) => {
-  await gotoDashboard(page);
-  await openSidebarView(page, 'Portfolio');
-  const positionsTable = page
-    .getByRole('table')
-    .filter({ has: page.getByRole('columnheader', { name: 'Symbol' }) });
+test.describe('markets', () => {
+  test('changes the stock without loading the page again', async ({ page }) => {
+    await open(page);
+    await page.evaluate(() => Object.assign(window, { sameDocument: true }));
+    await page.getByRole('link', { name: 'NVDA' }).first().click();
+    await expect(page).toHaveURL(/\/markets\/NVDA$/);
+    await expect(headline(page)).toHaveText('NVDA');
+    await expect(page).toHaveTitle('NVDA – Quant');
+    await expect(page.getByText('$167.52')).toBeVisible();
+    await expect(page.getByRole('img', { name: /Daily prices and volume of NVDA/ })).toBeVisible();
 
-  await expect(page.getByText('Equity Curve (Daily NAV)')).toBeVisible();
-  await expect(page.getByText('Exposure by Symbol')).toBeVisible();
-  await expect(positionsTable).toContainText('AAPL');
-  await expect(positionsTable).toContainText('NVDA');
+    await page
+      .getByRole('region', { name: /last close/ })
+      .getByRole('link', { name: 'KO' })
+      .click();
+    await expect(headline(page)).toHaveText('KO');
+    await page.goBack();
+    await expect(headline(page)).toHaveText('NVDA');
+    expect(await page.evaluate(() => 'sameDocument' in window)).toBe(true);
+  });
+
+  test('changes the period without another request', async ({ page }) => {
+    const { requests } = await open(page, '/markets/NVDA');
+    await expect(page.getByRole('img', { name: /NVDA/ })).toBeVisible();
+    const before = requests.length;
+    await page.getByText('3 months').click();
+    await expect(page.getByRole('radio', { name: '3 months' })).toBeChecked();
+    expect(requests.length).toBe(before);
+    expect(requests.filter((path) => path === '/history/NVDA')).toHaveLength(1);
+  });
+
+  test('works from the keyboard', async ({ page }) => {
+    await open(page, '/markets');
+    await expect(headline(page)).toHaveText('AAPL');
+    // The page listens a moment after it shows, which only a test is fast enough to notice.
+    await expect(async () => {
+      await page.keyboard.press('/');
+      await expect(page.getByRole('searchbox')).toBeFocused({ timeout: 100 });
+    }).toPass();
+    await page.keyboard.type('ms');
+    await page.keyboard.press('Enter');
+    await expect(headline(page)).toHaveText('MSFT');
+
+    await page.getByRole('searchbox').fill('');
+    const list = page.getByRole('region', { name: /last close/ });
+    await list.getByRole('link', { name: 'AAPL' }).focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(list.getByRole('link', { name: 'KO' })).toBeFocused();
+  });
+
+  test('says so when there is no such stock', async ({ page }) => {
+    await open(page, '/markets/NOPE');
+    await expect(headline(page)).toHaveText('NOPE');
+    await expect(page.getByText('There are no prices for this stock.')).toBeVisible();
+  });
+
+  test('sorts by the change', async ({ page }) => {
+    await open(page, '/markets');
+    const list = page.getByRole('region', { name: /last close/ });
+    const first = list.getByRole('link').first();
+    await list.getByRole('button', { name: 'Change' }).click();
+    await expect(first).toHaveText('XOM');
+    await list.getByRole('button', { name: 'Change' }).click();
+    await expect(first).toHaveText('TSLA');
+    await expect(list.getByRole('columnheader', { name: 'Change' })).toHaveAttribute(
+      'aria-sort',
+      'ascending',
+    );
+  });
 });
 
-test('market data page loads charts and the symbol selector switches context', async ({ page }) => {
-  await gotoDashboard(page);
-  await openSidebarView(page, 'Market Data');
-
-  await expect(page.getByText('AAPL · 5m')).toBeVisible();
-  await expect(page.getByText('Order Book')).toBeVisible();
-
-  const symbolInput = page.getByPlaceholder('Symbol…');
-  await symbolInput.fill('NV');
-  await page.getByRole('button', { name: 'NVDA' }).click();
-
-  await expect(page.getByText('NVDA · 5m')).toBeVisible();
-  await expect(page.getByText('Order Book')).toBeVisible();
-  await expect(page.getByText('NVDA').first()).toBeVisible();
+test('orders can be filtered by status', async ({ page }) => {
+  await open(page, '/orders');
+  const rows = page.getByRole('region', { name: 'Orders' }).locator('tbody tr');
+  await expect(rows).toHaveCount(2);
+  await page.getByText('Filled 1').click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toContainText('$170.25');
 });
 
-test('strategy monitor shows live strategy signals', async ({ page }) => {
-  await gotoDashboard(page);
-  await openSidebarView(page, 'Strategy Monitor');
-
-  await expect(page.getByText('Active Strategies')).toBeVisible();
-  await expect(page.getByText('Alpha Momentum')).toBeVisible();
-  await expect(page.getByText('Beta Value')).toBeVisible();
-  await expect(page.getByText('Signal Confidence').first()).toBeVisible();
+test('signals and risk show what is measured and what is not', async ({ page }) => {
+  await open(page, '/signals');
+  const figure = (name: string) =>
+    page.getByText(name, { exact: true }).locator('xpath=following-sibling::dd');
+  await expect(figure('Max drawdown')).toHaveText('−4.2%');
+  await expect(figure('30-day volatility')).toHaveText('Not measured yet');
+  await expect(page.getByText('Calculated from the prices to 27 Mar 2026')).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Signals' }).locator('tbody tr')).toHaveCount(6);
 });
 
-test('risk dashboard renders the risk snapshot cards and tables', async ({ page }) => {
-  await gotoDashboard(page);
-  await openSidebarView(page, 'Risk');
+test('loads the page again when its code is gone, but not forever', async ({ page }) => {
+  let missing = 1;
+  let loads = 0;
+  await open(page);
+  await page.route('**/assets/Orders-*.js', (route) =>
+    missing-- > 0 ? route.fulfill({ status: 404 }) : route.fallback(),
+  );
+  page.on('load', () => loads++);
+  // A click without a pointer, which would have fetched the code before.
+  const link = page.getByRole('link', { name: 'Orders', exact: true });
+  await link.evaluate((element: HTMLElement) => element.click());
+  await expect(headline(page)).toHaveText('Orders');
+  expect(loads).toBe(1);
 
-  await expect(page.getByText('VaR 95%')).toBeVisible();
-  await expect(page.getByText('VaR 99%')).toBeVisible();
-  await expect(page.getByText('Portfolio Drawdown')).toBeVisible();
-  await expect(page.getByText('Position Limit Utilization')).toBeVisible();
-  await expect(page.getByText('AAPL').first()).toBeVisible();
+  await page.goto('/');
+  missing = Infinity;
+  await link.evaluate((element: HTMLElement) => element.click());
+  await expect(page.getByRole('alert')).toContainText('could not be loaded');
+  expect(loads).toBe(2);
 });
 
-test('trade blotter loads order history and slippage metrics', async ({ page }) => {
-  await gotoDashboard(page);
-  await openSidebarView(page, 'Trade Blotter');
-
-  await expect(page.getByRole('heading', { name: 'Trade Blotter' })).toBeVisible();
-  await expect(page.getByText('Avg Slippage')).toBeVisible();
-  await expect(page.locator('table')).toContainText('AAPL');
-  await expect(page.locator('table')).toContainText('filled');
-  await expect(page.locator('table')).toContainText('pending');
+test('an unknown address says so', async ({ page }) => {
+  await open(page, '/nowhere');
+  await expect(headline(page)).toHaveText('There is no page at this address');
 });
+
+test('the chosen colors stay after loading the page again', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' });
+  await open(page);
+  const background = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  const light = await background();
+  await page.getByRole('button', { name: 'Dark colors' }).click();
+  const dark = await background();
+  expect(dark).not.toBe(light);
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Light colors' })).toBeVisible();
+  expect(await background()).toBe(dark);
+});
+
+for (const colorScheme of ['light', 'dark'] as const) {
+  for (const [device, width] of [
+    ['desktop', 1280],
+    ['phone', 360],
+  ] as const) {
+    test(`every page is accessible and fits, ${colorScheme}, ${device}`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
+      await page.setViewportSize({ width, height: 800 });
+      await open(page);
+      for (const path of ['/', '/markets', '/markets/NVDA', '/orders', '/signals']) {
+        await page.goto(path);
+        await expect(page.locator('.ticker').first()).toBeAttached();
+        await expect(page.locator('.loading')).toHaveCount(0);
+        const { violations } = await new AxeBuilder({ page }).analyze();
+        expect(violations.map(({ id, nodes }) => `${path} ${id}: ${nodes[0]?.html}`)).toEqual([]);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `${path} scrolls sideways`).toBe(0);
+      }
+    });
+  }
+}

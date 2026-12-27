@@ -15,3 +15,12 @@ pub struct OhlcvRecord {
     /// source has already applied adjustments (Yahoo `auto_adjust=true`).
     pub adj_close: f64,
 }
+
+/// The newest bar of a symbol, with the adjusted close of the trading day before it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LatestBar {
+    #[serde(flatten)]
+    pub bar: OhlcvRecord,
+    /// None when the symbol has a single bar.
+    pub previous_close: Option<f64>,
+}
