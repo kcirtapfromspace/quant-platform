@@ -11,10 +11,18 @@ export const API_V1 = `${API_BASE}/api/v1`;
  * dashboard asks for it again. Without a key it was the GitHub login that let us in, so a
  * refusal means that it ended: loading the page again signs in again.
  */
-async function authFetch(path: string): Promise<Response> {
+async function authFetch(path: string, body?: unknown): Promise<Response> {
   const key = getApiKey();
   const headers: HeadersInit = key ? { 'X-API-Key': key } : {};
-  const res = await fetch(`${API_V1}${path}`, { headers }).catch(() => {
+  const options: RequestInit =
+    body === undefined
+      ? { headers }
+      : {
+          method: 'POST',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        };
+  const res = await fetch(`${API_V1}${path}`, options).catch(() => {
     throw new ApiError('The API could not be reached.');
   });
   if (res.status === 401) {
@@ -28,11 +36,28 @@ async function authFetch(path: string): Promise<Response> {
 export class ApiError extends Error {}
 
 /** Reads one answer of the API. */
-export async function apiGet<T>(path: string): Promise<T> {
-  const res = await authFetch(path);
+export const apiGet = <T>(path: string): Promise<T> => answerOf<T>(authFetch(path));
+
+/** Sends something to the API, and reads the answer. */
+export const apiPost = <T>(path: string, body: unknown): Promise<T> =>
+  answerOf<T>(authFetch(path, body));
+
+async function answerOf<T>(request: Promise<Response>): Promise<T> {
+  const res = await request;
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    throw new ApiError(body || `The API answered with error ${res.status}.`);
+    throw new ApiError(
+      reasonIn(await res.text().catch(() => '')) || `The API answered with error ${res.status}.`,
+    );
   }
   return res.json() as Promise<T>;
+}
+
+/** The API writes its reason as {"error": "…"}. A proxy before it can send anything. */
+function reasonIn(body: string): string {
+  try {
+    const { error } = JSON.parse(body) as { error?: unknown };
+    return typeof error === 'string' ? error : body;
+  } catch {
+    return body;
+  }
 }

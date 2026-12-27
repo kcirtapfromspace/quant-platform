@@ -42,3 +42,18 @@ spec:
   resources:
     requests:
       storage: 20Gi
+
+---
+# The paper account for crypto: its money, positions and trades. Only quant-api writes it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: crypto-account
+  namespace: hypothesis-validation
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 1Gi

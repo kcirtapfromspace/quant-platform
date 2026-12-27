@@ -11,6 +11,10 @@ pub type ApiResult<T> = Result<T, ApiError>;
 pub enum ApiError {
     Internal(anyhow::Error),
     NotFound(String),
+    /// The request makes sense, but a rule forbids it. The text is for the person who asked.
+    Refused(String),
+    /// Another service has to answer first.
+    Unavailable(String),
 }
 
 impl IntoResponse for ApiError {
@@ -21,6 +25,8 @@ impl IntoResponse for ApiError {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             }
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+            ApiError::Refused(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg),
+            ApiError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
         };
         (status, Json(json!({ "error": message }))).into_response()
     }

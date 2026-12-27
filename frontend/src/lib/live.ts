@@ -2,6 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { accountQuery, type Account } from './account';
 import { getApiKey } from './apiKey';
+import { cryptoQuery, type Crypto } from './crypto';
 import { LIVE, livePricesQuery, quotesQuery, type LivePrice, type Quote } from './queries';
 
 const FIRST_RETRY = 2_000;
@@ -11,6 +12,7 @@ type Message =
   | { type: 'quote'; data: Quote }
   | { type: 'prices'; data: LivePrice[] }
   | { type: 'account'; data: Account }
+  | { type: 'crypto'; data: Crypto }
   | { type: 'heartbeat' };
 
 function socketUrl(): string {
@@ -59,6 +61,7 @@ export function useLiveUpdates(): boolean {
 
     function receive(message: Message) {
       if (message.type === 'account') client.setQueryData(accountQuery.queryKey, message.data);
+      if (message.type === 'crypto') client.setQueryData(cryptoQuery.queryKey, message.data);
       if (message.type === 'quote') newQuotes.set(message.data.symbol, message.data);
       if (message.type === 'prices') {
         for (const price of message.data) newPrices.set(price.symbol, price);

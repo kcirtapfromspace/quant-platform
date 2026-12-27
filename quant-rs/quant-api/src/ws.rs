@@ -12,6 +12,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::broadcast;
 
 use crate::{
+    crypto::CryptoView,
     live::{AccountView, LivePrice},
     AppState,
 };
@@ -26,6 +27,8 @@ pub enum WsEvent {
     Account(Box<AccountView>),
     /// The changed items of `/api/v1/market/live`.
     Prices(Vec<LivePrice>),
+    /// The same shape as `/api/v1/crypto`.
+    Crypto(Box<CryptoView>),
     Heartbeat,
 }
 

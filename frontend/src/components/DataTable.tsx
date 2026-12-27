@@ -2,8 +2,8 @@ import { useState, type KeyboardEvent, type ReactNode } from 'react';
 
 export interface Column<Row> {
   label: string;
-  /** What the column sorts by. */
-  value: (row: Row) => string | number | null;
+  /** What the column sorts by. Without it, the column has no order and no visible title. */
+  value?: (row: Row) => string | number | null;
   show: (row: Row) => ReactNode;
   /** Numbers align right, and sort from high to low first. */
   numeric?: boolean;
@@ -24,9 +24,10 @@ interface Props<Row> {
 
 function sortRows<Row>(rows: Row[], columns: Column<Row>[], { label, descending }: Sort) {
   const column = columns.find((c) => c.label === label);
-  if (!column) return rows;
+  const value = column?.value;
+  if (!value) return rows;
   return rows.toSorted((a, b) => {
-    const [x, y] = [column.value(a), column.value(b)];
+    const [x, y] = [value(a), value(b)];
     if (x === y) return 0;
     if (x === null) return 1;
     if (y === null) return -1;
@@ -53,9 +54,16 @@ export function DataTable<Row>({ caption, rows, columns, rowKey, sortedBy }: Pro
         <caption className="unseen">{caption}</caption>
         <thead>
           <tr>
-            {columns.map(({ label, numeric }) => {
+            {columns.map(({ label, numeric, value }) => {
               const active = sort.label === label;
               const direction = sort.descending ? 'descending' : 'ascending';
+              if (!value) {
+                return (
+                  <th key={label} scope="col">
+                    <span className="unseen">{label}</span>
+                  </th>
+                );
+              }
               return (
                 <th
                   key={label}

@@ -54,3 +54,25 @@ fn provided_key(headers: &HeaderMap) -> Option<&str> {
             .find_map(|protocol| protocol.trim().strip_prefix("api-key."))
     })
 }
+
+/// Middleware: whatever changes something has to be sent as JSON.
+///
+/// With the GitHub login, a browser adds the login to requests that another site makes it send. It
+/// lets other sites send forms and plain text, but asks this server before it sends JSON, and the
+/// CORS rules then say no.
+pub async fn require_json_for_changes(request: Request, next: Next) -> Response {
+    let is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|kind| kind.to_str().ok())
+        .and_then(|kind| kind.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"));
+    if request.method().is_safe() || is_json {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(json!({ "error": "Changes have to be sent as application/json" })),
+    )
+        .into_response()
+}

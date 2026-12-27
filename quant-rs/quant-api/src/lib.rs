@@ -7,12 +7,16 @@
 //! - The WebSocket endpoint at `/ws` pushes live price ticks and position updates.
 //! - A background Tokio task drives the WebSocket broadcast channel.
 //! - With a key for Alpaca, more tasks keep the paper account and live prices up to date.
+//! - With a file for it, there is a second paper account, for leveraged crypto at GMX's prices.
 
 pub mod alpaca;
 pub mod auth;
+pub mod crypto;
 pub mod error;
+pub mod gmx;
 pub mod live;
 pub mod routes;
+pub mod wallet;
 pub mod ws;
 
 use std::sync::Arc;
@@ -20,7 +24,7 @@ use std::sync::Arc;
 use axum::{
     http::{header, HeaderName, HeaderValue, Method},
     middleware,
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use tokio::sync::broadcast;
@@ -45,6 +49,8 @@ pub struct AppState {
     pub broadcast_tx: broadcast::Sender<WsEvent>,
     /// What Alpaca last said. Empty unless [`live::start`] was called.
     pub live: live::Live,
+    /// The paper account for crypto. Empty unless [`crypto::start`] was called.
+    pub crypto: crypto::Crypto,
 }
 
 impl AppState {
@@ -82,6 +88,7 @@ impl AppState {
             backtest_results_dir: backtest_results_dir.into(),
             broadcast_tx,
             live: live::Live::default(),
+            crypto: crypto::Crypto::default(),
         })
     }
 }
@@ -118,6 +125,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/market/live", get(routes::account::get_live_prices))
         .route("/market/ohlcv", get(routes::market::get_ohlcv))
         .route("/watchlist", get(routes::market::get_watchlist))
+        .route("/crypto", get(routes::crypto::get_crypto))
+        .route("/crypto/history/{symbol}", get(routes::crypto::get_history))
+        .route("/crypto/preview", post(routes::crypto::preview))
+        .route("/crypto/positions", post(routes::crypto::open))
+        .route("/crypto/positions/{id}/close", post(routes::crypto::close))
+        .route_layer(middleware::from_fn(auth::require_json_for_changes))
         .route_layer(auth_layer.clone());
 
     // CORS: read allowed origin from env; no wildcard fallback.

@@ -18,6 +18,7 @@ use tracing::{info, warn};
 
 use crate::{
     alpaca::{Account, Alpaca, Clock, History, Order, Position, Snapshot, TradingDay},
+    crypto::CryptoView,
     ws::WsEvent,
     AppState,
 };
@@ -564,10 +565,11 @@ pub async fn serve_metrics(state: Arc<AppState>, port: u16) -> anyhow::Result<()
 
 pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let format = "text/plain; version=0.0.4; charset=utf-8";
-    ([(header::CONTENT_TYPE, format)], render(&state.live.read()))
+    let text = render(&state.live.read(), &state.crypto.view());
+    ([(header::CONTENT_TYPE, format)], text)
 }
 
-fn render(known: &Known) -> String {
+fn render(known: &Known, crypto: &CryptoView) -> String {
     let mut text = String::new();
     let mut gauge = |name: &str, help: &str, values: &[(&str, Option<f64>)]| {
         let _ = writeln!(text, "# HELP {name} {help}\n# TYPE {name} gauge");
@@ -628,6 +630,41 @@ fn render(known: &Known) -> String {
         "Whether Alpaca refuses orders for the account.",
         &[("", summary.map(|s| flag(s.blocked)))],
     );
+
+    if crypto.active {
+        gauge(
+            "quant_crypto_last_success_timestamp_seconds",
+            "When the crypto account was last valued at GMX's prices. 0 means never since the start.",
+            &[("", seconds(crypto.updated_at))],
+        );
+        let account = crypto.account.as_ref();
+        gauge(
+            "quant_crypto_drawdown_ratio",
+            "How far the crypto account is below its highest value, as a fraction.",
+            &[("", account.map(|account| account.drawdown))],
+        );
+        gauge(
+            "quant_crypto_positions",
+            "Open crypto positions.",
+            &[("", account.map(|_| crypto.positions.len() as f64))],
+        );
+        let nearest = crypto
+            .positions
+            .iter()
+            .filter_map(|p| Some((p.liquidation_price? / p.price - 1.0).abs()))
+            .reduce(f64::min);
+        gauge(
+            "quant_crypto_forced_close_distance_ratio",
+            "The smallest price move that makes GMX close a position, as a fraction.",
+            &[("", nearest)],
+        );
+        let forced = crypto.trades.iter().filter(|t| t.liquidated);
+        gauge(
+            "quant_crypto_last_forced_close_timestamp_seconds",
+            "When GMX's rules last closed a position. 0 means never.",
+            &[("", seconds(forced.map(|t| t.closed_at).max()))],
+        );
+    }
     text
 }
 

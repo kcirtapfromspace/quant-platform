@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { accountQuery } from '../lib/account';
+import { coinHistoryQuery, cryptoQuery } from '../lib/crypto';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, signalsQuery } from '../lib/queries';
 
@@ -15,10 +16,16 @@ export interface Page {
 }
 
 const MARKETS = '/markets';
+const CRYPTO = '/crypto';
 export const stockPath = (symbol: string) => `${MARKETS}/${encodeURIComponent(symbol)}`;
+export const coinPath = (symbol: string) => `${CRYPTO}/${encodeURIComponent(symbol)}`;
 /** The stock in an address, or an empty text. */
-export const stockAt = (path: string) =>
-  path.startsWith(`${MARKETS}/`) ? decode(path.slice(MARKETS.length + 1)) : '';
+export const stockAt = (path: string) => partAfter(MARKETS, path);
+/** The coin in an address, or an empty text. */
+export const coinAt = (path: string) => partAfter(CRYPTO, path);
+
+const partAfter = (page: string, path: string) =>
+  path.startsWith(`${page}/`) ? decode(path.slice(page.length + 1)) : '';
 
 function decode(text: string): string {
   try {
@@ -54,6 +61,20 @@ export const pages: Page[] = [
     },
   },
   {
+    href: CRYPTO,
+    label: 'Crypto',
+    code: code(async () => {
+      const [page] = await Promise.all([import('./Crypto'), priceChart.load()]);
+      return page;
+    }),
+    fetchData: async (client, path) => {
+      const crypto = await client.fetchQuery(cryptoQuery);
+      const symbol = coinAt(path) || crypto.coins[0]?.symbol;
+      const known = crypto.coins.some((coin) => coin.symbol === symbol);
+      if (symbol && known) await client.prefetchQuery(coinHistoryQuery(symbol));
+    },
+  },
+  {
     href: '/orders',
     label: 'Orders',
     code: code(() => import('./Orders')),
@@ -69,7 +90,10 @@ export const pages: Page[] = [
 ];
 
 export const pageAt = (path: string) =>
-  pages.find(({ href }) => href === path || (href === MARKETS && stockAt(path)));
+  pages.find(
+    ({ href }) =>
+      href === path || (href === MARKETS && stockAt(path)) || (href === CRYPTO && coinAt(path)),
+  );
 
 /** Gets a page ready before it is opened. Opening it tries again, and says what is wrong. */
 export function preparePage(client: QueryClient, path: string): Promise<unknown> {

@@ -45,6 +45,26 @@ struct Cli {
     #[arg(long, env = "QUANT_METRICS_PORT")]
     metrics_port: Option<u16>,
 
+    /// SQLite file of the paper account for crypto. Without it there is no such account.
+    #[arg(long, env = "CRYPTO_DB_PATH")]
+    crypto_db: Option<std::path::PathBuf>,
+
+    /// Dollars in a new paper account for crypto.
+    #[arg(long, env = "CRYPTO_START", default_value = "25000")]
+    crypto_start: f64,
+
+    /// The highest leverage that the paper account for crypto allows.
+    #[arg(long, env = "CRYPTO_MAX_LEVERAGE", default_value = "3")]
+    crypto_max_leverage: f64,
+
+    /// Public address of a real wallet to show next to that account. Nothing here can use its money.
+    #[arg(long, env = "CRYPTO_WALLET", hide_env_values = true)]
+    crypto_wallet: Option<String>,
+
+    /// Address of an Arbitrum node. The default is Arbitrum's public one.
+    #[arg(long, env = "ARBITRUM_RPC_URL", hide_env_values = true)]
+    arbitrum_rpc: Option<String>,
+
     /// Enable verbose (DEBUG) logging.
     #[arg(long)]
     verbose: bool,
@@ -73,6 +93,20 @@ async fn main() -> anyhow::Result<()> {
     match quant_api::alpaca::Alpaca::from_env()? {
         Some(alpaca) => quant_api::live::start(state.clone(), alpaca),
         None => tracing::info!("no Alpaca key: the paper account and live prices stay empty"),
+    }
+
+    if let Some(path) = cli.crypto_db {
+        // Read here and not by clap, whose errors repeat what they were given: a private key put
+        // here by mistake would be in the log.
+        let wallet = cli.crypto_wallet.filter(|address| !address.is_empty());
+        let wallet = wallet.map(|address| address.parse()).transpose()?;
+        let settings = quant_api::crypto::Settings {
+            start: cli.crypto_start,
+            max_leverage: cli.crypto_max_leverage,
+            wallet,
+        };
+        let gmx = quant_api::gmx::Gmx::new(None, cli.arbitrum_rpc)?;
+        quant_api::crypto::start(state.clone(), gmx, &path, settings)?;
     }
 
     let api = quant_api::serve(state.clone(), cli.port);

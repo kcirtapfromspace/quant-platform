@@ -24,7 +24,7 @@ const TABLE_ROWS = 60;
 interface Parts {
   chart: IChartApi;
   candles: ISeriesApi<'Candlestick'>;
-  volume: ISeriesApi<'Histogram'>;
+  volume?: ISeriesApi<'Histogram'>;
 }
 
 const candle = (bar: Bar) => ({ ...bar, time: bar.time as UTCTimestamp });
@@ -54,9 +54,11 @@ interface Props {
   bars: Bar[];
   /** The day so far, which changes with every trade. */
   today?: Bar;
+  /** False when nobody tells how much was traded. */
+  volume?: boolean;
 }
 
-export default function PriceChart({ symbol, bars, today }: Props) {
+export default function PriceChart({ symbol, bars, today, volume: withVolume = true }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const parts = useRef<Parts>(undefined);
   const [days, setDays] = useState(365);
@@ -74,11 +76,13 @@ export default function PriceChart({ symbol, bars, today }: Props) {
       handleScroll: { vertTouchDrag: false },
     });
     const candles = chart.addSeries(CandlestickSeries, { priceLineVisible: false });
-    const volume = chart.addSeries(
-      HistogramSeries,
-      { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false },
-      1,
-    );
+    const volume = withVolume
+      ? chart.addSeries(
+          HistogramSeries,
+          { priceFormat: { type: 'volume' }, priceLineVisible: false, lastValueVisible: false },
+          1,
+        )
+      : undefined;
     chart.panes()[0]?.setStretchFactor(4);
     chart.panes()[1]?.setStretchFactor(1);
     chart.subscribeCrosshairMove(({ time }) => setPointed(time as number | undefined));
@@ -87,7 +91,7 @@ export default function PriceChart({ symbol, bars, today }: Props) {
       parts.current = undefined;
       chart.remove();
     };
-  }, []);
+  }, [withVolume]);
 
   useEffect(() => {
     if (!parts.current) return;
@@ -111,21 +115,23 @@ export default function PriceChart({ symbol, bars, today }: Props) {
       wickUpColor: colors.up,
       wickDownColor: colors.down,
     });
-    volume.applyOptions({ color: colors.volume });
-  }, [theme]);
+    volume?.applyOptions({ color: colors.volume });
+  }, [theme, withVolume]);
 
   useEffect(() => {
     if (!parts.current) return;
     const { candles, volume } = parts.current;
     candles.setData(bars.map(candle));
-    volume.setData(bars.map((bar) => ({ time: bar.time as UTCTimestamp, value: bar.volume ?? 0 })));
-  }, [bars]);
+    volume?.setData(
+      bars.map((bar) => ({ time: bar.time as UTCTimestamp, value: bar.volume ?? 0 })),
+    );
+  }, [bars, withVolume]);
 
   // Changes only the last candle, so the chart stays where it was moved to.
   const day = today && today.time > (bars.at(-1)?.time ?? 0) ? today : undefined;
   useEffect(() => {
     if (day) parts.current?.candles.update(candle(day));
-  }, [bars, day]);
+  }, [bars, day, withVolume]);
 
   const end = day?.time ?? bars.at(-1)?.time;
   useEffect(() => {
@@ -135,7 +141,7 @@ export default function PriceChart({ symbol, bars, today }: Props) {
       from: Math.max(first.time, end - days * DAY) as UTCTimestamp,
       to: end as UTCTimestamp,
     });
-  }, [bars, end, days]);
+  }, [bars, end, days, withVolume]);
 
   const newest = day ?? bars.at(-1)!;
   const bar = bars.find(({ time }) => time === pointed) ?? newest;
@@ -171,12 +177,12 @@ export default function PriceChart({ symbol, bars, today }: Props) {
         ref={box}
         className="canvas"
         role="img"
-        aria-label={`Daily prices and volume of ${symbol}. The table below has the numbers.`}
+        aria-label={`Daily prices ${withVolume ? 'and volume ' : ''}of ${symbol}. The table below has the numbers.`}
       />
       <figcaption>
         <details>
           <summary>Last {Math.min(TABLE_ROWS, bars.length)} days as a table</summary>
-          <PriceTable symbol={symbol} bars={bars} />
+          <PriceTable symbol={symbol} bars={bars} volume={withVolume} />
         </details>
         <small>
           Charts by <a href="https://www.tradingview.com/">TradingView</a>. Lightweight Charts™ ©
@@ -187,14 +193,20 @@ export default function PriceChart({ symbol, bars, today }: Props) {
   );
 }
 
-function PriceTable({ symbol, bars }: { symbol: string; bars: Bar[] }) {
+interface PriceTableProps {
+  symbol: string;
+  bars: Bar[];
+  volume: boolean;
+}
+
+function PriceTable({ symbol, bars, volume }: PriceTableProps) {
   return (
     <div className="table" role="region" aria-label={`Prices of ${symbol}`} tabIndex={0}>
       <table>
         <thead>
           <tr>
             <th scope="col">Day</th>
-            {['Open', 'High', 'Low', 'Close', 'Volume'].map((label) => (
+            {['Open', 'High', 'Low', 'Close', ...(volume ? ['Volume'] : [])].map((label) => (
               <th key={label} scope="col" className="numeric">
                 {label}
               </th>
@@ -213,7 +225,9 @@ function PriceTable({ symbol, bars }: { symbol: string; bars: Bar[] }) {
                     {price(value)}
                   </td>
                 ))}
-                <td className="numeric">{bar.volume === null ? '–' : compact(bar.volume)}</td>
+                {volume && (
+                  <td className="numeric">{bar.volume === null ? '–' : compact(bar.volume)}</td>
+                )}
               </tr>
             ))}
         </tbody>

@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { Account, Order, Position } from '../src/lib/account';
+import type { Crypto, CryptoPosition, Preview, Wallet } from '../src/lib/crypto';
 import type { Bar, LivePrice, Quote, Signal } from '../src/lib/queries';
 
 const API_KEY = 'test-key';
@@ -141,7 +142,100 @@ const HISTORY: Bar[] = Array.from({ length: 500 }, (_, i) => {
   };
 });
 
+const LONG: CryptoPosition = {
+  id: 'pos-btc-long',
+  symbol: 'BTC',
+  side: 'long',
+  size: 3000,
+  payment: 1000,
+  leverage: 2.94,
+  entry_price: 50_000,
+  price: 50_300,
+  liquidation_price: 33_600,
+  value: 1016.4,
+  gain: 16.4,
+  costs: 0.21,
+  opened_at: LAST_DAY,
+};
+
+const WALLET: Wallet = {
+  address: '0x1111111111111111111111111111111111112222',
+  updated_at: LAST_DAY,
+  problem: null,
+  value: 209.01,
+  holdings: [{ symbol: 'USDC.e', amount: 9.01, value: 9.01 }],
+  positions: [
+    {
+      symbol: 'SOL',
+      side: 'short',
+      size: 300,
+      entry_price: 150,
+      price: 100,
+      value: 200,
+      gain: 100,
+    },
+  ],
+};
+
+const CRYPTO: Crypto = {
+  wallet: WALLET,
+  active: true,
+  updated_at: LAST_DAY,
+  problem: null,
+  max_leverage: 3,
+  coins: [
+    {
+      symbol: 'BTC',
+      price: 50_300,
+      day_change: 0.0125,
+      cost_long: 0.1,
+      cost_short: -0.02,
+      room_long: 4e7,
+      room_short: 4e7,
+    },
+    {
+      symbol: 'ETH',
+      price: 1600,
+      day_change: -0.004,
+      cost_long: -0.17,
+      cost_short: 0.22,
+      room_long: 3e7,
+      room_short: 3e7,
+    },
+  ],
+  account: { start: 25_000, value: 25_016.4, cash: 24_000, highest: 25_100, drawdown: 0.0033 },
+  positions: [LONG],
+  trades: [
+    {
+      id: 'old-eth-short',
+      symbol: 'ETH',
+      side: 'short',
+      size: 4000,
+      payment: 2000,
+      entry_price: 1500,
+      exit_price: 2230,
+      gain: -2000,
+      fees: 12.8,
+      costs: -3.1,
+      liquidated: true,
+      opened_at: LAST_DAY - 5 * DAY,
+      closed_at: LAST_DAY - DAY,
+    },
+  ],
+};
+
+const PREVIEW: Preview = {
+  size: 3000,
+  price: 1598.4,
+  impact: -1.1,
+  fee: 1.8,
+  cost_per_day: -1.4,
+  liquidation_price: 1071.2,
+};
+
 const ANSWERS: Record<string, unknown> = {
+  '/crypto': CRYPTO,
+  '/crypto/preview': PREVIEW,
   '/strategies': [],
   '/market/quotes': QUOTES,
   '/signals': SIGNALS,
@@ -168,7 +262,8 @@ async function mockApi(page: Page, { acceptedKey = () => API_KEY, answers = {} }
     requests.push(path);
     const answer = { ...ANSWERS, ...answers }[path];
     if (answer !== undefined) return route.fulfill({ json: answer });
-    if (path.startsWith('/history/')) return route.fulfill({ json: HISTORY });
+    if (path.startsWith('/history/') || path.startsWith('/crypto/history/'))
+      return route.fulfill({ json: HISTORY });
     return route.fulfill({ status: 404, json: { error: `no answer for ${path}` } });
   });
   return { requests, feeds };
@@ -519,6 +614,125 @@ test.describe('paper account', () => {
   });
 });
 
+test.describe('crypto', () => {
+  /** What the page sent to a path, in order. */
+  function sentTo(page: Page, end: string) {
+    const bodies: Record<string, unknown>[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith(end)) {
+        bodies.push(request.postDataJSON() as Record<string, unknown>);
+      }
+    });
+    return bodies;
+  }
+
+  test('shows the coin, the position and why an old one was closed', async ({ page }) => {
+    const { feeds } = await open(page, '/crypto');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('BTC');
+    await expect(page.locator('.last')).toHaveText('$50,300.00 +1.25%');
+    const row = page.getByRole('region', { name: 'Open crypto positions' }).locator('tbody tr');
+    await expect(row).toContainText('Long, 2.9×');
+    await expect(row).toContainText('33,600.00 (−33.20%)');
+    await expect(row).toContainText('+$16.40');
+    await expect(page.getByRole('region', { name: 'Closed positions' })).toContainText(
+      'GMX, too little left',
+    );
+
+    const coins = [{ ...CRYPTO.coins[0], price: 50_400 }, CRYPTO.coins[1]];
+    feeds[0]!.send(JSON.stringify({ type: 'crypto', data: { ...CRYPTO, coins } }));
+    await expect(page.locator('.last')).toContainText('$50,400.00');
+  });
+
+  test('tells the cost before a position is opened, and opens it once', async ({ page }) => {
+    const position = { ...LONG, id: 'new', symbol: 'ETH' };
+    const news = { ...CRYPTO, positions: [LONG, position] };
+    await open(page, '/crypto/ETH', { answers: { '/crypto/positions': news } });
+    const form = page.getByRole('form', { name: 'New ETH position' });
+    const previews = sentTo(page, '/crypto/preview');
+    const orders = sentTo(page, '/crypto/positions');
+
+    await form.getByLabel('Amount in dollars').fill('1500');
+    await form.getByText('2×').click();
+    await expect.poll(() => previews.at(-1)).toMatchObject({ payment: 1500, leverage: 2 });
+    await expect(form).toContainText('Closed by GMX at1,071.20');
+    await expect(form).toContainText('Earns per day$1.40');
+
+    await form.getByRole('button', { name: 'Open ETH long' }).click();
+    await expect(form).toContainText('The position is open.');
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({ symbol: 'ETH', side: 'long', payment: 1500, leverage: 2 });
+    // A second position in the same direction is not possible.
+    await expect(form.getByRole('button', { name: 'Open ETH long' })).toBeDisabled();
+    await expect(form).toContainText('You already have a long ETH position.');
+  });
+
+  test('says why a position was not opened, and tries again under the same id', async ({
+    page,
+  }) => {
+    await open(page, '/crypto/ETH');
+    const orders = sentTo(page, '/crypto/positions');
+    const reason = 'GMX does not answer, so nothing was traded. Try again.';
+    await page.route('**/api/v1/crypto/positions', (route) =>
+      route.fulfill({ status: 503, json: { error: reason } }),
+    );
+    const button = page.getByRole('button', { name: 'Open ETH long' });
+    await button.click();
+    await expect(page.getByRole('form')).toContainText(reason);
+    await button.click();
+    await expect.poll(() => orders.length).toBe(2);
+    expect(orders[0]!.id).toBe(orders[1]!.id);
+  });
+
+  test('refuses an amount above the cash without asking the server', async ({ page }) => {
+    await open(page, '/crypto/ETH');
+    const form = page.getByRole('form');
+    const amount = form.getByLabel('Amount in dollars');
+    await amount.fill('24001');
+    await expect(form).toContainText('You have $24,000.00 in cash.');
+    await expect(form.getByRole('button', { name: 'Open ETH long' })).toBeDisabled();
+    await amount.fill('');
+    await expect(form).toContainText('Put in at least $10.');
+  });
+
+  test('closes a position', async ({ page }) => {
+    const closed = { ...CRYPTO, positions: [] };
+    await open(page, '/crypto', { answers: { '/crypto/positions/pos-btc-long/close': closed } });
+    await page.getByRole('button', { name: 'Close BTC long' }).click();
+    await expect(page.getByText('No open positions.')).toBeVisible();
+  });
+
+  test('shows a real wallet apart from the paper account, with nothing to press', async ({
+    page,
+  }) => {
+    await open(page, '/crypto');
+    const wallet = page.locator('section', { hasText: 'Your wallet on Arbitrum, view only' });
+    await expect(wallet).toContainText('0x1111…2222');
+    await expect(wallet).toContainText('9.01 ($9.01)');
+    const row = wallet.locator('tbody tr');
+    await expect(row).toContainText('+$100.00');
+    await expect(row.getByRole('button')).toHaveCount(0);
+
+    const problem = 'The Arbitrum node or GMX does not answer';
+    const answers = { '/crypto': { ...CRYPTO, wallet: { ...WALLET, problem, positions: [] } } };
+    await open(page, '/crypto', { answers });
+    await expect(wallet).toContainText('The Arbitrum node or GMX does not answer.');
+    await expect(wallet).toContainText('No open positions on GMX.');
+    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, wallet: null } } });
+    await expect(page.getByRole('heading', { name: 'Paper account for crypto' })).toBeVisible();
+    await expect(wallet).toHaveCount(0);
+  });
+
+  test('says when there is no account, no such coin, or no answer', async ({ page }) => {
+    await open(page, '/crypto/DOGE');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('DOGE cannot be traded here');
+    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, active: false } } });
+    await expect(page.getByText('This server has no paper account for crypto.')).toBeVisible();
+    const problem = 'GMX does not answer';
+    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, problem } } });
+    await expect(page.getByText('can be wrong now. GMX does not answer.')).toBeVisible();
+  });
+});
+
 test('orders can be filtered by status', async ({ page }) => {
   await open(page, '/orders');
   const rows = page.getByRole('region', { name: 'Orders' }).locator('tbody tr');
@@ -588,7 +802,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       await page.setViewportSize({ width, height: 800 });
       await open(page);
-      for (const path of ['/', '/markets', '/markets/NVDA', '/orders', '/signals']) {
+      for (const path of ['/', '/markets', '/markets/NVDA', '/crypto', '/orders', '/signals']) {
         await page.goto(path);
         await expect(page.locator('.ticker').first()).toBeAttached();
         await expect(page.locator('.loading')).toHaveCount(0);

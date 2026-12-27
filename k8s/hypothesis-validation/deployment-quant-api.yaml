@@ -40,6 +40,9 @@ spec:
         - name: market-data
           persistentVolumeClaim:
             claimName: market-data
+        - name: crypto-account
+          persistentVolumeClaim:
+            claimName: crypto-account
         # backtest-results RWX volume temporarily removed — Longhorn NFS share manager stuck
         # on talos-ssm-o4m (engine stopped, reattach pending). Re-add once Longhorn stabilizes.
       containers:
@@ -75,10 +78,23 @@ spec:
                   key: secret_key
             - name: QUANT_METRICS_PORT
               value: "9464"
+            # Play money at GMX's prices. Without this file there is no such account. CRYPTO_START
+            # (dollars in a new account) and CRYPTO_MAX_LEVERAGE change its rules.
+            - name: CRYPTO_DB_PATH
+              value: /crypto/account.db
+            # The public address of a real wallet to look at. There is no key for it here.
+            - name: CRYPTO_WALLET
+              valueFrom:
+                secretKeyRef:
+                  name: crypto-wallet
+                  key: address
+                  optional: true
           volumeMounts:
             - name: market-data
               mountPath: /data
               readOnly: true
+            - name: crypto-account
+              mountPath: /crypto
             # backtest-results mount temporarily removed (see volumes comment above)
           ports:
             - name: http
