@@ -93,6 +93,9 @@ spec:
             # terms forbid a VPN, so this must not go through the proxy above.
             - name: DYDX_MARKET_DATA
               value: direct
+            # Connected wallets also count what they hold here, read through PublicNode.
+            - name: CRYPTO_NETWORKS
+              value: ethereum,base
             # The public address of a real wallet to look at. There is no key for it here.
             - name: CRYPTO_WALLET
               valueFrom:
