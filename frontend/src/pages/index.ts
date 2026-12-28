@@ -1,6 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { accountQuery } from '../lib/account';
-import { coinHistoryQuery, cryptoQuery } from '../lib/crypto';
+import { coinHistoryQuery, coinResultsQuery, cryptoQuery } from '../lib/crypto';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
 import { strategiesQuery } from '../lib/strategies';
@@ -23,10 +23,17 @@ const STRATEGIES = '/strategies';
 export const stockPath = (symbol: string) => `${MARKETS}/${encodeURIComponent(symbol)}`;
 export const coinPath = (symbol: string) => `${CRYPTO}/${encodeURIComponent(symbol)}`;
 export const strategyPath = (key: string) => `${STRATEGIES}/${encodeURIComponent(key)}`;
+/** Below the strategies for stocks: those for coins. */
+export const COIN_STRATEGIES = `${STRATEGIES}/crypto`;
+export const coinStrategyPath = (key: string) => `${COIN_STRATEGIES}/${encodeURIComponent(key)}`;
 /** The stock in an address, or an empty text. */
 export const stockAt = (path: string) => partAfter(MARKETS, path);
 /** The coin in an address, or an empty text. */
 export const coinAt = (path: string) => partAfter(CRYPTO, path);
+export const isCoinStrategies = (path: string) =>
+  path === COIN_STRATEGIES || path.startsWith(`${COIN_STRATEGIES}/`);
+/** The strategy for coins in an address, or an empty text. */
+export const coinStrategyAt = (path: string) => partAfter(COIN_STRATEGIES, path);
 /** The strategy in an address, or an empty text. */
 export const strategyAt = (path: string) => partAfter(STRATEGIES, path);
 
@@ -88,7 +95,10 @@ export const pages: Page[] = [
       const [page] = await Promise.all([import('./Strategies'), growthChart.load()]);
       return page;
     }),
-    fetchData: (client) => client.prefetchQuery(strategiesQuery),
+    fetchData: (client, path) =>
+      isCoinStrategies(path)
+        ? Promise.all([client.prefetchQuery(cryptoQuery), client.prefetchQuery(coinResultsQuery)])
+        : client.prefetchQuery(strategiesQuery),
   },
   {
     href: '/orders',

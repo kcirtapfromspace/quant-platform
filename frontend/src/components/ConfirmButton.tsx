@@ -1,8 +1,9 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { useAccountChange, type Account } from '../lib/account';
+import type { QueryKey } from '@tanstack/react-query';
+import { accountQuery, useAccountChange } from '../lib/account';
 import { WarningIcon } from './WarningIcon';
 
-interface Props {
+interface Props<T> {
   /** What the button says. */
   label: string;
   /** What a screen reader adds to it, where several buttons say the same. */
@@ -12,13 +13,16 @@ interface Props {
   children: ReactNode;
   confirm: string;
   cancel: string;
-  act: () => Promise<Account>;
+  act: () => Promise<T>;
+  /** The data that the answer of `act` replaces. The stock account when missing. */
+  shownBy?: QueryKey;
 }
 
 /** A button that says what it is going to do to the account, and does it only after a yes. */
-export function ConfirmButton({ label, about, question, children, confirm, cancel, act }: Props) {
+export function ConfirmButton<T>(props: Props<T>) {
+  const { label, about, question, children, confirm, cancel, act } = props;
   const [asking, setAsking] = useState(false);
-  const change = useAccountChange(act);
+  const change = useAccountChange(act, props.shownBy ?? accountQuery.queryKey);
   const keep = useRef<HTMLButtonElement>(null);
   return (
     <>

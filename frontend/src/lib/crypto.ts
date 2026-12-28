@@ -1,6 +1,7 @@
 import { queryOptions } from '@tanstack/react-query';
 import { apiGet, apiPost } from './apiClient';
 import { LIVE, type Bar } from './queries';
+import type { Period } from './strategies';
 
 export type Side = 'long' | 'short';
 
@@ -73,6 +74,43 @@ export interface Wallet {
   }[];
 }
 
+interface Worth {
+  start: number;
+  value: number;
+  cash: number;
+  highest: number;
+  drawdown: number;
+}
+
+/** A strategy that trades on its own, with its own play money. */
+export interface CoinStrategy {
+  key: string;
+  name: string;
+  rule: string;
+  since: string;
+  account: Worth | null;
+  /** The part of the value that is out of the strategy's reach. */
+  saved: number;
+  network_fees: number;
+  positions: CryptoPosition[];
+  /** Newest first. A sale has a negative size. */
+  orders: {
+    at: number;
+    symbol: string;
+    size: number;
+    price: number;
+    fee: number;
+    network_fee: number;
+  }[];
+  /** Share of its money that it wants in each coin. Negative: a bet on a falling price. */
+  targets: { symbol: string; share: number }[];
+  /** The last finished day that it has decided with. */
+  decided: string | null;
+  stopped: { at: number; by: 'person' | 'loss' } | null;
+  /** Why it could not do what it should. */
+  problem: string | null;
+}
+
 /** The paper account for crypto. Times are in milliseconds, ratios are fractions. */
 export interface Crypto {
   active: boolean;
@@ -81,16 +119,36 @@ export interface Crypto {
   problem: string | null;
   max_leverage: number;
   coins: Coin[];
-  account: {
-    start: number;
-    value: number;
-    cash: number;
-    highest: number;
-    drawdown: number;
-  } | null;
+  account: Worth | null;
   positions: CryptoPosition[];
   trades: CryptoTrade[];
   wallet: Wallet | null;
+  strategies: CoinStrategy[];
+  /** A strategy stops when it is this far below its highest value. */
+  loss_limit: number | null;
+}
+
+/** What a rule for coins would have done with one dollar. */
+export interface CoinBook {
+  values: number[];
+  all: Period;
+  year: Period | null;
+  since: Period | null;
+  traded_per_year: number;
+  trades_per_year: number;
+  invested: number;
+  saved: number;
+}
+
+export interface CoinResults {
+  start: string;
+  as_of: string;
+  cost: number;
+  long_cost: number;
+  saved: number;
+  days: string[];
+  /** The first one is what the others are compared with. */
+  strategies: { key: string; name: string; since: string; book: CoinBook }[];
 }
 
 export interface Wish {
@@ -144,3 +202,17 @@ export const openPosition = (id: string, wish: Wish) =>
 
 export const closePosition = (id: string) =>
   apiPost<Crypto>(`/crypto/positions/${encodeURIComponent(id)}/close`, {});
+
+const strategy = (key: string, act: 'stop' | 'resume') =>
+  apiPost<Crypto>(`/crypto/strategies/${encodeURIComponent(key)}/${act}`, {});
+export const stopStrategy = (key: string) => strategy(key, 'stop');
+export const resumeStrategy = (key: string) => strategy(key, 'resume');
+/** Stops every strategy and closes every position of the paper accounts. */
+export const everythingToCash = () => apiPost<Crypto>('/crypto/cash', {});
+
+/** Changes once a day. The server works it out again when a day is over. */
+export const coinResultsQuery = queryOptions({
+  queryKey: ['coin-results'],
+  queryFn: () => apiGet<CoinResults>('/crypto/strategies/results'),
+  refetchInterval: TEN_MINUTES,
+});

@@ -1,7 +1,14 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { Account, Order, Position } from '../src/lib/account';
-import type { Crypto, CryptoPosition, Preview, Wallet } from '../src/lib/crypto';
+import type {
+  CoinResults,
+  CoinStrategy,
+  Crypto,
+  CryptoPosition,
+  Preview,
+  Wallet,
+} from '../src/lib/crypto';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
 
@@ -189,7 +196,50 @@ const WALLET: Wallet = {
   ],
 };
 
+const coinStrategy = (
+  key: string,
+  name: string,
+  more: Partial<CoinStrategy> = {},
+): CoinStrategy => ({
+  key,
+  name,
+  rule: `The rule of ${name}.`,
+  since: '2026-03-20',
+  account: { start: 5000, value: 5100, cash: 4000, highest: 5200, drawdown: 0.0192 },
+  saved: 20,
+  network_fees: 1.3,
+  positions: [{ ...LONG, id: `${key}-BTC`, size: 1000, entry_price: 50_300, price: 50_300 }],
+  orders: [
+    { at: LAST_DAY, symbol: 'BTC', size: 1000, price: 50_310, fee: 0.6, network_fee: 0.13 },
+    { at: LAST_DAY - DAY, symbol: 'ETH', size: -500, price: 1600, fee: 0.3, network_fee: 0.13 },
+  ],
+  targets: [
+    { symbol: 'BTC', share: 0.2 },
+    { symbol: 'ETH', share: 0 },
+  ],
+  decided: '2026-03-26',
+  stopped: null,
+  problem: null,
+  ...more,
+});
+
+const COIN_STRATEGIES = [
+  coinStrategy('breakout', 'Breakout'),
+  coinStrategy('slow-short', 'Slow trend, both ways', {
+    account: { start: 5000, value: 4900, cash: 4900, highest: 5000, drawdown: 0.02 },
+    positions: [
+      { ...LONG, id: 'short', side: 'short', size: 980, entry_price: 50_300, price: 50_300 },
+    ],
+    targets: [
+      { symbol: 'BTC', share: -0.2 },
+      { symbol: 'ETH', share: 0 },
+    ],
+  }),
+];
+
 const CRYPTO: Crypto = {
+  strategies: COIN_STRATEGIES,
+  loss_limit: 0.25,
   wallet: WALLET,
   active: true,
   updated_at: LAST_DAY,
@@ -303,7 +353,29 @@ const STRATEGIES: StrategyResults = {
   ],
 };
 
+const coinResult = (key: string, name: string, growth: number) => {
+  const { values, all, year, since } = strategy(key, name, growth).book!;
+  const book = { values, all, year, since };
+  const more = { traded_per_year: 5, trades_per_year: 165.2, invested: 0.15, saved: 0.1 };
+  return { key, name, since: '2026-03-20', book: { ...book, ...more } };
+};
+
+const COIN_RESULTS: CoinResults = {
+  start: STRATEGY_DAYS[0]!,
+  as_of: '2026-03-27',
+  cost: 0.001,
+  long_cost: 0.07,
+  saved: 0.25,
+  days: STRATEGY_DAYS,
+  strategies: [
+    coinResult('hold', 'Holding both coins', 0.003),
+    coinResult('breakout', 'Breakout', 0.001),
+    coinResult('slow-short', 'Slow trend, both ways', 0.002),
+  ],
+};
+
 const ANSWERS: Record<string, unknown> = {
+  '/crypto/strategies/results': COIN_RESULTS,
   '/strategies/results': STRATEGIES,
   '/crypto': CRYPTO,
   '/crypto/preview': PREVIEW,
@@ -790,7 +862,9 @@ test.describe('crypto', () => {
     await expect(wallet).toContainText('The Arbitrum node or GMX does not answer.');
     await expect(wallet).toContainText('No open positions on GMX.');
     await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, wallet: null } } });
-    await expect(page.getByRole('heading', { name: 'Paper account for crypto' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Your paper account for crypto' }),
+    ).toBeVisible();
     await expect(wallet).toHaveCount(0);
   });
 
@@ -879,6 +953,134 @@ test.describe('strategies', () => {
       feeds.at(-1)!.send(JSON.stringify({ type: 'quote', data: quote('KO', 0.01) }));
       await expect.poll(asked, { timeout: 500 }).toBeGreaterThan(1);
     }).toPass();
+  });
+});
+
+test.describe('crypto strategies', () => {
+  const running = (page: Page) =>
+    page.getByRole('region', { name: 'Strategies that trade on their own' }).locator('tbody tr');
+  const dialog = (page: Page) => page.getByRole('dialog');
+  const stopped = (by: 'person' | 'loss'): Crypto => ({
+    ...CRYPTO,
+    positions: [],
+    strategies: COIN_STRATEGIES.map((s) => ({
+      ...s,
+      positions: [],
+      stopped: { at: LAST_DAY, by },
+    })),
+  });
+
+  /** Paths of the changes that the page asked for, in order. */
+  function changes(page: Page) {
+    const paths: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST') paths.push(new URL(request.url()).pathname);
+    });
+    return paths;
+  }
+
+  test('shows what they are worth and hold, and follows the live feed', async ({ page }) => {
+    const { feeds } = await open(page, '/crypto');
+    await expect(running(page)).toHaveText([
+      /^Breakout\$5,100\.00\+\$100\.00BTC 19\.6%1\.9%RunsStop/,
+      /^Slow trend, both ways\$4,900\.00−\$100\.00BTC −20%2%RunsStop/,
+    ]);
+    await expect(page.getByText('One that falls 25% below its highest value')).toBeVisible();
+    await expect(page.getByText('Since the start with $10,000.00')).toBeVisible();
+    feeds[0]!.send(JSON.stringify({ type: 'crypto', data: stopped('loss') }));
+    await expect(running(page).first()).toContainText('Cash');
+    await expect(running(page).first()).toContainText(/Lost too much, stopped 2[678] Mar 2026/);
+  });
+
+  test('compares them with holding the coins', async ({ page }) => {
+    await open(page, '/strategies');
+    await page.getByRole('link', { name: 'Crypto', exact: true }).last().click();
+    await expect(page).toHaveURL(/\/strategies\/crypto$/);
+    const results = page.getByRole('region', { name: 'Results of the crypto strategies' });
+    await expect(results.locator('tbody a')).toHaveText([
+      'Holding both coins',
+      'Slow trend, both ways',
+      'Breakout',
+    ]);
+    await results.getByRole('link', { name: 'Slow trend, both ways' }).click();
+    await expect(page).toHaveTitle('Slow trend, both ways – Quant');
+    await expect(page.locator('.chart .reading')).toHaveText(
+      '27 Mar 2026Slow trend, both ways $15,980Holding both coins $18,970',
+    );
+    await expect(page.getByText('20% short')).toBeVisible();
+    await expect(page.getByRole('region', { name: /^Orders of/ }).locator('tbody tr')).toHaveText([
+      /BTCBought \$1,000\.00/,
+      /ETHSold \$500\.00/,
+    ]);
+    await results.getByRole('link', { name: 'Holding both coins' }).click();
+    await expect(page.getByText('evened out once a month')).toBeVisible();
+    await expect(page.getByRole('region', { name: /^Orders of/ })).toHaveCount(0);
+    await page.goto('/strategies/crypto/nope');
+    await expect(headline(page)).toHaveText('There is no strategy at this address');
+  });
+
+  test('everything goes to cash only after a yes', async ({ page }) => {
+    await open(page, '/crypto', { answers: { '/crypto/cash': stopped('person') } });
+    const sent = changes(page);
+    const button = page.getByRole('button', { name: 'Everything to cash' });
+    await button.click();
+    await expect(dialog(page)).toContainText(
+      'closes 2 positions of the strategies and 1 of your own',
+    );
+    await page.keyboard.press('Enter');
+    await expect(dialog(page)).toHaveCount(0);
+    expect(sent.filter((path) => path.endsWith('/cash'))).toEqual([]);
+    await button.click();
+    await dialog(page).getByRole('button', { name: 'Everything to cash' }).click();
+    await expect(running(page).first()).toContainText('Stopped by you');
+    await expect(page.getByText('No open positions.')).toBeVisible();
+    expect(sent.filter((path) => path.endsWith('/cash'))).toEqual(['/api/v1/crypto/cash']);
+  });
+
+  test('one is stopped and resumed on its own', async ({ page }) => {
+    const one = { ...CRYPTO, strategies: [stopped('person').strategies[0]!, COIN_STRATEGIES[1]!] };
+    const answers = {
+      '/crypto/strategies/breakout/stop': one,
+      '/crypto/strategies/breakout/resume': CRYPTO,
+    };
+    await open(page, '/crypto', { answers });
+    const sent = changes(page);
+    await page.getByRole('button', { name: 'Stop Breakout' }).click();
+    await dialog(page).getByRole('button', { name: 'Stop and sell' }).click();
+    await expect(running(page).first()).toContainText('Stopped by you');
+    await expect(running(page).last()).toContainText('Runs');
+    await page.getByRole('button', { name: 'Resume Breakout' }).click();
+    await dialog(page).getByRole('button', { name: 'Resume' }).click();
+    await expect(running(page).first()).toContainText('Runs');
+    expect(sent.filter((path) => path.includes('strategies'))).toEqual([
+      '/api/v1/crypto/strategies/breakout/stop',
+      '/api/v1/crypto/strategies/breakout/resume',
+    ]);
+  });
+
+  test('says when a stop has not sold everything yet, and shows how it is', async ({ page }) => {
+    await open(page, '/crypto');
+    const error = 'Breakout is stopped, but GMX does not answer.';
+    await page.route('**/api/v1/crypto/strategies/breakout/stop', (route) =>
+      route.fulfill({ status: 503, json: { error } }),
+    );
+    await page.getByRole('button', { name: 'Stop Breakout' }).click();
+    const held = { ...COIN_STRATEGIES[0]!, stopped: { at: LAST_DAY, by: 'person' } };
+    await page.route('**/api/v1/crypto', (route) =>
+      route.fulfill({ json: { ...CRYPTO, strategies: [held, COIN_STRATEGIES[1]] } }),
+    );
+    await dialog(page).getByRole('button', { name: 'Stop and sell' }).click();
+    await expect(page.getByText(error)).toBeVisible();
+    await expect(running(page).first()).toContainText('Stopped by you');
+  });
+
+  test('without strategies the page is as before', async ({ page }) => {
+    const answers = { '/crypto': { ...CRYPTO, strategies: [], loss_limit: null } };
+    await open(page, '/crypto', { answers });
+    await expect(
+      page.getByRole('heading', { name: 'Your paper account for crypto' }),
+    ).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Everything to cash' })).toHaveCount(0);
   });
 });
 
@@ -1149,6 +1351,7 @@ for (const colorScheme of ['light', 'dark'] as const) {
         '/markets/NVDA',
         '/crypto',
         '/strategies',
+        '/strategies/crypto',
         '/orders',
         '/signals',
       ]) {

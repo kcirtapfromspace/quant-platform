@@ -47,7 +47,7 @@ const cancelColumn: Column<Order> = {
 };
 
 function CancelButton({ order }: { order: Order }) {
-  const cancel = useAccountChange(() => cancelOrder(order.id));
+  const cancel = useAccountChange(() => cancelOrder(order.id), accountQuery.queryKey);
   return (
     <>
       <button type="button" disabled={cancel.isPending} onClick={() => cancel.mutate()}>

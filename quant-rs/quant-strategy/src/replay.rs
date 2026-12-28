@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use anyhow::ensure;
 use chrono::NaiveDate;
 use quant_backtest::{
-    cagr_metric, max_drawdown_metric, replay_allocation, sharpe_ratio, PortfolioBacktestConfig,
+    max_drawdown_metric, replay_allocation, sharpe_ratio, PortfolioBacktestConfig,
     TRADING_DAYS_PER_YEAR,
 };
 use quant_data::OhlcvRecord;
@@ -237,9 +237,11 @@ pub fn replay(strategy: &Strategy, panel: &Panel) -> anyhow::Result<Book> {
     let written = panel.days().partition_point(|day| *day <= strategy.since);
     let year = TRADING_DAYS_PER_YEAR as usize;
     Ok(Book {
-        all: period(&values),
-        year: (values.len() > year).then(|| period(&values[values.len() - 1 - year..])),
-        since: (written > 0 && written < values.len()).then(|| period(&values[written - 1..])),
+        all: period(&values, TRADING_DAYS_PER_YEAR),
+        year: (values.len() > year)
+            .then(|| period(&values[values.len() - 1 - year..], TRADING_DAYS_PER_YEAR)),
+        since: (written > 0 && written < values.len())
+            .then(|| period(&values[written - 1..], TRADING_DAYS_PER_YEAR)),
         // The replay counts half of what is bought and sold.
         traded_per_year: 2.0 * result.turnover.iter().sum::<f64>() / years,
         costs: result.commission.iter().sum(),
@@ -251,8 +253,8 @@ pub fn replay(strategy: &Strategy, panel: &Panel) -> anyhow::Result<Book> {
     })
 }
 
-/// The first value is that of the close before the period.
-fn period(values: &[f64]) -> Period {
+/// The first value is that of the close before the period. `days` is how many closes a year has.
+pub(crate) fn period(values: &[f64], days: f64) -> Period {
     let returns: Vec<f64> = values
         .windows(2)
         .map(|pair| pair[1] / pair[0] - 1.0)
@@ -263,12 +265,11 @@ fn period(values: &[f64]) -> Period {
     let squares: f64 = returns.iter().map(|r| (r - mean).powi(2)).sum();
     Period {
         gain: last / first - 1.0,
-        yearly: (returns.len() as f64 >= TRADING_DAYS_PER_YEAR)
-            .then(|| cagr_metric(first, last, returns.len())),
+        yearly: (returns.len() as f64 >= days)
+            .then(|| (last / first).powf(days / returns.len() as f64) - 1.0),
         worst_fall: max_drawdown_metric(values),
-        volatility: enough
-            .then(|| (squares / (returns.len() - 1) as f64 * TRADING_DAYS_PER_YEAR).sqrt()),
-        sharpe: enough.then(|| sharpe_ratio(&returns)),
+        volatility: enough.then(|| (squares / (returns.len() - 1) as f64 * days).sqrt()),
+        sharpe: enough.then(|| sharpe_ratio(&returns) * (days / TRADING_DAYS_PER_YEAR).sqrt()),
     }
 }
 

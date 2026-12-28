@@ -9,6 +9,7 @@
 
 pub mod allocation;
 mod catalogue;
+pub mod coins;
 mod replay;
 
 pub use catalogue::{catalogue, PROGRAM_STOCKS};

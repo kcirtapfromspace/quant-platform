@@ -255,13 +255,13 @@ fn results_count_from_the_day_the_strategy_was_written() {
 #[test]
 fn a_period_starts_at_the_close_before_it() {
     let values = [2.0, 3.0, 1.5, 2.4];
-    let short = period(&values);
+    let short = period(&values, TRADING_DAYS_PER_YEAR);
     assert!(near(short.gain, 0.2) && near(short.worst_fall, 0.5));
     assert_eq!(short.yearly, None);
     let steady: Vec<f64> = (0..=504)
         .map(|day| 1.1_f64.powf(f64::from(day) / 252.0))
         .collect();
-    let long = period(&steady);
+    let long = period(&steady, TRADING_DAYS_PER_YEAR);
     assert!((long.yearly.unwrap() - 0.1).abs() < 1e-9 && long.worst_fall == 0.0);
 }
 

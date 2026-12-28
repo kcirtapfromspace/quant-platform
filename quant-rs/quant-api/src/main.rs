@@ -57,6 +57,14 @@ struct Cli {
     #[arg(long, env = "CRYPTO_MAX_LEVERAGE", default_value = "3")]
     crypto_max_leverage: f64,
 
+    /// Dollars of play money for each crypto strategy that trades on its own. 0 means none does.
+    #[arg(long, env = "CRYPTO_STRATEGY_START", default_value = "5000")]
+    crypto_strategy_start: f64,
+
+    /// A crypto strategy sells everything and stops when it is this far below its highest value.
+    #[arg(long, env = "CRYPTO_STRATEGY_LOSS_LIMIT", default_value = "0.25")]
+    crypto_strategy_loss_limit: f64,
+
     /// Public address of a real wallet to show next to that account. Nothing here can use its money.
     #[arg(long, env = "CRYPTO_WALLET", hide_env_values = true)]
     crypto_wallet: Option<String>,
@@ -104,6 +112,13 @@ async fn main() -> anyhow::Result<()> {
             start: cli.crypto_start,
             max_leverage: cli.crypto_max_leverage,
             wallet,
+            strategies: (cli.crypto_strategy_start != 0.0).then_some(
+                quant_api::crypto::StrategySettings {
+                    start: cli.crypto_strategy_start,
+                    loss_limit: cli.crypto_strategy_loss_limit,
+                    history: None,
+                },
+            ),
         };
         let gmx = quant_api::gmx::Gmx::new(None, cli.arbitrum_rpc)?;
         quant_api::crypto::start(state.clone(), gmx, &path, settings)?;

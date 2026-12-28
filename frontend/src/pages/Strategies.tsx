@@ -7,10 +7,15 @@ import { day, share } from '../lib/format';
 import { useCode } from '../lib/loadCode';
 import { useRoute } from '../lib/router';
 import { strategiesQuery, type Book, type Strategy, type StrategyResults } from '../lib/strategies';
-import { growthChart, strategyAt, strategyPath } from '.';
+import { CoinStrategies, StrategiesHeader } from './CoinStrategies';
+import { growthChart, isCoinStrategies, strategyAt, strategyPath } from '.';
 
 export default function Strategies() {
   const { path } = useRoute();
+  return isCoinStrategies(path) ? <CoinStrategies /> : <StockStrategies path={path} />;
+}
+
+function StockStrategies({ path }: { path: string }) {
   const { data: results } = useSuspenseQuery(strategiesQuery);
   const { strategies } = results;
   const key = strategyAt(path);
@@ -29,7 +34,7 @@ export default function Strategies() {
   return (
     <>
       <title>{key ? `${chosen.name} – Quant` : 'Strategies – Quant'}</title>
-      <h1>Strategies</h1>
+      <StrategiesHeader coins={false} />
       <section>
         <Verdict results={results} />
         <DataTable

@@ -1,4 +1,10 @@
-import { LineSeries, LineStyle, type IChartApi, type ISeriesApi } from 'lightweight-charts';
+import {
+  LineSeries,
+  LineStyle,
+  PriceScaleMode,
+  type IChartApi,
+  type ISeriesApi,
+} from 'lightweight-charts';
 import type { UTCTimestamp } from 'lightweight-charts';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { emptyChart, paintChart } from '../lib/chart';
@@ -8,7 +14,9 @@ import { Change } from './Change';
 import { ChartCredit } from './ChartCredit';
 
 const START = 10_000;
-const YEAR = 252;
+const TRADING_DAYS = 252;
+/** More points than this do not fit next to each other on a phone. */
+const MOST_POINTS = 900;
 
 export interface Line {
   name: string;
@@ -24,6 +32,10 @@ interface Props {
   other?: Line;
   /** The day from which the chosen line is a test. */
   since: string;
+  /** How many of the days make a year. */
+  year?: number;
+  /** The same distance for the same percentage. For lines that end far apart. */
+  ratios?: boolean;
 }
 
 interface Parts {
@@ -35,7 +47,8 @@ interface Parts {
 const time = (day: string) => (Date.parse(day) / 1000) as UTCTimestamp;
 
 /** What $10,000 became with one strategy, next to what it became with another. */
-export default function GrowthChart({ days, chosen, other, since }: Props) {
+export default function GrowthChart(props: Props) {
+  const { days, chosen, other, since, year = TRADING_DAYS, ratios = false } = props;
   const box = useRef<HTMLDivElement>(null);
   const parts = useRef<Parts>(undefined);
   const [period, setPeriod] = useState('all');
@@ -47,19 +60,23 @@ export default function GrowthChart({ days, chosen, other, since }: Props) {
     ...(written >= 0 && written < days.length - 1
       ? [{ key: 'since', label: 'Since it was written', first: written }]
       : []),
-    ...(days.length > YEAR
-      ? [{ key: 'year', label: 'Last year', first: days.length - 1 - YEAR }]
+    ...(days.length > year
+      ? [{ key: 'year', label: 'Last year', first: days.length - 1 - year }]
       : []),
     { key: 'all', label: `Since ${days[0]!.slice(0, 4)}`, first: 0 },
   ];
   const { first } = periods.find(({ key }) => key === period) ?? periods.at(-1)!;
 
   const lines = useMemo(() => {
+    const last = days.length - 1;
+    const step = Math.ceil((last - first) / MOST_POINTS) || 1;
+    // The last day is always one of them.
+    const shown = days.flatMap((_, i) => (i >= first && (last - i) % step === 0 ? [i] : []));
     const points = (line?: Line) =>
       line
-        ? days.slice(first).map((day, i) => ({
-            time: time(day),
-            value: (START * line.values[first + i]!) / line.values[first]!,
+        ? shown.map((i) => ({
+            time: time(days[i]!),
+            value: (START * line.values[i]!) / line.values[first]!,
           }))
         : [];
     return { chosen: points(chosen), other: points(other) };
@@ -80,6 +97,11 @@ export default function GrowthChart({ days, chosen, other, since }: Props) {
       chart.remove();
     };
   }, []);
+
+  useEffect(() => {
+    const mode = ratios ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal;
+    parts.current?.chart.priceScale('right').applyOptions({ mode });
+  }, [ratios]);
 
   useEffect(() => {
     if (!parts.current) return;
@@ -138,14 +160,17 @@ export default function GrowthChart({ days, chosen, other, since }: Props) {
           <summary>Each year as a table</summary>
           <YearTable days={days} chosen={chosen} other={other} />
         </details>
-        <small>What $10,000 at the start of the period became, after costs.</small>
+        <small>
+          What $10,000 at the start of the period became, after costs.
+          {ratios && ' The same distance up or down is the same percentage.'}
+        </small>
         <ChartCredit />
       </figcaption>
     </figure>
   );
 }
 
-function YearTable({ days, chosen, other }: Omit<Props, 'since'>) {
+function YearTable({ days, chosen, other }: Pick<Props, 'days' | 'chosen' | 'other'>) {
   const lines = other ? [chosen, other] : [chosen];
   // The last day of each year, and the first day of all.
   const ends = days.flatMap((day, i) =>

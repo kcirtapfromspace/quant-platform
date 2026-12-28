@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
 import { Gain } from '../components/Gain';
+import { Running } from '../components/Running';
 import { Section } from '../components/Section';
 import { WarningIcon } from '../components/WarningIcon';
 import {
@@ -29,7 +30,7 @@ import { change, count, gain, moment, money, price, sentence, share } from '../l
 import { useCode } from '../lib/loadCode';
 import type { Bar } from '../lib/queries';
 import { useRoute } from '../lib/router';
-import { coinAt, coinPath, priceChart } from '.';
+import { COIN_STRATEGIES, coinAt, coinPath, priceChart } from '.';
 
 export default function CryptoPage() {
   const { path } = useRoute();
@@ -74,8 +75,17 @@ export default function CryptoPage() {
         </article>
         <TradeForm key={coin.symbol} coin={coin} crypto={crypto} cash={account.cash} />
       </div>
+      {crypto.strategies.length > 0 && (
+        <section>
+          <h2>Strategies that trade on their own</h2>
+          <Running crypto={crypto} />
+          <p>
+            <a href={COIN_STRATEGIES}>See how they did since 2017</a>
+          </p>
+        </section>
+      )}
       <section>
-        <h2>Paper account for crypto</h2>
+        <h2>Your paper account for crypto</h2>
         <Worth account={account} />
         <Positions positions={crypto.positions} />
       </section>

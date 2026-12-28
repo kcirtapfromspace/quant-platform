@@ -174,6 +174,24 @@ sight of later prices.
 Set `since` to the day on which you write it, and do not change the rule afterwards. Its results
 before that day are hindsight. A better rule is a new strategy.
 
+### Strategies for crypto
+
+The rules for BTC and ETH are in `quant-rs/quant-strategy/src/coins.rs`. Each one has an account of
+its own with play money, and trades in it without being asked: once a day, right after midnight UTC,
+at GMX's live prices with its fees and the network fee. Nothing goes to a blockchain.
+
+- A strategy sells everything and stops when it is 25% below its highest value. It stays in cash
+  until a person resumes it.
+- "Everything to cash" on the dashboard stops all of them and closes every position at once.
+- Once a month, a quarter of the new gains is saved, out of the strategy's reach.
+
+`quant-api` needs `CRYPTO_DB_PATH`; the accounts are files next to that one.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `CRYPTO_STRATEGY_START` | `5000` | Play money of each strategy. `0` turns them off. |
+| `CRYPTO_STRATEGY_LOSS_LIMIT` | `0.25` | The fall from the highest value that stops a strategy. |
+
 ## Monitoring Stack
 
 The Prometheus + Grafana observability stack lives in `monitoring/`.

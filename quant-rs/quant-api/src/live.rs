@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::{
     alpaca::{Account, Alpaca, Clock, History, Order, Position, Snapshot, TradingDay},
-    crypto::CryptoView,
+    crypto::{CryptoView, StopReason, StrategyView},
     ws::WsEvent,
     AppState,
 };
@@ -576,6 +576,10 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ([(header::CONTENT_TYPE, format)], text)
 }
 
+fn flag(value: bool) -> f64 {
+    f64::from(u8::from(value))
+}
+
 fn render(known: &Known, crypto: &CryptoView) -> String {
     let mut text = String::new();
     let mut gauge = |name: &str, help: &str, values: &[(&str, Option<f64>)]| {
@@ -587,7 +591,6 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
         }
     };
     let seconds = |millis: Option<i64>| Some(millis.unwrap_or(0) as f64 / 1000.0);
-    let flag = |value: bool| f64::from(u8::from(value));
 
     if known.account.connected {
         gauge(
@@ -670,6 +673,46 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
             "quant_crypto_last_forced_close_timestamp_seconds",
             "When GMX's rules last closed a position. 0 means never.",
             &[("", seconds(forced.map(|t| t.closed_at).max()))],
+        );
+    }
+    if !crypto.strategies.is_empty() {
+        let labels: Vec<String> = (crypto.strategies.iter())
+            .map(|strategy| format!("{{strategy=\"{}\"}}", strategy.key))
+            .collect();
+        let mut each = |name: &str, help: &str, value: fn(&StrategyView) -> Option<f64>| {
+            let values: Vec<(&str, Option<f64>)> = (labels.iter().zip(&crypto.strategies))
+                .map(|(label, strategy)| (label.as_str(), value(strategy)))
+                .collect();
+            gauge(name, help, &values);
+        };
+        each(
+            "quant_crypto_strategy_stopped",
+            "Whether a crypto strategy stays in cash until a person resumes it.",
+            |s| Some(flag(s.stopped.is_some())),
+        );
+        each(
+            "quant_crypto_strategy_drawdown_ratio",
+            "How far a crypto strategy is below its highest value, as a fraction.",
+            |s| s.account.as_ref().map(|account| account.drawdown),
+        );
+        each(
+            "quant_crypto_strategy_decided_timestamp_seconds",
+            "The end of the last day that a crypto strategy has decided with. 0 means none.",
+            |s| {
+                let end = s.decided.and_then(|day| day.succ_opt());
+                Some(end.map_or(0.0, |day| {
+                    day.and_time(Default::default()).and_utc().timestamp() as f64
+                }))
+            },
+        );
+        let lost = |s: &&StrategyView| s.stopped.is_some_and(|stop| stop.by == StopReason::Loss);
+        gauge(
+            "quant_crypto_strategies_stopped_by_loss",
+            "Crypto strategies that stopped because they lost too much.",
+            &[(
+                "",
+                Some(crypto.strategies.iter().filter(lost).count() as f64),
+            )],
         );
     }
     text

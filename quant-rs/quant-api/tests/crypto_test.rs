@@ -10,20 +10,22 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Path, Query, State},
     http::{Request, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use chrono::{Days, NaiveDate};
 use http_body_util::BodyExt;
 use quant_api::{
     build_router,
-    crypto::{self, Settings},
+    crypto::{self, Settings, StrategySettings},
     gmx::Gmx,
     live, AppState,
 };
 use serde_json::{json, Value};
+use tiny_keccak::{Hasher, Keccak};
 use tower::ServiceExt;
 
 const BTC: &str = "0x47904963fc8b2340414262125aF798B9655E58Cd";
@@ -38,6 +40,8 @@ struct Pretend {
     chain_down: AtomicBool,
     /// Whether the wallet has a position in a market that the paper account does not know.
     wallet_position: AtomicBool,
+    /// Whether the price history from before GMX can be read.
+    history_down: AtomicBool,
 }
 
 const OWNER: &str = "1111111111111111111111111111111111111111";
@@ -82,12 +86,100 @@ async fn infos() -> Json<Value> {
     ]}))
 }
 
-async fn candles() -> Json<Value> {
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Coin {
+    token_symbol: String,
+}
+
+/// BTC rises and ETH falls, by a little every day, with small swings.
+fn close(symbol: &str, day: NaiveDate) -> f64 {
+    let days = (day - "2016-05-18".parse::<NaiveDate>().unwrap()).num_days();
+    let swing = if days % 2 == 0 { 1.0 } else { 1.012 };
+    // Enough to be higher or lower than a week ago on every day, whatever the swing.
+    let rate = if symbol == "BTC" { 1.003 } else { 0.997 };
+    1_000.0 * f64::powf(rate, days as f64) * swing
+}
+
+fn seconds(day: NaiveDate) -> i64 {
+    day.and_time(Default::default()).and_utc().timestamp()
+}
+
+fn today() -> NaiveDate {
+    chrono::Utc::now().date_naive()
+}
+
+async fn candles(Query(coin): Query<Coin>) -> Json<Value> {
+    let begin: NaiveDate = "2021-10-25".parse().unwrap();
+    let mut days: Vec<Value> = (begin.iter_days().take_while(|day| *day < today()))
+        .map(|day| {
+            let close = close(&coin.token_symbol, day);
+            json!([seconds(day), 38_000.0, close, close, close])
+        })
+        .collect();
+    days.push(json!([
+        seconds(today()),
+        40_000.0,
+        51_000.0,
+        39_000.0,
+        50_000.0
+    ]));
     // GMX sends the newest day first.
-    Json(json!({ "period": "1d", "candles": [
-        [1_798_329_600, 40_000.0, 51_000.0, 39_000.0, 50_000.0],
-        [1_798_243_200, 38_000.0, 41_000.0, 37_000.0, 40_000.0],
-    ]}))
+    days.reverse();
+    Json(json!({ "period": "1d", "candles": days }))
+}
+
+#[derive(serde::Deserialize)]
+struct Span {
+    start: String,
+    end: String,
+}
+
+/// The pretend Coinbase.
+async fn earlier(
+    State(gmx): State<Arc<Pretend>>,
+    Path(product): Path<String>,
+    Query(span): Query<Span>,
+) -> Result<Json<Value>, StatusCode> {
+    if gmx.history_down.load(Ordering::Relaxed) {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let day = |text: &str| text[..10].parse::<NaiveDate>().unwrap();
+    let (first, last) = (day(&span.start), day(&span.end));
+    assert!(last - first < chrono::TimeDelta::days(300));
+    let symbol = product.trim_end_matches("-USD");
+    let mut days: Vec<Value> = (first.iter_days().take_while(|day| *day <= last))
+        .map(|day| json!([seconds(day), 1.0, 1.0, 1.0, close(symbol, day), 9.0]))
+        .collect();
+    days.reverse();
+    Ok(Json(json!(days)))
+}
+
+/// GMX's settings for the network fee. Together they are 5 million units of work for an order.
+fn setting(key: &str) -> i128 {
+    let known = |name: &str| {
+        let mut text = [[0; 32]; 3];
+        text[0][31] = 32;
+        text[1][31] = name.len() as u8;
+        let padded = [text[0].to_vec(), text[1].to_vec(), {
+            let mut name = name.as_bytes().to_vec();
+            name.resize(name.len().div_ceil(32) * 32, 0);
+            name
+        }];
+        let mut hash = [0; 32];
+        let mut keccak = Keccak::v256();
+        keccak.update(&padded.concat());
+        keccak.finalize(&mut hash);
+        hash.iter().map(|b| format!("{b:02x}")).collect::<String>() == key
+    };
+    match key {
+        key if known("ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1") => 1_000_000,
+        key if known("ESTIMATED_GAS_FEE_PER_ORACLE_PRICE") => 500_000,
+        key if known("ESTIMATED_GAS_FEE_MULTIPLIER_FACTOR") => 10i128.pow(30),
+        key if known("INCREASE_ORDER_GAS_LIMIT") => 2_500_000,
+        // Every other setting is 0.1%.
+        _ => 10i128.pow(27),
+    }
 }
 
 async fn markets() -> Json<Value> {
@@ -110,11 +202,14 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
         assert_eq!(call["params"][0], format!("0x{OWNER}"));
         return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x6f05b59d3b20000" }));
     }
+    if call["method"] == "eth_gasPrice" {
+        // 50 million for each of 5 million units are 0.00025 ether, or $0.50.
+        return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x2faf080" }));
+    }
     let data = call["params"][0]["data"].as_str().unwrap();
     assert_eq!(call["method"], "eth_call");
     let words = match &data[2..10] {
-        // Every setting is 0.1%.
-        "bd02d0f5" => word(10i128.pow(27)),
+        "bd02d0f5" => word(setting(&data[10..])),
         "689031a2" => {
             let at = |index: usize| {
                 let start = 10 + 64 * index;
@@ -172,10 +267,29 @@ fn new_state(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
     new_state_with(folder, address, None)
 }
 
+/// With strategies that trade on their own.
+fn new_state_with_strategies(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
+    let strategies = StrategySettings {
+        start: 5_000.0,
+        loss_limit: 0.25,
+        history: Some(address.into()),
+    };
+    start(folder, address, None, Some(strategies))
+}
+
 fn new_state_with(
     folder: &tempfile::TempDir,
     address: &str,
     wallet: Option<&str>,
+) -> Arc<AppState> {
+    start(folder, address, wallet, None)
+}
+
+fn start(
+    folder: &tempfile::TempDir,
+    address: &str,
+    wallet: Option<&str>,
+    strategies: Option<StrategySettings>,
 ) -> Arc<AppState> {
     let state = AppState::new_with_key(":memory:", None, "", "", Some("secret".into()));
     let gmx = Gmx::new(Some(address.into()), Some(format!("{address}/chain"))).unwrap();
@@ -183,6 +297,7 @@ fn new_state_with(
         start: 25_000.0,
         max_leverage: 3.0,
         wallet: wallet.map(|address| address.parse().unwrap()),
+        strategies,
     };
     crypto::start(
         state.clone(),
@@ -195,14 +310,20 @@ fn new_state_with(
 }
 
 async fn started() -> Fixture {
+    begin(new_state).await
+}
+
+async fn begin(new_state: fn(&tempfile::TempDir, &str) -> Arc<AppState>) -> Fixture {
     let gmx = Arc::new(Pretend {
         btc: AtomicU64::new(50_000),
         chain_down: AtomicBool::new(false),
         wallet_position: AtomicBool::new(false),
+        history_down: AtomicBool::new(false),
     });
     let app = Router::new()
         .route("/prices/tickers", get(tickers))
         .route("/prices/candles", get(candles))
+        .route("/products/{product}/candles", get(earlier))
         .route("/markets/info", get(infos))
         .route("/markets", get(markets))
         .route("/tokens", get(tokens))
@@ -296,7 +417,7 @@ async fn shows_coins_and_a_new_account() {
     near(&view["account"]["value"], 25_000.0);
 
     let (_, days) = gmx.send("GET", "/history/BTC", json!(null)).await;
-    assert_eq!(days.as_array().unwrap().len(), 2);
+    assert!(days.as_array().unwrap().len() > 1_800);
     near(&days[0]["open"], 38_000.0);
     let (status, _) = gmx.send("GET", "/history/DOGE", json!(null)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -598,4 +719,281 @@ async fn without_a_file_there_is_no_account() {
         (&view["active"], &view["account"]),
         (&json!(false), &json!(null))
     );
+}
+
+// ── Strategies that trade on their own ────────────────────────────────────────
+
+fn strategy<'a>(view: &'a Value, key: &str) -> &'a Value {
+    let all = view["strategies"].as_array().unwrap();
+    all.iter().find(|strategy| strategy["key"] == key).unwrap()
+}
+
+fn all_decided(view: &Value) -> bool {
+    let all = view["strategies"].as_array().unwrap();
+    !all.is_empty() && all.iter().all(|strategy| strategy["decided"].is_string())
+}
+
+fn len(list: &Value) -> usize {
+    list.as_array().unwrap().len()
+}
+
+fn number(value: &Value) -> f64 {
+    value.as_f64().unwrap()
+}
+
+/// Makes the last decision of every strategy one of the day before.
+fn a_day_later(folder: &tempfile::TempDir) {
+    let earlier = (today() - Days::new(2)).to_string();
+    for file in std::fs::read_dir(folder.path()).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("strategy-") && name.ends_with(".db") {
+            let file = rusqlite::Connection::open(path).unwrap();
+            file.execute("UPDATE strategy SET decided = ?1", [&earlier])
+                .unwrap();
+            file.execute("UPDATE targets SET day = ?1", [&earlier])
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn strategies_trade_once_a_day_with_their_own_money() {
+    let mut gmx = begin(new_state_with_strategies).await;
+    let view = gmx.until(all_decided).await;
+    assert_eq!(view["loss_limit"], 0.25);
+    let yesterday = (today() - Days::new(1)).to_string();
+    for key in ["breakout", "momentum", "slow", "slow-short"] {
+        let it = strategy(&view, key);
+        assert_eq!(it["decided"], yesterday, "{key}");
+        let [btc, eth] = [0, 1].map(|n| number(&it["targets"][n]["share"]));
+        // BTC rises and ETH falls. Both swing by 1.2% a day, or about 23% in a year.
+        assert!((0.4..0.6).contains(&btc), "{key} {btc}");
+        let short = key == "slow-short";
+        assert!(if short { eth < -0.4 } else { eth == 0.0 }, "{key} {eth}");
+        assert_eq!(len(&it["positions"]), 1 + usize::from(short), "{key}");
+        let position = |symbol: &str| {
+            let all = it["positions"].as_array().unwrap();
+            all.iter().find(|p| p["symbol"] == symbol).cloned().unwrap()
+        };
+        near(&position("BTC")["size"], btc * 5_000.0);
+        assert_eq!(position("BTC")["side"], "long");
+        if short {
+            near(&position("ETH")["size"], -eth * 5_000.0);
+            assert_eq!(position("ETH")["side"], "short");
+        }
+        let orders = len(&it["orders"]) as f64;
+        near(&it["network_fees"], 0.5 * orders);
+        // 0.1% for each trade, and as much again to get out. The same twice for the market impact.
+        let size: f64 = [btc, eth].map(|share| share.abs() * 5_000.0).iter().sum();
+        near(
+            &it["account"]["value"],
+            5_000.0 - size * 0.003 - 0.5 * orders,
+        );
+    }
+    // The account of the owner has nothing to do with it.
+    near(&view["account"]["cash"], 25_000.0);
+
+    // A restart on the same day trades nothing, and forgets nothing.
+    gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
+    let again =
+        gmx.until(|view| all_decided(view) && strategy(view, "slow")["account"].is_object());
+    let again = again.await;
+    for key in ["breakout", "slow-short"] {
+        for part in ["orders", "targets", "network_fees", "decided"] {
+            assert_eq!(
+                strategy(&again, key)[part],
+                strategy(&view, key)[part],
+                "{key}"
+            );
+        }
+    }
+
+    // On the next day the price is much higher, so the position is too large and a part is sold.
+    a_day_later(&gmx.folder);
+    gmx.gmx.btc.store(80_000, Ordering::Relaxed);
+    gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
+    let later = gmx
+        .until(|view| strategy(view, "slow")["decided"] == yesterday)
+        .await;
+    let (before, after) = (strategy(&view, "slow"), strategy(&later, "slow"));
+    assert_eq!(len(&after["orders"]), 2);
+    let sale = &after["orders"][0];
+    assert!(number(&sale["size"]) < 0.0 && sale["symbol"] == "BTC");
+    // 60% more on the coins that it had, without the costs.
+    let coins = number(&before["positions"][0]["size"]) / 50_000.0;
+    let value = number(&after["account"]["value"]);
+    let gained = coins * 30_000.0;
+    let costs = 5_000.0 + gained - value;
+    assert!((0.0..40.0).contains(&costs), "{costs}");
+    let kept = &after["positions"][0];
+    let share = number(&kept["size"]) / 50_000.0 * 80_000.0 / value;
+    let target = number(&after["targets"][0]["share"]);
+    assert!((share - target).abs() < 0.01, "{share} is not {target}");
+}
+
+#[tokio::test]
+async fn a_stopped_strategy_goes_to_cash_and_stays_there_until_a_person_resumes_it() {
+    let mut gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    let (status, view) = gmx.send("POST", "/strategies/slow/stop", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let slow = strategy(&view, "slow");
+    assert_eq!((len(&slow["positions"]), len(&slow["orders"])), (0, 2));
+    assert_eq!(slow["stopped"]["by"], "person");
+    assert_eq!(slow["account"]["cash"], slow["account"]["value"]);
+    assert_eq!(strategy(&view, "momentum")["stopped"], json!(null));
+
+    a_day_later(&gmx.folder);
+    gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
+    let yesterday = (today() - Days::new(1)).to_string();
+    let view = gmx
+        .until(|view| strategy(view, "momentum")["decided"] == yesterday)
+        .await;
+    assert_eq!(len(&strategy(&view, "slow")["positions"]), 0);
+
+    let (status, view) = gmx.send("POST", "/strategies/slow/resume", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(strategy(&view, "slow")["stopped"], json!(null));
+    let view = gmx
+        .until(|view| len(&strategy(view, "slow")["positions"]) == 1)
+        .await;
+    assert_eq!(len(&strategy(&view, "slow")["orders"]), 3);
+    let (status, _) = gmx
+        .send("POST", "/strategies/nothing/stop", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_strategy_that_loses_too_much_stops_on_its_own() {
+    let mut gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    gmx.gmx.btc.store(20_000, Ordering::Relaxed);
+    let view = gmx
+        .until(|view| strategy(view, "slow")["stopped"].is_object())
+        .await;
+    let slow = strategy(&view, "slow");
+    assert_eq!(slow["stopped"]["by"], "loss");
+    assert!(number(&slow["account"]["drawdown"]) > 0.25);
+    let view = gmx
+        .until(|view| len(&strategy(view, "slow")["positions"]) == 0)
+        .await;
+    assert_eq!(len(&strategy(&view, "slow")["orders"]), 2);
+    let figures = [
+        ("quant_crypto_strategy_stopped{strategy=\"slow\"}", 1.0),
+        ("quant_crypto_strategies_stopped_by_loss", 4.0),
+    ];
+    gmx.until(|view| {
+        let all = view["strategies"].as_array().unwrap();
+        all.iter()
+            .all(|strategy| strategy["stopped"]["by"] == "loss")
+    })
+    .await;
+    for (name, expected) in figures {
+        assert_eq!(figure(&gmx.state, name).await, Some(expected), "{name}");
+    }
+
+    // It starts again from what is left, and the old loss does not stop it again.
+    let (status, _) = gmx.send("POST", "/strategies/slow/resume", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
+    let view = gmx
+        .until(|view| len(&strategy(view, "slow")["positions"]) == 1)
+        .await;
+    assert_eq!(strategy(&view, "slow")["stopped"], json!(null));
+}
+
+#[tokio::test]
+async fn everything_goes_to_cash_also_when_gmx_is_silent_at_first() {
+    let gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    let own = wish("own-trade", "short", 5_000.0, 2.0);
+    let (status, _) = gmx.send("POST", "/positions", own).await;
+    assert_eq!(status, StatusCode::OK);
+
+    gmx.gmx.chain_down.store(true, Ordering::Relaxed);
+    let (status, answer) = gmx.send("POST", "/cash", json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .contains("does not answer"));
+    let view = gmx.view().await;
+    for strategy in view["strategies"].as_array().unwrap() {
+        assert_eq!(strategy["stopped"]["by"], "person");
+        assert!(len(&strategy["positions"]) > 0);
+    }
+
+    // Nobody presses again: the strategies sell on their own.
+    gmx.gmx.chain_down.store(false, Ordering::Relaxed);
+    gmx.until(|view| {
+        let all = view["strategies"].as_array().unwrap();
+        all.iter().all(|strategy| len(&strategy["positions"]) == 0)
+    })
+    .await;
+    // The position of the owner needs the second press.
+    assert_eq!(len(&gmx.view().await["positions"]), 1);
+    let (status, view) = gmx.send("POST", "/cash", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(len(&view["positions"]), 0);
+    assert_eq!(view["account"]["cash"], view["account"]["value"]);
+}
+
+#[tokio::test]
+async fn shows_what_the_strategies_would_have_done() {
+    let gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    let (status, results) = gmx.send("GET", "/strategies/results", json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(results["start"], "2017-05-24");
+    assert_eq!(results["as_of"], (today() - Days::new(1)).to_string());
+    let all = results["strategies"].as_array().unwrap();
+    let keys: Vec<_> = all.iter().map(|s| s["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, ["hold", "breakout", "momentum", "slow", "slow-short"]);
+    for strategy in all {
+        assert_eq!(len(&strategy["book"]["values"]), len(&results["days"]));
+    }
+    assert!(number(&all[4]["book"]["all"]["yearly"]) > 0.0);
+}
+
+#[tokio::test]
+async fn without_the_earlier_prices_nothing_is_traded() {
+    let mut gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    // Another server, whose Coinbase refuses.
+    gmx.folder = tempfile::TempDir::new().unwrap();
+    gmx.gmx.history_down.store(true, Ordering::Relaxed);
+    gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
+    let view = gmx
+        .until(|view| strategy(view, "slow")["account"].is_object())
+        .await;
+    assert_eq!(strategy(&view, "slow")["decided"], json!(null));
+    assert_eq!(len(&strategy(&view, "slow")["orders"]), 0);
+    let (status, answer) = gmx.send("GET", "/strategies/results", json!(null)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(answer["error"].as_str().unwrap().contains("not here yet"));
+}
+
+#[tokio::test]
+async fn the_strategies_need_the_key_and_a_json_body_too() {
+    let gmx = begin(new_state_with_strategies).await;
+    gmx.until(all_decided).await;
+    for path in ["cash", "strategies/slow/stop", "strategies/slow/resume"] {
+        for (key, kind, expected) in [
+            ("wrong", "application/json", StatusCode::UNAUTHORIZED),
+            ("secret", "text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let request = Request::post(format!("/api/v1/crypto/{path}"))
+                .header("x-api-key", key)
+                .header("content-type", kind)
+                .body(Body::from("{}"))
+                .unwrap();
+            let answer = build_router(gmx.state.clone()).oneshot(request).await;
+            assert_eq!(answer.unwrap().status(), expected, "{path}");
+        }
+    }
+    let view = gmx.view().await;
+    assert_eq!(strategy(&view, "slow")["stopped"], json!(null));
+    assert_eq!(len(&strategy(&view, "slow")["positions"]), 1);
 }

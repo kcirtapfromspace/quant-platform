@@ -158,6 +158,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto/preview", post(routes::crypto::preview))
         .route("/crypto/positions", post(routes::crypto::open))
         .route("/crypto/positions/{id}/close", post(routes::crypto::close))
+        .route("/crypto/cash", post(routes::crypto::everything_to_cash))
+        .route(
+            "/crypto/strategies/{key}/stop",
+            post(routes::crypto::stop_strategy),
+        )
+        .route(
+            "/crypto/strategies/{key}/resume",
+            post(routes::crypto::resume_strategy),
+        )
+        .route(
+            "/crypto/strategies/results",
+            get(routes::crypto::get_results),
+        )
         .route_layer(middleware::from_fn(auth::require_json_for_changes))
         .route_layer(auth_layer.clone());
 

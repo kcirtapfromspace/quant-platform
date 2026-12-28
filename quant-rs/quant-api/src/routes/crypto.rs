@@ -1,5 +1,7 @@
 use axum::{
     extract::{Path, State},
+    http::header,
+    response::IntoResponse,
     Json,
 };
 use std::sync::Arc;
@@ -52,4 +54,38 @@ pub async fn close(
     let view = desk.close(&id).await?;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(view))
+}
+
+/// Stops every strategy and turns all positions into cash.
+pub async fn everything_to_cash(State(state): State<Arc<AppState>>) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.everything_to_cash().await;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view?))
+}
+
+pub async fn stop_strategy(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.stop_strategy(&key).await;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view?))
+}
+
+pub async fn resume_strategy(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.resume_strategy(&key).await;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view?))
+}
+
+/// What the strategies would have done since 2017.
+pub async fn get_results(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
+    let answer = state.crypto.desk()?.results().await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], answer))
 }

@@ -385,17 +385,16 @@ impl Gmx {
         fill(market, &words, 0)
     }
 
-    /// What closing the whole position would get now.
+    /// What closing `size` dollars of a position would get now.
     pub async fn close(
         &self,
         market: &Market,
         prices: &Prices,
         long: bool,
         held: Held,
+        size: f64,
     ) -> Result<Fill> {
-        let words = self
-            .execution(market, prices, long, held, -held.size)
-            .await?;
+        let words = self.execution(market, prices, long, held, -size).await?;
         fill(market, &words, 4)
     }
 
@@ -419,6 +418,29 @@ impl Gmx {
         let signature = "getExecutionPrice(address,address,((uint256,uint256),(uint256,uint256),\
                          (uint256,uint256)),uint256,uint256,int256,int256,bool)";
         self.call(READER, signature, &words).await
+    }
+
+    /// How much work an order is for the network, as GMX reckons it for the fee.
+    pub async fn work_per_order(&self) -> Result<f64> {
+        let (fixed, per_price, factor, order) = tokio::try_join!(
+            self.setting("ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1", Vec::new()),
+            self.setting("ESTIMATED_GAS_FEE_PER_ORACLE_PRICE", Vec::new()),
+            self.setting("ESTIMATED_GAS_FEE_MULTIPLIER_FACTOR", Vec::new()),
+            // Closing takes as much.
+            self.setting("INCREASE_ORDER_GAS_LIMIT", Vec::new()),
+        )?;
+        ensure!(
+            factor > 0.0 && order > 0.0,
+            "GMX's network fee is not where it was"
+        );
+        // An order needs the prices of the coin and of both sorts of collateral.
+        Ok((fixed + 3.0 * per_price + order * factor) * UNIT)
+    }
+
+    /// The network's price for one unit of work, in ether.
+    pub async fn price_of_work(&self) -> Result<f64> {
+        let price = self.ask("eth_gasPrice", json!([])).await?;
+        Ok(u128::from_str_radix(price.trim_start_matches("0x"), 16)? as f64 / 1e18)
     }
 
     /// What a wallet has of the coin that pays for transactions.

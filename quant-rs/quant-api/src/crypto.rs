@@ -1,8 +1,12 @@
 //! A paper account for leveraged crypto, with the prices and rules of GMX.
 //!
 //! The trades exist only in a file of this server: nothing is sent to a blockchain. Prices, market
-//! impact, fees, running costs and forced closes are those of GMX at that moment. Two things are
-//! left out: the network fee of an order, and the seconds between an order and its execution.
+//! impact, fees, running costs and forced closes are those of GMX at that moment. The seconds
+//! between an order and its execution are left out, and so is the network fee of the orders that a
+//! person makes. The [`strategies`] pay it.
+
+mod history;
+mod strategies;
 
 use std::{
     collections::HashMap,
@@ -13,7 +17,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::sleep};
 use tracing::{info, warn};
@@ -25,6 +29,9 @@ use crate::{
     ws::WsEvent,
     AppState,
 };
+use history::Earlier;
+use strategies::Runner;
+pub use strategies::{Order, Stop, StopReason, StrategyView, Target};
 
 const PAUSE: Duration = Duration::from_secs(5);
 // In milliseconds, like all times here.
@@ -47,6 +54,18 @@ pub struct Settings {
     pub max_leverage: f64,
     /// A real wallet to show next to the paper account.
     pub wallet: Option<Wallet>,
+    /// Missing when no strategy should trade.
+    pub strategies: Option<StrategySettings>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StrategySettings {
+    /// Dollars of play money for each strategy.
+    pub start: f64,
+    /// A strategy sells everything and stops when it is this far below its highest value.
+    pub loss_limit: f64,
+    /// Where the prices from before GMX come from. The default is Coinbase.
+    pub history: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +126,9 @@ pub struct CryptoView {
     pub trades: Vec<Trade>,
     /// A real wallet to look at, if the server has the address of one.
     pub wallet: Option<WalletView>,
+    /// Strategies that trade on their own, each with its own play money.
+    pub strategies: Vec<StrategyView>,
+    pub loss_limit: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -329,6 +351,34 @@ impl Position {
         (trade, payout)
     }
 
+    /// The same position with another position in the same direction added to it.
+    fn with(self, more: Self) -> Self {
+        let size = self.size + more.size;
+        Self {
+            size,
+            tokens: self.tokens + more.tokens,
+            payment: self.payment + more.payment,
+            collateral: self.collateral + more.collateral,
+            entry_price: size / (self.size / self.entry_price + more.size / more.entry_price),
+            pending_impact: self.pending_impact + more.pending_impact,
+            costs: self.costs + more.costs,
+            ..self
+        }
+    }
+
+    /// A part of the position, with the same part of everything that belongs to it.
+    fn part(&self, part: f64) -> Self {
+        Self {
+            size: self.size * part,
+            tokens: self.tokens * part,
+            payment: self.payment * part,
+            collateral: self.collateral * part,
+            pending_impact: self.pending_impact * part,
+            costs: self.costs * part,
+            ..self.clone()
+        }
+    }
+
     fn view(&self, price: Price, rules: &Rules) -> PositionView {
         let value = self.value(price, rules);
         PositionView {
@@ -460,61 +510,74 @@ impl Book {
         )?)
     }
 
-    // The file changes first. If that fails, the account in memory is as before.
-
     fn add(&mut self, position: Position) -> Result<()> {
-        let cash = self.cash - position.payment;
-        let change = self.file.transaction()?;
-        change.execute(
-            "INSERT INTO positions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![
-                position.id,
-                position.symbol,
-                position.long(),
-                position.size,
-                position.tokens,
-                position.payment,
-                position.collateral,
-                position.entry_price,
-                position.pending_impact,
-                position.costs,
-                position.costs_at,
-                position.opened_at
-            ],
-        )?;
-        change.execute("UPDATE account SET cash = ?1", [cash])?;
-        change.commit()?;
-        self.cash = cash;
-        self.positions.push(position);
-        Ok(())
+        let (id, payment) = (position.id.clone(), position.payment);
+        self.change(&id, Some(position), None, -payment, |_| Ok(()))
     }
 
     fn settle(&mut self, trade: &Trade, payout: f64) -> Result<()> {
-        let cash = self.cash + payout;
-        let change = self.file.transaction()?;
-        change.execute("DELETE FROM positions WHERE id = ?1", [&trade.id])?;
-        change.execute(
-            "INSERT INTO trades VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                trade.id,
-                trade.symbol,
-                trade.side == Side::Long,
-                trade.size,
-                trade.payment,
-                trade.entry_price,
-                trade.exit_price,
-                trade.gain,
-                trade.fees,
-                trade.costs,
-                trade.liquidated,
-                trade.opened_at,
-                trade.closed_at
-            ],
-        )?;
-        change.execute("UPDATE account SET cash = ?1", [cash])?;
-        change.commit()?;
+        self.change(&trade.id, None, Some(trade), payout, |_| Ok(()))
+    }
+
+    /// Writes down what an order did: the position as it is after it, what was closed, and the
+    /// dollars that came in. All of it is kept, or nothing.
+    fn change(
+        &mut self,
+        id: &str,
+        after: Option<Position>,
+        closed: Option<&Trade>,
+        paid: f64,
+        more: impl FnOnce(&Transaction) -> rusqlite::Result<()>,
+    ) -> Result<()> {
+        // The file changes first. If that fails, the account in memory is as before.
+        let cash = self.cash + paid;
+        let file = self.file.transaction()?;
+        file.execute("DELETE FROM positions WHERE id = ?1", [id])?;
+        if let Some(position) = &after {
+            file.execute(
+                "INSERT INTO positions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    position.id,
+                    position.symbol,
+                    position.long(),
+                    position.size,
+                    position.tokens,
+                    position.payment,
+                    position.collateral,
+                    position.entry_price,
+                    position.pending_impact,
+                    position.costs,
+                    position.costs_at,
+                    position.opened_at
+                ],
+            )?;
+        }
+        if let Some(trade) = closed {
+            file.execute(
+                "INSERT INTO trades VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    trade.id,
+                    trade.symbol,
+                    trade.side == Side::Long,
+                    trade.size,
+                    trade.payment,
+                    trade.entry_price,
+                    trade.exit_price,
+                    trade.gain,
+                    trade.fees,
+                    trade.costs,
+                    trade.liquidated,
+                    trade.opened_at,
+                    trade.closed_at
+                ],
+            )?;
+        }
+        file.execute("UPDATE account SET cash = ?1", [cash])?;
+        more(&file)?;
+        file.commit()?;
         self.cash = cash;
-        self.positions.retain(|position| position.id != trade.id);
+        self.positions.retain(|position| position.id != id);
+        self.positions.extend(after);
         Ok(())
     }
 
@@ -543,6 +606,11 @@ struct Feed {
     rules_at: i64,
     days: HashMap<&'static str, Vec<Candle>>,
     days_at: i64,
+    /// What GMX's network fee for one order is made of, if there are strategies to pay it.
+    work_per_order: f64,
+    network_fee: Option<f64>,
+    /// Daily prices from before GMX has any, once they are here.
+    earlier: Option<Earlier>,
     updated_at: Option<i64>,
 }
 
@@ -554,6 +622,8 @@ pub struct Desk {
     book: Mutex<Book>,
     view: RwLock<CryptoView>,
     wallet: Option<Watcher>,
+    runners: Vec<Runner>,
+    results: strategies::Remembered,
 }
 
 /// The crypto account of this server, if it has one.
@@ -562,8 +632,14 @@ pub struct Crypto(OnceLock<Desk>);
 
 /// Opens the account and keeps it up to date in the background.
 pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) -> Result<()> {
+    let runners = match &settings.strategies {
+        Some(strategies) => strategies::open(path, strategies, settings.max_leverage)?,
+        None => Vec::new(),
+    };
     let desk = Desk {
         gmx,
+        runners,
+        results: Default::default(),
         feed: RwLock::default(),
         wallet: settings.wallet.clone().map(Watcher::new),
         book: Mutex::new(Book::open(path, settings.start)?),
@@ -574,6 +650,7 @@ pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) ->
         }),
         settings,
     };
+    let earlier = desk.settings.strategies.clone().map(|s| s.history);
     anyhow::ensure!(
         state.crypto.0.set(desk).is_ok(),
         "the crypto account is already open"
@@ -588,6 +665,16 @@ pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) ->
             }
         }
     });
+    if let Some(address) = earlier {
+        let asking = state.clone();
+        let path = path.to_owned();
+        tokio::spawn(async move {
+            let earlier = history::fetch(address, &path).await;
+            if let Some(desk) = asking.crypto.0.get() {
+                desk.change_feed(|feed| feed.earlier = Some(earlier));
+            }
+        });
+    }
     tokio::spawn(async move {
         let started = now();
         let mut told = false;
@@ -641,6 +728,8 @@ impl Desk {
         let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
         CryptoView {
             wallet: self.wallet.as_ref().map(Watcher::view),
+            strategies: self.runners.iter().map(Runner::view).collect(),
+            loss_limit: self.settings.strategies.as_ref().map(|s| s.loss_limit),
             ..view.clone()
         }
     }
@@ -670,6 +759,10 @@ impl Desk {
             for market in &MARKETS {
                 rules.insert(market.symbol, self.gmx.rules(market).await?);
             }
+            if !self.runners.is_empty() {
+                let work = self.gmx.work_per_order().await?;
+                self.change_feed(|feed| feed.work_per_order = work);
+            }
             self.change_feed(|feed| (feed.rules, feed.rules_at) = (rules, now()));
         }
         let new_rates = now() - rates_at >= RATES_EVERY;
@@ -685,12 +778,24 @@ impl Desk {
             self.change_feed(|feed| (feed.days, feed.days_at) = (days, now()));
         }
         let prices = self.new_prices().await?;
+        if new_rates && !self.runners.is_empty() {
+            let price = self.gmx.price_of_work().await?;
+            self.change_feed(|feed| {
+                let ether = feed.prices.get("ETH").map(|price| price.middle());
+                feed.network_fee = ether.map(|ether| feed.work_per_order * price * ether);
+            });
+        }
 
         let mut book = self.book.lock().await;
         self.close_what_must(&mut book, &prices).await?;
         self.show(&mut book)?;
         if new_rates {
             book.save_progress()?;
+        }
+        drop(book);
+        for runner in &self.runners {
+            // Trouble with one of them is no reason to leave the others alone.
+            runner.keep_going(self, &prices, new_rates).await;
         }
         Ok(())
     }
@@ -712,10 +817,10 @@ impl Desk {
             let mut position = position;
             position.count_costs(rates, now());
             if position.must_close(price, &rules) {
-                let held = position.held();
+                let (held, long) = (position.held(), position.long());
                 let fill = self
                     .gmx
-                    .close(market, prices, position.long(), held)
+                    .close(market, prices, long, held, held.size)
                     .await?;
                 let (trade, payout) = position.close(price, fill, &rules, true, now());
                 book.settle(&trade, payout)?;
@@ -740,14 +845,20 @@ impl Desk {
         .context("GMX has not answered yet")
     }
 
-    /// Makes the account and prices as they are now visible.
-    fn show(&self, book: &mut Book) -> Result<()> {
+    /// The positions, and what they are worth together with the cash.
+    fn valued(&self, book: &Book) -> Result<(Vec<PositionView>, f64)> {
         let mut positions = Vec::new();
         for position in &book.positions {
             let (_, price, _, rules) = self.known(&position.symbol)?;
             positions.push(position.view(price, &rules));
         }
         let value = book.cash + positions.iter().map(|position| position.value).sum::<f64>();
+        Ok((positions, value))
+    }
+
+    /// Makes the account and prices as they are now visible.
+    fn show(&self, book: &mut Book) -> Result<()> {
+        let (positions, value) = self.valued(book)?;
         book.highest = book.highest.max(value);
         let mut coins = Vec::new();
         for market in &MARKETS {
@@ -778,7 +889,7 @@ impl Desk {
             }),
             positions,
             trades: book.trades()?,
-            wallet: None,
+            ..CryptoView::default()
         };
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = view;
         Ok(())
@@ -851,11 +962,9 @@ impl Desk {
         let (market, price, rates, rules) = self.known(&position.symbol).map_err(silent)?;
         self.check_age(market, &prices)?;
         position.count_costs(rates, now());
-        let fill = self
-            .gmx
-            .close(market, &prices, position.long(), position.held())
-            .await
-            .map_err(silent)?;
+        let (held, long) = (position.held(), position.long());
+        let fill = self.gmx.close(market, &prices, long, held, held.size).await;
+        let fill = fill.map_err(silent)?;
         let (trade, payout) = position.close(price, fill, &rules, false, now());
         book.settle(&trade, payout)?;
         self.show(&mut book)?;
@@ -974,6 +1083,35 @@ mod tests {
     }
 
     #[test]
+    fn a_position_in_parts_is_worth_what_it_was_in_one() {
+        let mut whole = opened(Side::Short, -3.0);
+        whole.costs = 7.0;
+        let rest = whole.part(0.75);
+        let closed = whole.part(0.25);
+        let at_90 =
+            |position: &Position| position.close(at(90.0), fill(90.0, 0.0), &RULES, false, 9);
+        let (one, two, all) = (at_90(&closed), at_90(&rest), at_90(&whole));
+        near(one.1 + two.1, all.1);
+        near(one.0.gain + two.0.gain, all.0.gain);
+        near(one.0.fees + two.0.fees, all.0.fees);
+        let again = rest.with(closed);
+        near(again.size, whole.size);
+        near(again.entry_price, whole.entry_price);
+        near(at_90(&again).1, all.1);
+    }
+
+    #[test]
+    fn adding_at_another_price_averages_the_entry() {
+        let mut later = opened(Side::Long, 0.0);
+        // $3,000 more at $200 are 15 coins, after 30 coins at $100.
+        (later.tokens, later.entry_price) = (15.0, 200.0);
+        let both = opened(Side::Long, 0.0).with(later);
+        near(both.tokens, 45.0);
+        near(both.entry_price, 6_000.0 / 45.0);
+        near(both.price_gain(at(both.entry_price)), 0.0);
+    }
+
+    #[test]
     fn running_costs_grow_with_time_and_can_be_earnings() {
         let rates = Rates {
             long: 0.1,
@@ -1079,8 +1217,11 @@ mod tests {
                 start: 1_000.0,
                 max_leverage: 3.0,
                 wallet: None,
+                strategies: None,
             },
             wallet: None,
+            runners: Vec::new(),
+            results: Default::default(),
             feed: RwLock::default(),
             book: Mutex::new(Book::open(&folder.path().join("a.db"), 1_000.0).unwrap()),
             view: RwLock::default(),

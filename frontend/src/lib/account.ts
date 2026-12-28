@@ -1,4 +1,4 @@
-import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query';
+import { queryOptions, useMutation, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet, apiPost } from './apiClient';
 import { LIVE } from './queries';
 
@@ -85,10 +85,12 @@ export const stopTrading = () => change('stop');
 export const resumeTrading = () => change('resume');
 
 /** Runs a change, and shows the account that comes back. */
-export function useAccountChange(run: () => Promise<Account>) {
+export function useAccountChange<T>(run: () => Promise<T>, shownBy: QueryKey) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: run,
-    onSuccess: (account) => client.setQueryData(accountQuery.queryKey, account),
+    onSuccess: (account) => client.setQueryData(shownBy, account),
+    // A stop can be done without everything being sold, so the page asks how it is now.
+    onError: () => client.invalidateQueries({ queryKey: shownBy }),
   });
 }
