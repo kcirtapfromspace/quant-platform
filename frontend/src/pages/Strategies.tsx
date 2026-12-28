@@ -1,10 +1,13 @@
-import { useSuspenseQuery } from '@tanstack/react-query';
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
+import { Gain } from '../components/Gain';
 import { StockLink } from '../components/StockLink';
+import { TradingStatus } from '../components/TradingStatus';
 import { WarningIcon } from '../components/WarningIcon';
-import { day, share } from '../lib/format';
+import { day, money, share } from '../lib/format';
 import { useCode } from '../lib/loadCode';
+import { riskSnapshotQuery } from '../lib/queries';
 import { useRoute } from '../lib/router';
 import { strategiesQuery, type Book, type Strategy, type StrategyResults } from '../lib/strategies';
 import { CoinStrategies, StrategiesHeader } from './CoinStrategies';
@@ -45,10 +48,10 @@ function StockStrategies({ path }: { path: string }) {
           sortedBy={{ label: 'Per year', descending: true }}
         />
         <p className="muted">
-          These are not your accounts: every strategy trades with play money. It decides after one
-          close, trades at the next, and pays {share(results.cost)} of the value of each trade. The
-          stocks are companies that are large today, so results from before a strategy was written
-          look better than they would have been. Only the time since then is a test.
+          This table is worked out from past prices. Every strategy decides after one close, trades
+          at the next, and pays {share(results.cost)} of the value of each trade. The stocks are
+          companies that are large today, so results from before a strategy was written look better
+          than they would have been. Only the time since then is a test.
         </p>
         {results.left_out.length > 0 && (
           <p className="muted">
@@ -60,6 +63,7 @@ function StockStrategies({ path }: { path: string }) {
       <section>
         <h2>{chosen.name}</h2>
         <p>{chosen.rule}</p>
+        {chosen.key === PROGRAM && <InPaperAccount />}
         {chosen.book ? (
           <Detail strategy={chosen} book={chosen.book} results={results} />
         ) : (
@@ -68,6 +72,41 @@ function StockStrategies({ path }: { path: string }) {
           </p>
         )}
       </section>
+    </>
+  );
+}
+
+/** The strategy that also trades at Alpaca. */
+const PROGRAM = 'program';
+
+/** What the trading program made of the paper account, by its own books. */
+function InPaperAccount() {
+  const { data: program } = useQuery(riskSnapshotQuery);
+  const { since, startValue, lastValue, marketSession } = program ?? {};
+  if (!since) return null;
+  return (
+    <>
+      <p>
+        It also trades on its own in the paper account at Alpaca, since {day(since)}. It decides
+        after each close, and its orders wait for the next open.
+      </p>
+      {startValue && lastValue && marketSession ? (
+        <dl className="facts">
+          <div>
+            <dt>Paper account on {day(marketSession)}</dt>
+            <dd>{money(lastValue)}</dd>
+          </div>
+          <div>
+            <dt>Since the start with {money(startValue)}</dt>
+            <dd>
+              <Gain value={lastValue - startValue} />
+            </dd>
+          </div>
+        </dl>
+      ) : (
+        <p className="muted">It has not decided yet.</p>
+      )}
+      <TradingStatus />
     </>
   );
 }

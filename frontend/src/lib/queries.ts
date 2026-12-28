@@ -70,6 +70,11 @@ export interface RiskSnapshot {
   haltReason: 'daily' | 'drawdown' | null;
   marketSession: string | null;
   dataStatus: 'available' | 'partial' | 'unavailable' | 'invalid' | 'stale';
+  /** The first day that the trading program was there to trade, and the account's value then. */
+  since: string | null;
+  startValue: number | null;
+  /** The account's value when the program last looked. */
+  lastValue: number | null;
 }
 
 export const quotesQuery = queryOptions({

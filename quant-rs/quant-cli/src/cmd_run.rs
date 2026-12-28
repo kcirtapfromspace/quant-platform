@@ -33,7 +33,9 @@ use risk::RiskLimits;
 use tracing::info;
 
 use quant_data::MarketDataStore;
-use quant_oms::{AlpacaBrokerAdapter, Broker, OrderManagementSystem, SqliteStateStore};
+use quant_oms::{
+    AlpacaBrokerAdapter, Broker, OrderManagementSystem, SqliteStateStore, PROGRAM_SINCE,
+};
 use quant_portfolio::{estimate_covariance, OptimizationMethod};
 use quant_risk::{DrawdownCircuitBreaker, ExposureLimits};
 use quant_signals::pipeline::{compute_symbol_alpha, SignalDecomposition, SignalFilter};
@@ -260,6 +262,7 @@ pub fn run_loop(args: RunLoopArgs) -> anyhow::Result<()> {
     let oms_store = SqliteStateStore::new(&args.oms_db)?;
     let _writer = lock_runner(&args.oms_db)?;
     let mut oms = OrderManagementSystem::new(Some(oms_store));
+    note_start(oms.state_store()?, Utc::now())?;
     let mut last_run = oms.state_store()?.last_rebalance_date()?;
     info!(
         "Run loop started: schedule={}:{:02} {}  oms_db={}  dd_threshold={:.1}%  daily_pnl_halt={:.1}%  mode={}",
@@ -566,6 +569,16 @@ fn do_rebalance(
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────────────
+
+/// Remember the first day in New York that this program was there to trade. From then on,
+/// quant-api can tell a day that it missed from one before its time.
+fn note_start(store: &SqliteStateStore, now: DateTime<Utc>) -> anyhow::Result<()> {
+    if store.load_metadata(PROGRAM_SINCE)?.is_none() {
+        let today = now.with_timezone(&New_York).date_naive();
+        store.save_metadata(PROGRAM_SINCE, &today.to_string())?;
+    }
+    Ok(())
+}
 
 /// Protect the entire read/reconcile/plan/write sequence across processes.
 /// Lock a separate file to avoid interacting with SQLite's own database locks.

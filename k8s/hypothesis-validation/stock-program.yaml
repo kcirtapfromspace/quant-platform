@@ -1,0 +1,118 @@
+# stock-program: trades eight stocks in the paper account at Alpaca, with play money. After the
+# close of each trading day it decides with that day's prices, and its orders wait for the next open.
+#
+# It refuses to trade when the account holds anything that it did not buy, when an order is still
+# open, or when prices are missing, and tries again every minute. Read its log:
+#   kubectl -n hypothesis-validation logs deploy/stock-program
+#
+# It stops at 8% below the account's highest value, and for the day after a loss of 3%.
+#
+# After a person has closed one of its positions, its books no longer match the account. To start
+# again: close all positions, wait until no order is open, scale this to 0, rename the folder
+# /data/stock-program, and scale it back to 1.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stock-program
+  namespace: hypothesis-validation
+  labels:
+    app: stock-program
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: stock-program
+  # Never two at once. A lock next to the ledger makes sure of it too.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: stock-program
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      # Only one node at a time can mount the volume, and quant-api has it.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: quant-api
+      volumes:
+        - name: market-data
+          persistentVolumeClaim:
+            claimName: market-data
+      initContainers:
+        - name: folder
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
+          imagePullPolicy: Always
+          command: [mkdir, -p, /data/stock-program]
+          volumeMounts:
+            - name: market-data
+              mountPath: /data
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources: &small
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      containers:
+        - name: stock-program
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
+          imagePullPolicy: Always
+          command:
+            - /usr/local/bin/quant
+            - run
+            - loop
+            - --db
+            - /data/quant.duckdb
+            - --oms-db
+            - /data/stock-program/ledger.db
+            - --metrics-file
+            - /data/stock-program/metrics.prom
+            - --state-file
+            - /data/stock-program/run_e_state.json
+            # It never puts more than this into stocks.
+            - --cash
+            - "100000"
+            # The price import starts at 16:30. Until it is done, the program waits.
+            - --schedule
+            - "16:35"
+          env:
+            - name: QUANT_SCHEDULE_TZ
+              value: America/New_York
+            - name: QUANT_DD_CIRCUIT_BREAKER
+              value: "0.08"
+            - name: QUANT_DAILY_PNL_HALT
+              value: "-0.03"
+            - name: ALPACA_PAPER
+              value: "true"
+            - name: ALPACA_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: alpaca-credentials
+                  key: api_key
+            - name: ALPACA_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: alpaca-credentials
+                  key: secret_key
+          volumeMounts:
+            - name: market-data
+              mountPath: /data
+          securityContext: *locked
+          resources: *small

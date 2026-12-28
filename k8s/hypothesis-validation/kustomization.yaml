@@ -8,6 +8,7 @@ resources:
   - nginx-frontend-cm.yaml
   - parameter-sweep-cronjob.yaml
   - paper-trading.yaml
+  - stock-program.yaml
   - price-import-cronjob.yaml
   - deployment-quant-api.yaml
   - deployment-quant-frontend.yaml

@@ -12,6 +12,7 @@ use std::{
 
 use axum::{extract::State, http::header, response::IntoResponse, routing::get, Router};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
+use quant_oms::{SqliteStateStore, PROGRAM_SINCE};
 use serde::Serialize;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -172,6 +173,16 @@ struct Known {
     /// Trading days that should be in the store by now, and are not.
     missing_days: Option<usize>,
     days_checked_at: Option<i64>,
+    program: Option<Program>,
+}
+
+/// How the program that trades stocks is doing, from its own books.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Program {
+    /// There are prices of a day that it has not decided with.
+    behind: bool,
+    /// It reached a loss limit and places no orders.
+    halted: bool,
 }
 
 impl Live {
@@ -379,7 +390,20 @@ async fn refresh_daily(state: &AppState, alpaca: &Alpaca) -> anyhow::Result<()> 
     })
     .await??;
     let newest = stored.iter().map(|quote| quote.bar.date).max();
-    state.live.write().symbols = stored.into_iter().map(|quote| quote.bar.symbol).collect();
+    let ledger = state.oms_db_path.clone();
+    let program = tokio::task::spawn_blocking(move || match ledger {
+        Some(path) => program(&path, newest).unwrap_or_else(|error| {
+            warn!("cannot read the books of the stock program: {error:#}");
+            None
+        }),
+        None => None,
+    })
+    .await?;
+    {
+        let mut known = state.live.write();
+        known.symbols = stored.into_iter().map(|quote| quote.bar.symbol).collect();
+        known.program = program;
+    }
 
     let (clock, history) = tokio::try_join!(alpaca.clock(), alpaca.history())?;
     state.live.write().closes = closes(&history);
@@ -397,6 +421,26 @@ async fn refresh_daily(state: &AppState, alpaca: &Alpaca) -> anyhow::Result<()> 
     known.missing_days = missing;
     known.days_checked_at = Some(Utc::now().timestamp_millis());
     Ok(())
+}
+
+/// None when no program has started with these books.
+fn program(ledger: &str, newest: Option<NaiveDate>) -> anyhow::Result<Option<Program>> {
+    let store = SqliteStateStore::open_read_only(ledger)?;
+    let day = |key: &str| -> anyhow::Result<Option<NaiveDate>> {
+        Ok(store
+            .load_metadata(key)?
+            .map(|day| day.parse())
+            .transpose()?)
+    };
+    let Some(since) = day(PROGRAM_SINCE)? else {
+        return Ok(None);
+    };
+    let last = day("last_rebalance_at")?;
+    let halt = store.load_metadata("risk_halted")?;
+    Ok(Some(Program {
+        behind: newest.is_some_and(|newest| newest >= since && last.is_none_or(|l| l < newest)),
+        halted: halt.is_some_and(|halt| halt != "none"),
+    }))
 }
 
 // ── Understanding the answers ─────────────────────────────────────────────────
@@ -608,6 +652,17 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
         "Finished trading days that the price store lacks.",
         &[("", known.missing_days.map(|days| days as f64))],
     );
+    let program = known.program;
+    gauge(
+        "quant_stock_program_behind",
+        "Whether there are prices of a day that the stock program has not decided with.",
+        &[("", program.map(|program| flag(program.behind)))],
+    );
+    gauge(
+        "quant_stock_program_halted",
+        "Whether the stock program reached a loss limit and places no orders.",
+        &[("", program.map(|program| flag(program.halted)))],
+    );
     let market = known.account.market.as_ref();
     gauge(
         "quant_market_open",
@@ -725,6 +780,31 @@ mod tests {
 
     fn date(text: &str) -> NaiveDate {
         text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_stock_program_is_behind_only_on_days_that_it_was_there_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ledger.db");
+        let ledger = path.to_str().unwrap();
+        assert!(program(ledger, None).is_err());
+        let store = SqliteStateStore::new(ledger).unwrap();
+        let newest = |day| program(ledger, Some(date(day))).unwrap();
+        assert_eq!(newest("2026-12-28"), None);
+
+        store.save_metadata(PROGRAM_SINCE, "2026-12-27").unwrap();
+        let state = |behind, halted| Some(Program { behind, halted });
+        assert_eq!(program(ledger, None).unwrap(), state(false, false));
+        assert_eq!(newest("2026-12-24"), state(false, false));
+        assert_eq!(newest("2026-12-28"), state(true, false));
+        store
+            .save_metadata("last_rebalance_at", "2026-12-28")
+            .unwrap();
+        store.save_metadata("risk_halted", "none").unwrap();
+        assert_eq!(newest("2026-12-28"), state(false, false));
+        assert_eq!(newest("2026-12-29"), state(true, false));
+        store.save_metadata("risk_halted", "drawdown").unwrap();
+        assert_eq!(newest("2026-12-29"), state(true, true));
     }
 
     fn snapshot(change: impl FnOnce(&mut Value)) -> Option<LivePrice> {

@@ -32,7 +32,7 @@ spec:
         fsGroup: 999
         runAsUser: 999
         runAsGroup: 999
-      # market-data PVC is RWO and is shared with quant-server/run-e, so keep
+      # market-data PVC is RWO and is shared with stock-program, so keep
       # this pod co-located on the same node to avoid multi-attach failures.
       nodeSelector:
         kubernetes.io/hostname: talos-lwn-dba
@@ -55,9 +55,9 @@ spec:
             - name: QUANT_DB_PATH
               value: /data/quant.duckdb
             - name: OMS_DB_PATH
-              value: /data/quant_oms.db
+              value: /data/stock-program/ledger.db
             - name: METRICS_PATH
-              value: /data/metrics.prom
+              value: /data/stock-program/metrics.prom
             - name: BACKTEST_RESULTS_DIR
               value: /backtest/results
             - name: QUANT_API_KEY

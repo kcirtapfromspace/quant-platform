@@ -78,6 +78,11 @@ pub struct RiskSnapshotView {
     pub market_session: Option<NaiveDate>,
     pub data_status: &'static str,
     pub source: &'static str,
+    /// The first day that the daily program was there to trade, and the account's value then.
+    pub since: Option<NaiveDate>,
+    pub start_value: Option<f64>,
+    /// The account's value when the program last looked.
+    pub last_value: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -231,6 +236,9 @@ fn snapshot(book: Option<&Book>, prom: &str, now: DateTime<Utc>) -> RiskSnapshot
         } else {
             "metrics"
         },
+        since: book.and_then(|b| b.since),
+        start_value: number(meta, "risk_initial_nav").filter(|v| *v > 0.0),
+        last_value: last,
     }
 }
 

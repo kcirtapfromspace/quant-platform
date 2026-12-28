@@ -11,7 +11,12 @@ export function TradingStatus() {
   const { data, isPending, isError } = useQuery(riskSnapshotQuery);
   if (isPending) return <p className="muted">Checking automatic orders…</p>;
   if (!isError && data.dataStatus === 'unavailable' && data.circuitBreakerArmed === null) {
-    return <p className="muted">Automatic orders: nothing reported yet.</p>;
+    return (
+      <p className="muted">
+        Automatic orders:{' '}
+        {data.since ? 'on, the first decision is still to come.' : 'nothing reported yet.'}
+      </p>
+    );
   }
   const halted = data?.circuitBreakerArmed === true;
   const current = !isError && data?.dataStatus === 'available' && !!data.marketSession;

@@ -20,5 +20,5 @@ pub use alpaca::{buy_limit_price, AlpacaBrokerAdapter};
 pub use broker::{AccountInfo, Broker, BrokerError, BrokerOrder, BrokerPosition};
 pub use error::{OmsError, OmsResult};
 pub use models::{Fill, Order, OrderSide, OrderStatus, OrderType, Position, TimeInForce};
-pub use store::SqliteStateStore;
+pub use store::{SqliteStateStore, PROGRAM_SINCE};
 pub use system::OrderManagementSystem;

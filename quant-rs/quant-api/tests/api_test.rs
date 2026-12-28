@@ -475,6 +475,14 @@ async fn risk_and_portfolio_use_the_same_nav_and_persisted_halt() {
     assert_eq!(c["var95"], Value::Null);
     assert_eq!(c["var99"], Value::Null);
     assert_eq!(c["positionLimitUtilization"][0]["utilization"], 4.5775);
+    assert_eq!(c["since"], Value::Null);
+    assert_eq!(c["startValue"], Value::Null);
+    store.save_metadata("risk_initial_nav", "9800").unwrap();
+    store.save_metadata("program_since", "2026-03-30").unwrap();
+    let (_, started) = get("/api/v1/risk/snapshot").await;
+    assert_eq!(started["since"], "2026-03-30");
+    assert_eq!(started["startValue"], 9800.0);
+    assert_eq!(started["lastValue"], 10000.0);
     store.save_metadata("risk_halted", "none").unwrap();
     let (_, bad) = get("/api/v1/risk/snapshot").await;
     assert_eq!(bad["circuitBreakerArmed"], Value::Null);

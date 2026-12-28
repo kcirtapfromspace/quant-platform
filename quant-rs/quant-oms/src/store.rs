@@ -18,6 +18,9 @@ use crate::broker::valid_broker_id;
 use crate::error::{OmsError, OmsResult};
 use crate::models::{Fill, Order, OrderSide, OrderStatus, OrderType, Position, TimeInForce};
 
+/// Metadata key: the first day in New York that the daily program was there to trade.
+pub const PROGRAM_SINCE: &str = "program_since";
+
 const SCHEMA_SQL: &str = "
 PRAGMA journal_mode = WAL;
 

@@ -130,6 +130,9 @@ const SNAPSHOT: RiskSnapshot = {
   haltReason: null,
   marketSession: '2026-03-27',
   dataStatus: 'available',
+  since: null,
+  startValue: null,
+  lastValue: null,
 };
 
 const OPEN_MARKET = { ...ACCOUNT, market: { ...ACCOUNT.market!, open: true } };
@@ -930,6 +933,33 @@ test.describe('strategies', () => {
     await expect(stocks.locator('tbody tr')).toHaveText(['NVDA50%50%', 'AAPL30%0%', 'KO0%20%']);
     await stocks.getByRole('link', { name: 'KO' }).click();
     await expect(headline(page)).toHaveText('KO');
+  });
+
+  test('shows what the program made of the paper account', async ({ page }) => {
+    const started = { ...SNAPSHOT, since: '2026-03-20', startValue: 100_000, lastValue: 101_250.5 };
+    const waiting = {
+      ...SNAPSHOT,
+      circuitBreakerArmed: null,
+      marketSession: null,
+      dataStatus: 'unavailable',
+      since: '2026-03-30',
+    };
+    await open(page, '/strategies/program', { answers: { '/risk/snapshot': started } });
+    await expect(page.getByText('on its own in the paper account at Alpaca')).toContainText(
+      'since 20 Mar 2026',
+    );
+    await expect(page.locator('.facts')).toHaveText(
+      'Paper account on 27 Mar 2026$101,250.50Since the start with $100,000.00+$1,250.50',
+    );
+    await expect(page.getByText('No halt recorded')).toBeVisible();
+    await table(page).getByRole('link', { name: 'Trend' }).click();
+    await expect(page.getByText('The rule of Trend.')).toBeVisible();
+    await expect(page.locator('.facts')).toHaveCount(0);
+
+    await page.route('**/api/v1/risk/snapshot', (route) => route.fulfill({ json: waiting }));
+    await page.goto('/strategies/program');
+    await expect(page.getByText('It has not decided yet.')).toBeVisible();
+    await expect(page.getByText('on, the first decision is still to come.')).toBeVisible();
   });
 
   test('says when one has no results, or does not exist', async ({ page }) => {

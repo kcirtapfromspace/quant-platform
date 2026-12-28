@@ -344,6 +344,18 @@ fn projected_limits_apply_to_existing_holdings_and_sells_are_bounded() {
 }
 
 #[test]
+fn the_first_start_is_remembered_as_a_day_in_new_york() {
+    let store = SqliteStateStore::new(":memory:").unwrap();
+    // Already Tuesday in UTC.
+    let first = Utc.with_ymd_and_hms(2026, 3, 31, 2, 0, 0).unwrap();
+    note_start(&store, first).unwrap();
+    note_start(&store, first + chrono::Duration::days(9)).unwrap();
+    let since = store.load_metadata(PROGRAM_SINCE).unwrap();
+    assert_eq!(since.as_deref(), Some("2026-03-30"));
+    assert!(store.load_risk_metadata().unwrap().is_empty());
+}
+
+#[test]
 fn scheduling_and_credentials_are_explicit() {
     let before = Utc.with_ymd_and_hms(2026, 3, 30, 16, 5, 0).unwrap();
     let close = Utc.with_ymd_and_hms(2026, 3, 30, 20, 5, 0).unwrap();

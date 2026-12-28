@@ -1,5 +1,6 @@
 use axum::{extract::State, Json};
-use quant_oms::{Position, SqliteStateStore};
+use chrono::NaiveDate;
+use quant_oms::{Position, SqliteStateStore, PROGRAM_SINCE};
 use serde::Serialize;
 use std::{collections::HashMap, sync::Arc};
 
@@ -48,6 +49,8 @@ pub(super) struct Book {
     pub cash: Option<f64>,
     pub nav: Option<f64>,
     pub risk: HashMap<String, String>,
+    /// The first day that the daily program was there to trade.
+    pub since: Option<NaiveDate>,
 }
 
 /// Missing cash on pre-migration books is unknown. Never report equity-only
@@ -87,6 +90,9 @@ pub(super) fn load_book(path: Option<&str>) -> ApiResult<Book> {
         cash,
         nav,
         risk: snapshot.risk,
+        since: store
+            .load_metadata(PROGRAM_SINCE)?
+            .and_then(|day| day.parse().ok()),
     })
 }
 
