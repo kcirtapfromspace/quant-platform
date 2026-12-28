@@ -16,11 +16,12 @@ jobs = ["rust", "web"]
 labels = ["quant-ci"]
 timeout = 2700
 
-# After landing, on our deploy runner only: push the images to the cluster's registry, and
-# copy main to github.com/kcirtapfromspace/quant-platform, which is a read-only mirror.
+# After landing, on our deploy runner only: push the images to the cluster's registry, the one of
+# the wallet's program from a machine of its own, and copy main to
+# github.com/kcirtapfromspace/quant-platform, which is a read-only mirror.
 [deploy]
 workflow = ".nerudo/workflows/deploy.yml"
-jobs = ["images", "mirror"]
+jobs = ["images", "wallet", "mirror"]
 timeout = 3600
 
 [[approvers]]

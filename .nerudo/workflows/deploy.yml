@@ -55,6 +55,7 @@ jobs:
 
       # The only step that sees the password. It runs nothing from the repository. The
       # registry is the cluster's own: nodes pull these images as mirror.registry:5000/...
+      # The names are fixed, so a build cannot add an image, such as one for the wallet.
       - name: Push the images
         env:
           REGISTRY: registry.tail16ecc2.ts.net
@@ -63,9 +64,9 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d)
           export DOCKER_CONFIG
           printf '%s' "$REGISTRY_PASSWORD" | crane auth login "$REGISTRY" -u quant-push --password-stdin
-          for dir in /workspace/.cache/oci/*/; do
-            image="$REGISTRY/kcirtapfromspace/quant-platform/$(basename "$dir")"
-            crane push "$dir" "$image:sha-${GITHUB_SHA:0:7}"
+          for name in quant-rs quant-api quant-frontend quant-dashboard; do
+            image="$REGISTRY/kcirtapfromspace/quant-platform/$name"
+            crane push "/workspace/.cache/oci/$name" "$image:sha-${GITHUB_SHA:0:7}"
             crane tag "$image:sha-${GITHUB_SHA:0:7}" main
             crane tag "$image:sha-${GITHUB_SHA:0:7}" latest
           done
@@ -107,9 +108,9 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d)
           export DOCKER_CONFIG
           printf '%s' "$REGISTRY_PASSWORD" | crane auth login "$REGISTRY" -u quant-push --password-stdin
-          for dir in /workspace/.cache/oci/*/; do
-            image="$REGISTRY/kcirtapfromspace/quant-platform/$(basename "$dir")"
-            crane push "$dir" "$image:sha-${GITHUB_SHA:0:7}"
+          for name in quant-wallet; do
+            image="$REGISTRY/kcirtapfromspace/quant-platform/$name"
+            crane push "/workspace/.cache/oci/$name" "$image:sha-${GITHUB_SHA:0:7}"
             crane tag "$image:sha-${GITHUB_SHA:0:7}" main
             crane tag "$image:sha-${GITHUB_SHA:0:7}" latest
           done
