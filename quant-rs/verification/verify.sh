@@ -15,7 +15,7 @@ PY
 )
 export TLA2TOOLS_JAR
 cd "$(dirname "$0")/.."
-output="${CARGO_TARGET_DIR:-target}/verification"
+output="${QUANT_ASSURANCE_ROOT:-${CARGO_TARGET_DIR:-target}/verification}"
 mkdir -p "$output"
 run=$(mktemp -d "$output/assurance.XXXXXXXX")
 echo "Fresh assurance directory $run"
@@ -31,6 +31,7 @@ cargo fmt --manifest-path "$sdk" -- --check
 cargo clippy --manifest-path "$sdk" --locked --all-targets -- -D warnings
 cargo test --manifest-path "$sdk" --locked
 python3 -B verification/antithesis/check.py --report "$run/antithesis.json"
+python3 -B verification/antithesis/audit.py "$run/antithesis.json" --self-test
 # Keep the verification compiler and its forced rebuilds in a separate tree.
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/proofs" bash verification/prove.sh "$run/kani"
 node verification/sources.mjs | cmp - "$run/sources.sha256"

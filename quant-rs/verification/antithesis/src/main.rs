@@ -35,9 +35,9 @@ fn passed_once(stdout: &str) -> bool {
         && results.next().is_none()
 }
 
-// The schedule can reorder cases. Totals alone could hide a duplicate scenario
-// or a submission moved from a recovered order to a still unresolved one.
-fn witness<'a>(stdout: &'a str, seed: &str) -> Option<&'a str> {
+// Compare observed case order, rejected reports and persisted outcomes with
+// the requested schedule. Counting cases alone cannot detect a stuck selector.
+fn witness(stdout: &str, seed: u64) -> Option<(&str, Vec<&str>)> {
     let mut cases: Vec<_> = stdout
         .lines()
         .filter(|s| s.starts_with("QUANT_FAULT_CASE") || s.starts_with("QUANT_FAULT_OK"))
@@ -46,13 +46,24 @@ fn witness<'a>(stdout: &'a str, seed: &str) -> Option<&'a str> {
     if marker != format!("QUANT_FAULT_OK seed={seed} cases=3 crashes=4 posts=6") {
         return None;
     }
-    cases.sort_unstable();
-    let expected = [
+    let mut faults = ["identity", "open", "position", "limit", "partial"];
+    faults.rotate_left(((seed >> 8) % 5) as usize);
+    let rejected = faults.join(",");
+    let observations = 2 + ((seed >> 16) & 3);
+    let first = 1 + (seed & 1);
+    let second = 1 + ((seed >> 1) & 1);
+    let status = if seed >> 63 == 0 {
+        "Cancelled"
+    } else {
+        "Expired"
+    };
+    let mut expected = [
         format!("QUANT_FAULT_CASE seed={seed} accepted=0 crashes=1 posts=0"),
-        format!("QUANT_FAULT_CASE seed={seed} accepted=1 crashes=1 posts=3"),
-        format!("QUANT_FAULT_CASE seed={seed} accepted=2 crashes=2 posts=3"),
+        format!("QUANT_FAULT_CASE seed={seed} accepted=1 crashes=1 posts=3 filled={first} status={status} rejected={rejected} observations={observations}"),
+        format!("QUANT_FAULT_CASE seed={seed} accepted=2 crashes=2 posts=3 filled={second} status=Cancelled rejected={rejected} observations={observations}"),
     ];
-    (cases == expected).then_some(marker)
+    expected.rotate_left(((seed >> 2) % 3) as usize);
+    (cases == expected).then_some((marker, cases))
 }
 
 fn main() -> Result<(), String> {
@@ -78,7 +89,8 @@ fn main() -> Result<(), String> {
         ready();
     }
     // One input directly selects a schedule and quantities, never a PRNG stream.
-    let seed = replay.unwrap_or_else(random::get_random).to_string();
+    let sample = replay.unwrap_or_else(random::get_random);
+    let seed = sample.to_string();
     lifecycle::send_event("quant_fault_input", &json!({ "seed": seed }));
     let output = Command::new(binary)
         .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
@@ -91,12 +103,13 @@ fn main() -> Result<(), String> {
         .map(|o| String::from_utf8_lossy(&o.stdout))
         .unwrap_or_default();
     let passed = output.as_ref().is_ok_and(|o| o.status.success()) && passed_once(&stdout);
-    let marker = witness(&stdout, &seed);
+    let (marker, profile) = witness(&stdout, sample).unzip();
     let details = json!({
         "seed": seed,
         "exit_code": output.as_ref().ok().and_then(|o| o.status.code()),
         "passed_once": passed,
         "witness": marker,
+        "profile": profile,
     });
     assert_always!(passed, "Exactly one offline recovery test passes", &details);
     assert_always!(
@@ -125,28 +138,41 @@ mod tests {
     fn require_one_named_success_and_its_exact_witness() {
         let stdout = format!(
             "running 1 test\ntest {TEST} ... \n\
-             QUANT_FAULT_CASE seed=42 accepted=2 crashes=2 posts=3\n\
+             QUANT_FAULT_CASE seed=42 accepted=1 crashes=1 posts=3 filled=1 status=Cancelled rejected=identity,open,position,limit,partial observations=2\n\
+             QUANT_FAULT_CASE seed=42 accepted=2 crashes=2 posts=3 filled=2 status=Cancelled rejected=identity,open,position,limit,partial observations=2\n\
              QUANT_FAULT_CASE seed=42 accepted=0 crashes=1 posts=0\n\
-             QUANT_FAULT_CASE seed=42 accepted=1 crashes=1 posts=3\n\
              {MARKER}\nok\n\n\
              test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out"
         );
         assert!(passed_once(&stdout));
-        assert_eq!(witness(&stdout, "42"), Some(MARKER));
+        let (marker, cases) = witness(&stdout, 42).unwrap();
+        assert_eq!(marker, MARKER);
+        assert_eq!(cases.len(), 3);
+        let mut reordered = cases.clone();
+        reordered.rotate_left(1);
+        assert!(witness(
+            &stdout.replace(&cases.join("\n"), &reordered.join("\n")),
+            42
+        )
+        .is_none());
         assert!(!passed_once(&stdout.replace(TEST, "another_test")));
         assert!(!passed_once(&stdout.replace("1 passed", "0 passed")));
         assert!(!passed_once(&stdout.repeat(2)));
-        assert!(witness(&stdout, "43").is_none());
-        assert!(witness(MARKER, "42").is_none());
-        assert!(witness(&stdout.repeat(2), "42").is_none());
+        assert!(witness(&stdout, 43).is_none());
+        assert!(witness(MARKER, 42).is_none());
+        assert!(witness(&stdout.repeat(2), 42).is_none());
         for (old, new) in [
             ("accepted=0", "accepted=1"),
             ("posts=0", "posts=1"),
             ("cases=3", "cases=2"),
             ("crashes=4", "crashes=3"),
             ("posts=6", "posts=7"),
+            ("filled=1", "filled=2"),
+            ("status=Cancelled", "status=Expired"),
+            ("identity,open", "open,identity"),
+            ("observations=2", "observations=3"),
         ] {
-            assert!(witness(&stdout.replace(old, new), "42").is_none());
+            assert!(witness(&stdout.replace(old, new), 42).is_none());
         }
     }
 }

@@ -29,7 +29,9 @@ The [driver](verify.sh) checks the [published TLC jar digest](https://api.github
 
 ### Activating the gate
 
-The [Rust CI job](../../.nerudo/workflows/ci.yml) in this checkout calls the complete driver after the workspace tests. It runs from source in a fresh VM and requires no Antithesis account or broker credentials. It cannot use a prior JSON report in place of a new proof. The full 480-setting campaign and x86-64 container smoke checks are separate release checks.
+The [Rust CI job](../../.nerudo/workflows/ci.yml) in this checkout runs the complete driver after the workspace tests. It runs from source in a fresh VM and requires no Antithesis account or broker credentials. A [separate check in the sealed CI directory](../../.nerudo/ci/verify.py) creates a new output directory, checks the source manifest and requires evidence from each stage. An early successful exit without the reports fails this job. Reproduce that job step from `quant-rs` with `python3 -I ../.nerudo/ci/verify.py`. The full 480-setting campaign and x86-64 container smoke checks are separate release checks.
+
+Only the Kani invocation uses `CARGO_PROFILE_DEV_OPT_LEVEL=0`. In a Linux ARM64 comparison at level 1, three harnesses with 12 distinct cover sites generated 18 cover entries. The six extra copies occurred on paths where the conditions could not hold. Level 0 gave one reachable check for each site. Both builds kept all safety assertions enabled. These are source-level checks. The optimized production executable remains outside this guarantee.
 
 Before enabling this workflow, a runner owner builds the [checks image](../../.nerudo/ci/Dockerfile) on the runner Mac and pins its new digest to the `quant-ci` runner. Leave the deploy runner on its bookworm target. The arm64 checks image carries the [Kani Linux bundle](https://github.com/model-checking/kani/releases/tag/kani-0.69.0), verifier toolchains and TLC jar. A private loader and libraries serve only the Verus launcher and Z3. The workflow and image definition are [sealed](../../nerudo.toml), so landing their changes requires a maintainer passkey. A local pass establishes no remote CI status.
 

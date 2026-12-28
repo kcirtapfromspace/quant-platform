@@ -276,7 +276,7 @@ fn early_execution(id: &str) -> quant_oms::Fill {
     }
 }
 
-fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
+fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize, String) {
     fs::create_dir(dir).unwrap();
     fs::File::create(dir.join(JOURNAL)).unwrap();
     let cut = if accepted == 0 {
@@ -298,7 +298,7 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
         assert_unsettled(&paper, accepted);
     }
     if accepted == 0 {
-        return (crashes, journal(dir).len());
+        return (crashes, journal(dir).len(), String::new());
     }
 
     terminal(&mut paper, seed);
@@ -317,6 +317,7 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
     // In the two-POST case the pending ID tries to steal the first broker ID.
     let mut faults = ["identity", "open", "position", "limit", "partial"];
     faults.rotate_left(((seed >> 8) % 5) as usize);
+    let mut rejected = Vec::new();
     for fault in faults {
         let report = paper.reports.get_mut(&last).unwrap();
         match fault {
@@ -330,6 +331,7 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
         }
         assert!(cycle(&paper, next).is_err(), "accepted {fault}");
         assert_unsettled(&paper, accepted);
+        rejected.push(fault);
         paper.open = false;
         paper.held[accepted - 1] = valid.filled_quantity;
         paper.reports.insert(last.clone(), valid.clone());
@@ -342,6 +344,10 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
 
     // A good snapshot settles exactly once. The original session is claimed,
     // even though the final acknowledgement never made it back to the OMS.
+    // Record what was read back from SQLite and how often it was checked,
+    // independently of the seed used to request this schedule.
+    let mut observations = 0;
+    let mut terminal = None;
     for _ in 0..2 + ((seed >> 16) & 3) {
         let err = cycle(&paper, first()).unwrap_err();
         assert!(
@@ -357,6 +363,8 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
         assert_eq!(settled.status, valid.status);
         assert_eq!(settled.filled_quantity, valid.filled_quantity);
         assert_eq!(settled.broker_order_id.as_ref(), Some(&valid.id));
+        observations += 1;
+        terminal = Some((settled.filled_quantity, settled.status));
     }
     paper.reports.clear();
     assert_eq!(cycle(&paper, next).unwrap(), (3 - accepted, 0));
@@ -379,7 +387,12 @@ fn scenario(dir: &Path, accepted: usize, seed: u64) -> (usize, usize) {
         assert_book(&paper, early.as_ref());
         paper.reports.clear();
     }
-    (crashes, journal(dir).len())
+    let (filled, status) = terminal.expect("no terminal observation");
+    let profile = format!(
+        " filled={filled} status={status:?} rejected={} observations={observations}",
+        rejected.join(",")
+    );
+    (crashes, journal(dir).len(), profile)
 }
 
 #[test]
@@ -454,9 +467,10 @@ pub(super) fn run() {
     schedule.rotate_left(((seed >> 2) % 3) as usize);
     let (mut cases, mut crashes, mut posts) = (0, 0, 0);
     for accepted in schedule {
-        let (killed, submitted) = scenario(&root.path().join(accepted.to_string()), accepted, seed);
+        let (killed, submitted, profile) =
+            scenario(&root.path().join(accepted.to_string()), accepted, seed);
         println!(
-            "QUANT_FAULT_CASE seed={seed} accepted={accepted} crashes={killed} posts={submitted}"
+            "QUANT_FAULT_CASE seed={seed} accepted={accepted} crashes={killed} posts={submitted}{profile}"
         );
         cases += 1;
         crashes += killed;

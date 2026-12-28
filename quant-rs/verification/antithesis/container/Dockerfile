@@ -9,8 +9,13 @@ WORKDIR /build
 ENV CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_INCREMENTAL=0 \
     CARGO_TARGET_DIR=/build/target CARGO_BUILD_JOBS=6
 COPY . .
+# Cargo compares local source mtimes with the cached build. Checkouts may
+# restore older timestamps, so refresh project crates inside this build
+# step while retaining the expensive bundled DuckDB and other dependencies.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/build/target \
+    --mount=type=cache,target=/build/target,sharing=locked \
+    find quant-* verification/antithesis/src -type f -name '*.rs' -exec touch {} + && \
     python3 -B verification/antithesis/build.py /out && \
     nm /out/quant-test | grep -E ' T antithesis_load_libvoidstar$' && \
     readelf -SW /out/quant-test | grep '__sancov_guards' && \

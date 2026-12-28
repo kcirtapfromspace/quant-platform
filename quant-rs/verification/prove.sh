@@ -20,7 +20,10 @@ else
 fi
 echo "Fresh verification report will be written to $run/kani.json"
 node verification/sources.mjs > "$run/sources.sha256"
-cargo kani --force-build -p quant-risk -p quant-backtest -p quant-portfolio -p quant-signals \
+# At opt-level 1 the compiler duplicates some cover sites on incompatible
+# paths. Keep one check per source site and require every one to be reachable.
+CARGO_PROFILE_DEV_OPT_LEVEL=0 cargo kani --force-build \
+    -p quant-risk -p quant-backtest -p quant-portfolio -p quant-signals \
     -j "${KANI_JOBS:-2}" --output-format terse -Z export-json --export-json "$run/kani.json"
 node verification/check-kani.mjs "$run/kani.json"
 node verification/test-report.mjs "$run/kani.json"

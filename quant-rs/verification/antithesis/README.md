@@ -12,7 +12,9 @@ From `quant-rs`, use the workspace Rust toolchain and Python 3.10 or later. The 
 cargo test --manifest-path verification/antithesis/Cargo.toml --locked
 python3 -B verification/antithesis/check.py
 python3 -B verification/antithesis/check.py --seed 18446744073709551615
-python3 -B verification/antithesis/check.py --all --jobs 3 --report "$(mktemp -d)/campaign.json"
+report="$(mktemp -d)/campaign.json"
+python3 -B verification/antithesis/check.py --all --jobs 3 --report "$report"
+python3 -B verification/antithesis/audit.py --all --self-test "$report"
 ```
 
 Each run starts three scenarios in a seed-dependent order. The parent waits for a specific execution boundary, confirms that a second writer cannot take the lock, kills the child with SIGKILL on Unix and reopens the ledger. A restart must be able to take the lock again. The witness includes all three individual outcomes before the total.
@@ -39,3 +41,9 @@ The first command uses Buildx and Compose v2. Docker downloads pinned base image
 The [container build](container/Dockerfile) enables the optional Linux x86-64 instrumentation shim only for the test binary, with [LLVM coverage flags](container/coverage.toml). It requires the loader symbol, guard and PC sections, and a GNU build ID. The runtime image contains the controller, test executable and template, with no source checkout or ledger. The configuration image contains only the Compose manifest. The controller emits one setup event at startup. Each invocation obtains its input after setup so hosted exploration can choose a different schedule.
 
 These are offline checks. A hosted evaluation requires an approved Antithesis tenant, registry upload and compute budget. No command above uploads an image or launches a hosted run. Local validation cannot establish hosted coverage, platform fault injection or deterministic hypervisor replay. See the vendor's [Compose guide](https://antithesis.com/docs/setup/docker_compose/) and [instrumentation guide](https://antithesis.com/docs/reference/sdk/rust/instrumentation/).
+
+## Inspect saved events
+
+The campaign runs from private copies of the two executables and checks their digests before and after the run. Each successful SDK assertion records the actual case order, the quantity and status read back from SQLite for each interrupted submission, the rejected reports in order, and the number of terminal observations. The controller and Python checker both compare this evidence to the requested settings. The count of distinct observed profiles excludes seed labels, the SDK sample and its replay.
+
+The [offline auditor](audit.py) checks the recorded assertions and replay without executing a trade or rebuilding the project. Omit `--all` for a short campaign. Its ten negative controls exercise changed observations, dropped and duplicated evidence, incorrect settings and divergent replay. A saved report cannot establish the provenance of its own inputs or executables.
