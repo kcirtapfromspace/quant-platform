@@ -256,11 +256,12 @@ pub struct Gmx {
 
 impl Gmx {
     pub fn new(api: Option<String>, rpc: Option<String>) -> Result<Self> {
-        Ok(Self {
-            http: Client::builder().timeout(Duration::from_secs(10)).build()?,
-            api: api.unwrap_or_else(|| API.into()),
-            rpc: rpc.unwrap_or_else(|| RPC.into()),
-        })
+        let api = api.unwrap_or_else(|| API.into());
+        let rpc = rpc.unwrap_or_else(|| RPC.into());
+        let http = quant_crypto_egress::client(&[&api, &rpc])?
+            .timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self { http, api, rpc })
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

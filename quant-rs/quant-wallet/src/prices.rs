@@ -32,7 +32,7 @@ struct Ticker {
 
 impl Coinbase {
     pub fn new(address: String) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = quant_crypto_egress::client(&[&address])?
             .timeout(Duration::from_secs(20))
             // Coinbase refuses requests without a name.
             .user_agent("price-history")

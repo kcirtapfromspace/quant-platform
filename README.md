@@ -174,6 +174,14 @@ sight of later prices.
 Set `since` to the day on which you write it, and do not change the rule afterwards. Its results
 before that day are hindsight. A better rule is a new strategy.
 
+### Crypto network access
+
+The API and wallet use the [crypto gateway](crypto-egress/) for GMX,
+Arbitrum and Coinbase. It verifies a Swiss Mullvad exit before opening
+a tunnel. An outage pauses public crypto requests. Check gateway
+readiness before investigating missing prices or restarting a trader.
+The wallet's live switch remains separate.
+
 ### Strategies for crypto
 
 The rules for BTC and ETH are in `quant-rs/quant-strategy/src/coins.rs`. Each one has an account of

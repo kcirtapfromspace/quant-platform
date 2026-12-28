@@ -2327,6 +2327,7 @@ dependencies = [
  "clap",
  "futures-util",
  "http-body-util",
+ "quant-crypto-egress",
  "quant-data",
  "quant-features",
  "quant-oms",
@@ -2391,6 +2392,14 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "quant-crypto-egress"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "tokio",
 ]
 
 [[package]]
@@ -2483,6 +2492,7 @@ dependencies = [
  "chrono",
  "clap",
  "k256",
+ "quant-crypto-egress",
  "quant-strategy",
  "reqwest",
  "rusqlite",

@@ -283,7 +283,7 @@ impl Receipt {
 
 impl Node {
     pub fn new(url: String) -> Result<Self> {
-        let http = reqwest::Client::builder()
+        let http = quant_crypto_egress::client(&[&url])?
             .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self { http, url })

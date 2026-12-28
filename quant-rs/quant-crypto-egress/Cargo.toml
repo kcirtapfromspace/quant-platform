@@ -1,0 +1,15 @@
+[package]
+name = "quant-crypto-egress"
+version = "0.1.0"
+edition = "2021"
+description = "Mandatory CONNECT transport for the crypto API and wallet"
+
+[features]
+# Enabled only by the API and wallet's dev-dependencies for local HTTP fixtures.
+loopback-fixtures = []
+
+[dependencies]
+reqwest = "0.12"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

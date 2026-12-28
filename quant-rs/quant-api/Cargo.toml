@@ -9,6 +9,7 @@ name = "quant-api"
 path = "src/main.rs"
 
 [dependencies]
+quant-crypto-egress = { path = "../quant-crypto-egress" }
 quant-data = { path = "../quant-data" }
 quant-oms = { path = "../quant-oms" }
 quant-risk = { path = "../quant-risk" }
@@ -31,6 +32,7 @@ tiny-keccak = { version = "2", features = ["keccak"] }
 rusqlite = { version = "0.31", features = ["bundled"] }
 
 [dev-dependencies]
+quant-crypto-egress = { path = "../quant-crypto-egress", features = ["loopback-fixtures"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }

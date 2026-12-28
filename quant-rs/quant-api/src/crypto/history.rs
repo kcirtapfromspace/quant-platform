@@ -62,7 +62,7 @@ async fn read_or_ask(address: &str, path: &Path) -> Result<Earlier> {
 }
 
 async fn ask(address: &str, symbol: &str) -> Result<Prices> {
-    let http = reqwest::Client::builder()
+    let http = quant_crypto_egress::client(&[address])?
         .timeout(Duration::from_secs(20))
         // Coinbase refuses requests without a name.
         .user_agent("price-history")

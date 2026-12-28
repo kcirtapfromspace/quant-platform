@@ -35,7 +35,7 @@ spec:
       # market-data PVC is RWO and is shared with stock-program, so keep
       # this pod co-located on the same node to avoid multi-attach failures.
       nodeSelector:
-        kubernetes.io/hostname: talos-lwn-dba
+        kubernetes.io/hostname: talos-ek0-5dx
       volumes:
         - name: market-data
           persistentVolumeClaim:
@@ -78,6 +78,13 @@ spec:
                   key: secret_key
             - name: QUANT_METRICS_PORT
               value: "9464"
+            # The Rust crypto clients always use CONNECT directly. This also
+            # covers older releases and new default HTTPS clients. Only the
+            # existing stock feeds and the in-cluster trader stay direct.
+            - name: HTTPS_PROXY
+              value: http://crypto-egress.quant-egress.svc.cluster.local:3128
+            - name: NO_PROXY
+              value: paper-api.alpaca.markets,api.alpaca.markets,data.alpaca.markets,query1.finance.yahoo.com,wallet-trader.quant-wallet.svc.cluster.local,wallet-trader.quant-wallet.svc,wallet-trader.quant-wallet,127.0.0.1,localhost,::1
             # Play money at GMX's prices. Without this file there is no such account. CRYPTO_START
             # (dollars in a new account) and CRYPTO_MAX_LEVERAGE change its rules.
             - name: CRYPTO_DB_PATH

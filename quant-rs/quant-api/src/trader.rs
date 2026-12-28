@@ -41,7 +41,32 @@ pub struct Trader {
 impl Trader {
     pub fn new(address: String, token: String) -> Result<Self> {
         ensure!(!token.is_empty(), "the wallet's trader needs a token");
+        // Internal control traffic carries the wallet token. Keep it in
+        // the cluster and never follow a redirect or a system proxy.
+        let url = reqwest::Url::parse(&address)
+            .ok()
+            .filter(|u| {
+                u.scheme() == "http"
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+                    && u.path() == "/"
+                    && match u.host_str() {
+                        Some("127.0.0.1") => u.port().is_some(),
+                        Some(
+                            "wallet-trader.quant-wallet"
+                            | "wallet-trader.quant-wallet.svc"
+                            | "wallet-trader.quant-wallet.svc.cluster.local",
+                        ) => u.port() == Some(8081),
+                        _ => false,
+                    }
+            })
+            .context("wallet trader must use its internal service address")?;
+        let address = url.as_str().trim_end_matches('/').to_owned();
         let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
@@ -106,5 +131,30 @@ impl Trader {
         let mut heard = self.heard.write().unwrap_or_else(PoisonError::into_inner);
         *heard = (Utc::now().timestamp_millis(), Some(report));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_trader_token_inside_the_cluster() {
+        let open = |url: &str| Trader::new(url.into(), "private".into());
+        let trader = open("http://wallet-trader.quant-wallet.svc.cluster.local:8081/").unwrap();
+        assert_eq!(
+            trader.page("status"),
+            "http://wallet-trader.quant-wallet.svc.cluster.local:8081/status"
+        );
+        for url in [
+            "https://arb1.arbitrum.io",
+            "http://wallet-trader.quant-wallet.evil.example:8081",
+            "http://wallet-trader.quant-wallet:8081@evil.example:8081",
+            "http://wallet-trader.quant-wallet:8080",
+            "http://wallet-trader.quant-wallet:8081/?key=secret",
+            "http://169.254.169.254:8081",
+        ] {
+            assert!(open(url).is_err());
+        }
     }
 }

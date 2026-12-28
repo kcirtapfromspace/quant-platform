@@ -5,6 +5,7 @@ edition = "2021"
 description = "Trades one real wallet: plain swaps between dollars, BTC and ETH on Arbitrum, and nothing else"
 
 [dependencies]
+quant-crypto-egress = { path = "../quant-crypto-egress" }
 quant-strategy = { path = "../quant-strategy" }
 anyhow = "1"
 axum = "0.8"
@@ -21,4 +22,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
+quant-crypto-egress = { path = "../quant-crypto-egress", features = ["loopback-fixtures"] }
 tempfile = "3"
