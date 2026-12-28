@@ -10,6 +10,7 @@ import { coinPath, coinStrategyPath } from '../pages';
 import { ConfirmButton } from './ConfirmButton';
 import { DataTable, type Column } from './DataTable';
 import { Gain } from './Gain';
+import { WalletMoments } from './WalletMoments';
 import { WarningIcon } from './WarningIcon';
 
 const DAY = 86_400_000;
@@ -22,6 +23,8 @@ export function WalletTrader({ trader: { silence, report } }: { trader: Trader }
       <p>
         It trades on its own, by <a href={coinStrategyPath('wallet')}>one rule</a>: plain coins, no
         loans, no bets on falling prices.{' '}
+        {report?.moment_limits &&
+          'It also buys the breakouts that you tell it to, and sells each one at its stop. '}
         {report && !report.stopped && `It decides once a day, next at ${soon(nextMidnight())}. `}
         {report &&
           `It buys for at most ${money(report.buys_a_day)} a day. If it falls ${share(report.loss_limit)} below its highest value, it sells everything and stops.`}
@@ -39,7 +42,7 @@ export function WalletTrader({ trader: { silence, report } }: { trader: Trader }
       )}
       {report?.problem && (
         <p className="warning">
-          <WarningIcon /> It tries again every minute: {report.problem}.
+          <WarningIcon /> It keeps trying: {report.problem}.
         </p>
       )}
       {report?.updated_at && <Report report={report} />}
@@ -81,6 +84,7 @@ function Report({ report }: { report: WalletReport }) {
           ))}
       </dl>
       <div>{stopped ? <Resume /> : <ToCash />}</div>
+      <WalletMoments moments={report.moments ?? []} />
       {orders.length > 0 && (
         <DataTable
           caption="Orders of the wallet"

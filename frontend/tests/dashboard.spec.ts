@@ -10,7 +10,9 @@ import type {
   MomentGroup,
   Moments,
   Preview,
+  Trader,
   Wallet,
+  WalletMoment,
   WalletReport,
 } from '../src/lib/crypto';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
@@ -260,6 +262,81 @@ const HOURS: Bar[] = Array.from({ length: 336 }, (_, i) => {
     volume: 1e6,
   };
 });
+
+/** What the program that trades the real wallet says, in a version that knows no moments. */
+const WALLET_REPORT: WalletReport = {
+  live: true,
+  updated_at: LAST_DAY,
+  problem: null,
+  start: 56,
+  started_at: LAST_DAY,
+  value: 57.5,
+  highest: 58,
+  drawdown: 0.0086,
+  loss_limit: 0.25,
+  buys_a_day: 100,
+  stopped: null,
+  decided: '2026-03-27',
+  targets: [
+    { symbol: 'BTC', share: 0.126 },
+    { symbol: 'ETH', share: 0 },
+  ],
+  held: [],
+  orders: [
+    {
+      at: LAST_DAY,
+      symbol: 'BTC',
+      bought: true,
+      value: 7.03,
+      price: 48_467,
+      fee: 0.01,
+      hash: '0xabc',
+    },
+  ],
+  fees: 0.02,
+  busy: false,
+  in_cash: false,
+};
+
+const BOUGHT: WalletMoment = {
+  symbol: 'ETH',
+  hour: LAST_DAY,
+  asked_at: LAST_DAY,
+  state: 'open',
+  why: null,
+  paid: 17.25,
+  entry: 1_600,
+  stop: 1_552,
+  hit_at: null,
+  risk: 0.52,
+  gain: 0.31,
+  result: null,
+  closed_at: null,
+};
+/** The newer version, with a breakout in every state. */
+const WALLET_TRADER: Trader = {
+  silence: null,
+  report: {
+    ...WALLET_REPORT,
+    moment_limits: { risk: 0.575, most: 40, least: 5 },
+    moments: [
+      BOUGHT,
+      { ...BOUGHT, hour: LAST_DAY - HOUR, hit_at: LAST_DAY, gain: -0.6 },
+      { ...BOUGHT, symbol: 'BTC', hour: LAST_DAY - DAY, state: 'closed', gain: 1.3, result: 2.5 },
+      {
+        ...BOUGHT,
+        hour: LAST_DAY - 2 * DAY,
+        state: 'dropped',
+        why: 'It could not buy within ten minutes',
+        paid: null,
+        entry: null,
+        stop: null,
+        risk: null,
+        gain: null,
+      },
+    ],
+  },
+};
 
 const MOMENT: Moment = {
   id: 'BTC-1774569600',
@@ -1067,39 +1144,7 @@ test.describe('crypto', () => {
   test('sells everything in the real wallet after a yes, and lets it trade again', async ({
     page,
   }) => {
-    const report: WalletReport = {
-      live: true,
-      updated_at: LAST_DAY,
-      problem: null,
-      start: 56,
-      started_at: LAST_DAY,
-      value: 57.5,
-      highest: 58,
-      drawdown: 0.0086,
-      loss_limit: 0.25,
-      buys_a_day: 100,
-      stopped: null,
-      decided: '2026-03-27',
-      targets: [
-        { symbol: 'BTC', share: 0.126 },
-        { symbol: 'ETH', share: 0 },
-      ],
-      held: [],
-      orders: [
-        {
-          at: LAST_DAY,
-          symbol: 'BTC',
-          bought: true,
-          value: 7.03,
-          price: 48_467,
-          fee: 0.01,
-          hash: '0xabc',
-        },
-      ],
-      fees: 0.02,
-      busy: false,
-      in_cash: false,
-    };
+    const report = WALLET_REPORT;
     const trader = (more: Partial<WalletReport>, silence: string | null = null): Crypto => ({
       ...CRYPTO,
       trader: { silence, report: { ...report, ...more } },
@@ -1482,6 +1527,104 @@ test.describe('crypto strategies', () => {
     await expect(page.getByText('Your own positions brought −1.12 on average')).toBeVisible();
   });
 
+  test('the real wallet buys a moment after a yes, apart from play money', async ({ page }) => {
+    const hour = Math.floor(Date.now() / HOUR) * HOUR;
+    const now: Moment = { ...MOMENT, at: hour, ends_at: hour + 2 * HOUR };
+    const wallet = (more: Partial<WalletReport>, m: Moment = now): Crypto => ({
+      ...withMoments({ waiting: [m] }),
+      trader: {
+        silence: null,
+        report: {
+          ...WALLET_REPORT,
+          moments: [],
+          moment_limits: { risk: 0.575, most: 40, least: 5 },
+          ...more,
+        },
+      },
+    });
+    const asked: WalletMoment = {
+      symbol: 'BTC',
+      hour,
+      asked_at: hour,
+      state: 'asked',
+      why: null,
+      paid: null,
+      entry: null,
+      stop: null,
+      hit_at: null,
+      risk: null,
+      gain: null,
+      result: null,
+      closed_at: null,
+    };
+    const path = `/crypto/moments/${MOMENT.id}/wallet`;
+    const { feeds } = await open(page, '/strategies/crypto/moments', {
+      answers: { '/crypto': wallet({}), [path]: wallet({ moments: [asked] }) },
+    });
+    const sent = changes(page);
+    const buy = moment(page).getByRole('button', { name: 'Buy with the wallet BTC' });
+    await buy.click();
+    await expect(dialog(page)).toContainText('This is real money. Your wallet buys BTC for about');
+    // 1% of the wallet at a stop that is 2% away.
+    await expect(dialog(page)).toContainText('$28.75 on Uniswap');
+    await expect(dialog(page)).toContainText('loses about $0.58 and the fees');
+    await expect(dialog(page)).toContainText('The rule is not proven');
+    // Pressing Enter too often buys nothing.
+    await page.keyboard.press('Enter');
+    await expect(dialog(page)).toHaveCount(0);
+    expect(sent.filter((path) => path.includes('moments'))).toEqual([]);
+    await buy.click();
+    await dialog(page).getByRole('button', { name: 'Buy with real money' }).click();
+    await expect(moment(page)).toContainText('Your wallet: it is about to buy this.');
+    await expect(buy).toHaveCount(0);
+    expect(sent.filter((path) => path.includes('moments'))).toEqual([`/api/v1${path}`]);
+    // Play money still waits for its own answer.
+    await expect(moment(page).getByRole('button', { name: 'Take BTC long' })).toBeVisible();
+
+    const show = (data: Crypto) => feeds[0]!.send(JSON.stringify({ type: 'crypto', data }));
+    const bought = { paid: 28.75, entry: 50_310, stop: 49_303.8, risk: 0.575, gain: -0.02 };
+    show(wallet({ moments: [{ ...asked, ...bought, state: 'open' }] }));
+    await expect(moment(page)).toContainText(
+      'Your wallet: bought for $28.75 at 50,310.00, stop now at 49,303.80.',
+    );
+    const why = 'The price fell back before it could buy';
+    show(wallet({ moments: [{ ...asked, state: 'dropped', why }] }));
+    await expect(moment(page)).toContainText(`Your wallet did not buy it. ${why}.`);
+    await expect(buy).toBeVisible();
+    show(wallet({ moment_limits: { risk: 0.575, most: 0.45, least: 5 } }));
+    await expect(moment(page)).toContainText('Your wallet cannot buy it: $0.45 is all');
+    show(wallet({ moments: [{ ...asked, ...bought, state: 'open', hour: hour - 9 * HOUR }] }));
+    await expect(moment(page)).toContainText('still has an earlier breakout of BTC');
+
+    const without: [string, Crypto][] = [
+      ['only watches', wallet({ live: false })],
+      ['is stopped', wallet({ stopped: { at: hour, by: 'person' } })],
+      ['does not answer', { ...wallet({}), trader: { ...wallet({}).trader!, silence: 'No' } }],
+      ['knows no moments', wallet({ moments: undefined, moment_limits: undefined })],
+      ['would have to bet on a falling price', wallet({}, { ...now, side: 'short' })],
+      ['cannot hold the coin', wallet({}, { ...now, symbol: 'SOL' })],
+      ['is too late', wallet({}, { ...now, ends_at: Date.now() - 1 })],
+    ];
+    for (const [what, data] of without) {
+      show(wallet({}));
+      await expect(buy, what).toBeVisible();
+      show(data);
+      await expect(page.getByRole('button', { name: /^Buy with the wallet/ }), what).toHaveCount(0);
+    }
+  });
+
+  test('the wallet shows the breakouts that it bought and what they brought', async ({ page }) => {
+    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, trader: WALLET_TRADER } } });
+    await expect(page.getByText('It also buys the breakouts that you tell it to')).toBeVisible();
+    const table = page.getByRole('region', { name: 'Breakouts that you told the wallet to buy' });
+    await expect(table.locator('tbody tr')).toHaveText([
+      /ETHOpen\$17\.251,600\.001,552\.00\+\$0\.31–$/,
+      /ETH.*At its stop since .*, sells\$17\.251,600\.001,552\.00−\$0\.60–$/,
+      /BTCSold\$17\.251,600\.001,552\.00\+\$1\.30\+2\.50$/,
+      /ETHNot bought\. It could not buy within ten minutes–––––$/,
+    ]);
+  });
+
   test('says why a moment was not taken, and forgets one that is over', async ({ page }) => {
     const { feeds } = await open(page, '/strategies/crypto/moments', {
       answers: { '/crypto': withMoments() },
@@ -1782,8 +1925,10 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test(`every page is accessible and fits, ${colorScheme}, ${device}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       await page.setViewportSize({ width, height: 800 });
-      const strategies = [...COIN_STRATEGIES, ...hourly()];
-      await open(page, '/', { answers: { '/crypto': { ...CRYPTO, strategies } } });
+      const news: Moment = { ...MOMENT, at: Date.now(), ends_at: Date.now() + HOUR };
+      const strategies = [...COIN_STRATEGIES, ...hourly({ waiting: [news] })];
+      const data: Crypto = { ...CRYPTO, strategies, trader: WALLET_TRADER };
+      await open(page, '/', { answers: { '/crypto': data } });
       for (const path of [
         '/',
         '/markets',
@@ -1806,8 +1951,12 @@ for (const colorScheme of ['light', 'dark'] as const) {
         );
         expect(overflow, `${path} scrolls sideways`).toBe(0);
       }
-      await page.goto('/');
-      for (const name of [/^Close/, 'Stop trading']) {
+      for (const [path, name] of [
+        ['/', /^Close/],
+        ['/', 'Stop trading'],
+        ['/strategies/crypto/moments', /^Buy with the wallet/],
+      ] as const) {
+        await page.goto(path);
         await page.getByRole('button', { name }).click();
         const { violations } = await new AxeBuilder({ page }).analyze();
         expect(violations.map(({ id, nodes }) => `${name} ${id}: ${nodes[0]?.html}`)).toEqual([]);

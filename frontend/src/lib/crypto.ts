@@ -109,6 +109,32 @@ export interface WalletReport {
   busy: boolean;
   /** Stopped, and everything is sold. */
   in_cash: boolean;
+  /** Newest first. Missing, like the limits, when the program is of a version without them. */
+  moments?: WalletMoment[];
+  /** In dollars: what a moment may lose at its stop, and how much it can buy for. */
+  moment_limits?: { risk: number; most: number; least: number };
+}
+
+/** A breakout that the real wallet was told to buy. */
+export interface WalletMoment {
+  symbol: string;
+  /** The end of the hour in which the price broke out. */
+  hour: number;
+  asked_at: number;
+  state: 'asked' | 'open' | 'closed' | 'dropped';
+  /** Why nothing was bought, or why there is no result. */
+  why: string | null;
+  paid: number | null;
+  entry: number | null;
+  stop: number | null;
+  /** Since when the stop is hit. */
+  hit_at: number | null;
+  risk: number | null;
+  /** In dollars, after the fees so far. */
+  gain: number | null;
+  /** A multiple of the risk. */
+  result: number | null;
+  closed_at: number | null;
 }
 
 export interface Trader {
@@ -309,11 +335,13 @@ const strategy = (key: string, act: 'stop' | 'resume') =>
   apiPost<Crypto>(`/crypto/strategies/${encodeURIComponent(key)}/${act}`, {});
 export const stopStrategy = (key: string) => strategy(key, 'stop');
 export const resumeStrategy = (key: string) => strategy(key, 'resume');
-const answer = (id: string, act: 'take' | 'skip') =>
+const answer = (id: string, act: 'take' | 'skip' | 'wallet') =>
   apiPost<Crypto>(`/crypto/moments/${encodeURIComponent(id)}/${act}`, {});
 /** Opens a position of play money with its stop. Doing it twice opens one. */
 export const takeMoment = (id: string) => answer(id, 'take');
 export const skipMoment = (id: string) => answer(id, 'skip');
+/** Buys with real money, whatever was done with play money. Doing it twice buys once. */
+export const buyMomentWithWallet = (id: string) => answer(id, 'wallet');
 /** Stops every strategy and closes every position of the paper accounts. */
 export const everythingToCash = () => apiPost<Crypto>('/crypto/cash', {});
 

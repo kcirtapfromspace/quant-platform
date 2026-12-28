@@ -312,13 +312,16 @@ fn new_state(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
 }
 
 /// With strategies that trade on their own.
-fn new_state_with_strategies(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
-    let strategies = StrategySettings {
+fn play_money(address: &str) -> StrategySettings {
+    StrategySettings {
         start: 5_000.0,
         loss_limit: 0.25,
         history: Some(address.into()),
-    };
-    start(folder, address, None, Some(strategies), None)
+    }
+}
+
+fn new_state_with_strategies(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
+    start(folder, address, None, Some(play_money(address)), None)
 }
 
 fn new_state_with(
@@ -367,9 +370,16 @@ async fn pretend_trader() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             let path = request.uri().path().to_owned();
+            let method = request.method().clone();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(body.to_vec()).unwrap();
             let mut told = hear.lock().unwrap();
             if path != "/status" {
-                told.push(format!("{} {path}", request.method()));
+                told.push(format!("{method} {path} {body}").trim_end().to_owned());
+            }
+            if path == "/moment" && told.len() == 1 {
+                let why = "The breakout is over";
+                return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
             }
             // It still sells right after it was told to.
             if path == "/resume" && told.len() == 2 {
@@ -1461,4 +1471,45 @@ async fn moments_need_the_key_and_a_json_body_too() {
         }
     }
     assert_eq!(len(&moments(&gmx.view().await)["waiting"]), 1);
+}
+
+#[tokio::test]
+async fn the_wallet_hears_only_the_coin_and_the_hour_of_a_moment() {
+    let (gmx, moment) = with_a_moment().await;
+    let (status, _) = gmx.answer(&moment, "wallet").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "there is no wallet here");
+
+    let (address, told) = pretend_trader().await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let trader = Trader::new(address, "a token".into()).unwrap();
+    let play = play_money(&gmx.address);
+    let state = start(&folder, &gmx.address, None, Some(play), Some(trader));
+    let gmx = Fixture {
+        folder,
+        gmx: gmx.gmx.clone(),
+        address: gmx.address.clone(),
+        state,
+    };
+    gmx.until(|view| view["account"].is_object()).await;
+    let view = gmx.until(|view| len(&moments(view)["waiting"]) == 1).await;
+    let moment = moments(&view)["waiting"][0].clone();
+    let (status, _) = gmx.send("POST", "/moments/BTC-1/wallet", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(told.lock().unwrap().is_empty());
+
+    // The wallet's own reason reaches the person who asked.
+    let (status, answer) = gmx.answer(&moment, "wallet").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer["error"], "The breakout is over");
+    let path = format!("/moments/{}/wallet", moment["id"].as_str().unwrap());
+    let (status, view) = gmx.send("POST", &path, json!({ "amount": 1_000 })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["trader"]["report"]["told"], 2);
+    let hour = &moment["at"];
+    let wish = format!("POST /moment {{\"hour\":{hour},\"symbol\":\"BTC\"}}");
+    assert_eq!(*told.lock().unwrap(), [wish.clone(), wish]);
+    // Play money is asked apart from that.
+    assert_eq!(moments(&view)["waiting"][0]["state"], "waiting");
+    assert_eq!(gmx.answer(&moment, "take").await.0, StatusCode::OK);
+    assert_eq!(told.lock().unwrap().len(), 2);
 }

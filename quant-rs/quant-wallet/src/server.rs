@@ -1,5 +1,6 @@
-//! How the dashboard's server talks to the trader: it can look, ask for cash, and let it trade
-//! again. Nothing that is sent here can name an amount, a coin or an address.
+//! How the dashboard's server talks to the trader: it can look, ask for cash, let it trade again,
+//! and ask for a breakout by its coin and its hour. The trader finds out itself whether there was
+//! one. Nothing that is sent here can name an amount, a price or an address.
 
 use std::sync::Arc;
 
@@ -11,12 +12,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use serde::Deserialize;
 use tracing::error;
 
 use crate::{
-    book::StopReason,
+    book::{State as Is, StopReason},
     chain::keccak,
-    trader::{Trader, View},
+    trader::{moments::No, Trader, View},
 };
 
 const TOKEN: &str = "x-wallet-token";
@@ -37,6 +39,7 @@ pub fn app(trader: Arc<Trader>, token: &str) -> Router {
         .route("/status", get(status))
         .route("/cash", post(cash))
         .route("/resume", post(resume))
+        .route("/moment", post(moment))
         .layer(from_fn_with_state(app.clone(), known))
         .with_state(app)
 }
@@ -69,6 +72,22 @@ async fn resume(State(app): State<App>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Breakout {
+    symbol: String,
+    /// The end of the hour in which the price broke out, in milliseconds.
+    hour: i64,
+}
+
+async fn moment(State(app): State<App>, Json(wish): Json<Breakout>) -> Response {
+    match app.trader.buy_moment(&wish.symbol, wish.hour).await {
+        Ok(()) => Json(app.trader.view()).into_response(),
+        Err(No::Refused(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
+        Err(No::Broken(error)) => broken(&error),
+    }
+}
+
 fn broken(problem: &anyhow::Error) -> Response {
     error!("{problem:#}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -86,6 +105,14 @@ pub fn metrics(trader: Arc<Trader>) -> Router {
 
 fn figures(view: &View) -> String {
     let midnight = |day: chrono::NaiveDate| day.and_time(chrono::NaiveTime::MIN).and_utc();
+    let open = || {
+        view.moments
+            .iter()
+            .filter(|moment| moment.state == Is::Open)
+    };
+    // For how long a moment should have been sold already.
+    let late = (open().filter_map(|moment| moment.hit_at).min())
+        .map_or(0, |hit| chrono::Utc::now().timestamp_millis() - hit);
     let mut figures = vec![
         ("live", f64::from(view.live)),
         ("problem", f64::from(view.problem.is_some())),
@@ -96,6 +123,8 @@ fn figures(view: &View) -> String {
         ),
         ("busy", f64::from(view.busy)),
         ("network_fees_dollars", view.fees),
+        ("moments_open", open().count() as f64),
+        ("moment_past_its_stop_seconds", late as f64 / 1000.0),
     ];
     // Before the first look the value would be a false zero.
     if let Some(at) = view.updated_at {

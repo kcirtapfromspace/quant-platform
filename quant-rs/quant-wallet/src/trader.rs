@@ -2,6 +2,11 @@
 //!
 //! Every step starts from what the chain says, not from what the last step wanted. So a step that
 //! was cut off, or done twice, ends in the same place.
+//!
+//! The same wallet can hold breakouts that the owner asked for. Their coins stay apart from those of
+//! the daily rule: see [`moments`].
+
+pub mod moments;
 
 use std::{
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
@@ -11,17 +16,21 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use chrono::{Days, NaiveDate, TimeDelta, Utc};
 use k256::ecdsa::SigningKey;
-use quant_strategy::coins::{wallet_targets, worth_a_trade, COINS};
+use quant_strategy::{
+    coins::{wallet_targets, worth_a_trade, COINS},
+    hourly,
+};
 use serde::Serialize;
 use tokio::{sync::Notify, time::timeout};
 use tracing::{info, warn};
 
 use crate::{
-    book::{Book, End, Order, Sent, Stop, StopReason, Target, Trade},
+    book::{Book, End, Fill, Order, Sent, State, Stop, StopReason, Target, Trade},
     chain::{address_of, Action, Address, Node, Receipt, Transaction, ARBITRUM},
     prices::Coinbase,
     uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, USDC, WBTC, WETH},
 };
+use moments::{coin_of, MomentLimits, MomentView, Open};
 
 /// The token of each of [`COINS`].
 const TOKENS: [&Token; COINS.len()] = [&WBTC, &WETH];
@@ -65,7 +74,7 @@ const FAILURES_WITHIN_OUT: i64 = 5 * 60_000;
 const DAY: i64 = 24 * 3_600_000;
 /// A single wrong price must not sell everything, so a loss has to be seen this often in a row.
 const LOSS_SEEN: u32 = 3;
-/// The pause between these looks, instead of [`LATER`].
+/// The pause between these looks, and while a moment is open, instead of [`LATER`].
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
 /// Two looks at the prices are only two if they are this far apart.
 const APART: Duration = Duration::from_secs(5);
@@ -112,6 +121,14 @@ pub struct View {
     pub busy: bool,
     /// Stopped, and everything that can be sold is sold.
     pub in_cash: bool,
+    /// The breakouts that the owner asked for, newest first.
+    pub moments: Vec<MomentView>,
+    pub moment_limits: MomentLimits,
+    /// Dollars that are free, and the price of each coin, at the last look.
+    #[serde(skip)]
+    cash: f64,
+    #[serde(skip)]
+    prices: AllPrices,
 }
 
 /// What the wallet has, in the smallest units.
@@ -162,24 +179,55 @@ impl Balances {
     }
 }
 
-/// What the wallet has, and the prices of that moment.
+/// What the wallet has, and the prices at that time.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
     has: Balances,
-    prices: [f64; COINS.len()],
+    prices: AllPrices,
+    /// The open moment of each coin.
+    moments: [Option<Open>; COINS.len()],
 }
 
 impl Seen {
+    fn new(has: Balances, prices: AllPrices) -> Self {
+        Self {
+            has,
+            prices,
+            moments: [None; COINS.len()],
+        }
+    }
+
     /// Dollars in a coin. Ether counts in both of its forms.
     fn in_coin(&self, coin: usize) -> f64 {
         let ether = if coin == ETHER { self.has.ether } else { 0 };
         TOKENS[coin].amount(self.has.coins[coin] + ether) * self.prices[coin]
     }
 
+    /// The coins of the daily rule: those that belong to no moment.
+    fn of_the_rule(&self, coin: usize) -> u128 {
+        let apart = self.moments[coin].map_or(0, |moment| moment.units);
+        self.has.coins[coin].saturating_sub(apart)
+    }
+
+    /// Dollars that the daily rule has in a coin.
+    fn in_coin_by_the_rule(&self, coin: usize) -> f64 {
+        let apart = self.has.coins[coin] - self.of_the_rule(coin);
+        self.in_coin(coin) - TOKENS[coin].amount(apart) * self.prices[coin]
+    }
+
     fn value(&self) -> f64 {
         let coins: f64 = (0..COINS.len()).map(|coin| self.in_coin(coin)).sum();
         coins + USDC.amount(self.has.cash) + OLD_USDC.amount(self.has.old_cash)
     }
+}
+
+/// The next transaction, and why.
+struct Step {
+    why: String,
+    trade: Option<Trade>,
+    /// The number of the moment that it is for.
+    moment: Option<i64>,
+    action: Action,
 }
 
 /// The price of each coin, in dollars.
@@ -204,13 +252,6 @@ impl Doubt {
             }
         }
     }
-}
-
-/// The next transaction, and why.
-struct Step {
-    why: String,
-    trade: Option<Trade>,
-    action: Action,
 }
 
 /// One of the things that turn the wallet into dollars.
@@ -330,7 +371,8 @@ impl Trader {
                     LATER
                 }
             };
-            let pause = if (1..LOSS_SEEN).contains(&doubt.losses) {
+            let watches = self.view().moments.iter().any(|m| m.state == State::Open);
+            let pause = if watches || (1..LOSS_SEEN).contains(&doubt.losses) {
                 pause.min(LOOK_AGAIN)
             } else {
                 pause
@@ -351,18 +393,23 @@ impl Trader {
             // This machine of the node is behind, and does not know the last transaction yet.
             return Ok(SOON);
         }
-        let seen = self.look(block).await?;
+        let mut seen = self.look(block).await?;
         let before = doubt.before(seen.prices);
         self.account_for(&seen, before, &mut doubt.losses)?;
+        self.set_apart(&mut seen)?;
 
         let stopped = self.book().stopped()?.is_some();
         let ways = if stopped {
+            self.drop_asked()?;
             self.ways_out(&seen)?
         } else {
-            vec![]
+            let hit = self.stops(&seen, before)?;
+            self.sales(&seen, hit, 0.0)?
         };
         self.change_view(|view| view.in_cash = stopped && ways.is_empty());
-        let within = if stopped {
+        // A moment at its stop is as urgent as the way out of everything.
+        let leaving = stopped || !ways.is_empty();
+        let within = if leaving {
             FAILURES_WITHIN_OUT
         } else {
             FAILURES_WITHIN
@@ -373,7 +420,7 @@ impl Trader {
             "{failures} transactions failed within {} minutes, so it waits",
             within / 60_000
         );
-        if stopped {
+        if leaving {
             return self.sell_all(&seen, ways).await;
         }
         match self.next(&seen).await? {
@@ -385,7 +432,7 @@ impl Trader {
         }
     }
 
-    /// `leaving` is a step on the way out of everything.
+    /// `leaving` is a step on the way out, of everything or of a moment.
     async fn act(&self, step: Step, seen: &Seen, leaving: bool) -> Result<Duration> {
         if !self.live {
             info!("only watching. It would now {}", step.why);
@@ -432,7 +479,7 @@ impl Trader {
             cash,
             old_cash,
         };
-        Ok(Seen { has, prices })
+        Ok(Seen::new(has, prices))
     }
 
     /// Follows the value, and stops when too much is lost. `before` are the prices of the last look.
@@ -486,13 +533,22 @@ impl Trader {
             (view.start, view.value, view.highest) = (start, value, highest);
             view.drawdown = 1.0 - value / highest.max(f64::MIN_POSITIVE);
             view.held = held;
+            (view.cash, view.prices) = (USDC.amount(seen.has.cash), seen.prices);
             view.updated_at = Some(now());
         });
         Ok(())
     }
 
     fn show_book(&self) -> Result<()> {
+        let View {
+            value,
+            cash,
+            prices,
+            ..
+        } = self.view();
+        let limits = self.limits_of_moments(value, cash)?;
         let book = self.book();
+        let moments = self.show_moments(&book, &prices)?;
         let (stopped, decided, targets) = (book.stopped()?, book.decided()?, book.targets()?);
         let (orders, fees) = (book.orders(SHOWN_ORDERS)?, book.fees()?);
         let (busy, started_at) = (book.waiting()?.is_some(), book.fact("started_at")?);
@@ -500,19 +556,21 @@ impl Trader {
             (view.stopped, view.decided, view.targets) = (stopped, decided, targets);
             (view.orders, view.fees, view.busy) = (orders, fees, busy);
             view.started_at = started_at;
+            (view.moments, view.moment_limits) = (moments, limits);
         });
         Ok(())
     }
 
     // ── What to do next ───────────────────────────────────────────────────────
 
-    /// Ether pays the fees in one form and is traded in the other.
+    /// Ether pays the fees in one form and is traded in the other. That of a moment is not used.
     fn prepare(&self, seen: &Seen) -> Option<Step> {
         let has = &seen.has;
-        if has.ether < LOW_ETHER && has.coins[ETHER] >= KEEP_ETHER {
+        if has.ether < LOW_ETHER && seen.of_the_rule(ETHER) >= KEEP_ETHER {
             return Some(Step {
                 why: "fill up the ether for network fees".into(),
                 trade: None,
+                moment: None,
                 action: unwrap(KEEP_ETHER - has.ether),
             });
         }
@@ -520,27 +578,43 @@ impl Trader {
         (WETH.amount(spare) * seen.prices[ETHER] >= SMALLEST).then(|| Step {
             why: "make its ether ready to trade".into(),
             trade: None,
+            moment: None,
             action: wrap(spare),
         })
     }
 
-    /// Everything that is not in dollars yet, in the order to try it.
-    fn ways_out(&self, seen: &Seen) -> Result<Vec<WayOut>> {
+    /// The sales of this many units of each coin, in the order to try them. Each one also ends the
+    /// moment of its coin. What is worth less than `least` dollars stays.
+    fn sales(&self, seen: &Seen, units: [u128; COINS.len()], least: f64) -> Result<Vec<WayOut>> {
         let mut sales = Vec::new();
         for (coin, token) in TOKENS.into_iter().enumerate() {
-            if let Some(deal) = self.sale(seen, coin, seen.has.coins[coin]) {
+            let (units, price) = (units[coin], seen.prices[coin]);
+            if units > 0 && token.amount(units) * price >= least {
                 let failed = self.book().failed_with(token.symbol, now() - DAY)?;
+                let deal = Deal {
+                    coin,
+                    price,
+                    bought: false,
+                    units,
+                    moment: seen.moments[coin].map(|moment| moment.id),
+                };
                 sales.push((failed, -seen.in_coin(coin), deal));
             }
         }
         // The largest first, but what failed before goes last.
         sales.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let sales = sales.into_iter().map(|(_, _, deal)| WayOut::Sell(deal));
+        Ok(sales.collect())
+    }
+
+    /// Everything that is not in dollars yet, in the order to try it.
+    fn ways_out(&self, seen: &Seen) -> Result<Vec<WayOut>> {
         let mut ways: Vec<_> = self
             .prepare(seen)
             .map(WayOut::Prepare)
             .into_iter()
             .collect();
-        ways.extend(sales.into_iter().map(|(_, _, deal)| WayOut::Sell(deal)));
+        ways.extend(self.sales(seen, seen.has.coins, SMALLEST)?);
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
             ways.push(WayOut::Exchange(seen.has.old_cash));
         }
@@ -549,6 +623,9 @@ impl Trader {
 
     async fn next(&self, seen: &Seen) -> Result<Option<Step>> {
         if let Some(step) = self.prepare(seen) {
+            return Ok(Some(step));
+        }
+        if let Some(step) = self.towards_moments(seen).await? {
             return Ok(Some(step));
         }
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
@@ -602,29 +679,32 @@ impl Trader {
         // Sales come first, because they pay for what is bought.
         let mut open = Vec::new();
         for target in self.book().targets()? {
-            let coin = COINS.iter().position(|coin| *coin == target.symbol);
-            let coin = coin.context("a target for an unknown coin")?;
+            let coin = coin_of(&target.symbol)?;
             if !target.done {
-                open.push((
-                    target.share * value - seen.in_coin(coin),
-                    coin,
-                    target.share,
-                ));
+                let off = target.share * value - seen.in_coin_by_the_rule(coin);
+                open.push((off, coin, target.share));
             }
         }
         open.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (off, coin, share) in open {
             let (token, price) = (TOKENS[coin], seen.prices[coin]);
-            let far = worth_a_trade(share, seen.in_coin(coin) / value) && off.abs() >= SMALLEST;
+            let (has, held) = (seen.of_the_rule(coin), seen.in_coin_by_the_rule(coin));
+            let far = worth_a_trade(share, held / value) && off.abs() >= SMALLEST;
             let deal = if !far {
                 None
             } else if off < 0.0 {
                 let units = if share == 0.0 {
-                    seen.has.coins[coin]
+                    has
                 } else {
-                    token.units(-off / price).min(seen.has.coins[coin])
+                    token.units(-off / price).min(has)
                 };
-                self.sale(seen, coin, units)
+                (token.amount(units) * price >= SMALLEST).then_some(Deal {
+                    coin,
+                    price,
+                    bought: false,
+                    units,
+                    moment: None,
+                })
             } else {
                 if room < SMALLEST {
                     // The rest has to wait for another day.
@@ -636,6 +716,7 @@ impl Trader {
                     price,
                     bought: true,
                     units,
+                    moment: None,
                 })
             };
             match deal {
@@ -644,16 +725,6 @@ impl Trader {
             }
         }
         Ok(None)
-    }
-
-    fn sale(&self, seen: &Seen, coin: usize, units: u128) -> Option<Deal> {
-        let price = seen.prices[coin];
-        (TOKENS[coin].amount(units) * price >= SMALLEST).then_some(Deal {
-            coin,
-            price,
-            bought: false,
-            units,
-        })
     }
 
     /// `price` is what one of `from` should bring, in `to`, and `worst` how far below is too far.
@@ -682,6 +753,7 @@ impl Trader {
             return Ok(Step {
                 why: format!("let Uniswap take the {} of the next swap", from.symbol),
                 trade: None,
+                moment: None,
                 // The next step counts again, at a price that may have moved a little.
                 action: from.allow(units + units / 20),
             });
@@ -692,6 +764,7 @@ impl Trader {
         Ok(Step {
             why: what,
             trade,
+            moment: None,
             action: swap.action(self.me, least, deadline.try_into()?),
         })
     }
@@ -699,7 +772,12 @@ impl Trader {
     // ── Transactions ──────────────────────────────────────────────────────────
 
     async fn send(&self, step: Step, seen: &Seen, leaving: bool) -> Result<()> {
-        let Step { why, trade, action } = step;
+        let Step {
+            why,
+            trade,
+            moment,
+            action,
+        } = step;
         let (work, base_fee, nonce) = tokio::try_join!(
             self.node.work(self.me, &action),
             self.node.base_fee(),
@@ -739,6 +817,7 @@ impl Trader {
             at: now(),
             why,
             trade,
+            moment,
             nonce,
             hash: signed.hash,
             raw: signed.raw,
@@ -794,29 +873,27 @@ impl Trader {
             let mut book = self.book();
             return book.settle(sent, End::Failed, fee, receipt.block, after);
         }
-        let price = match &sent.trade {
-            Some(trade) => Some(self.price_of(trade, &receipt)?),
+        let fill = match &sent.trade {
+            Some(trade) => Some(self.fill_of(trade, &receipt)?),
             None => None,
         };
         info!("{} worked, for a fee of ${fee:.4}: {}", sent.hash, sent.why);
         let mut book = self.book();
-        book.settle(sent, End::Worked(price), fee, receipt.block, after)
+        book.settle(sent, End::Worked(fill), fee, receipt.block, after)
     }
 
-    /// Dollars for one coin, from what really arrived.
-    fn price_of(&self, trade: &Trade, receipt: &Receipt) -> Result<f64> {
-        let coin = COINS.iter().position(|coin| *coin == trade.symbol);
-        let token = TOKENS[coin.context("a trade of an unknown coin")?];
-        let other = if trade.bought { token } else { &USDC };
-        let arrived = other.amount(receipt.received(other.address, self.me)?);
-        // The part that was paid is in the note of the trade: dollars when it bought, and otherwise
-        // the coins, which the logs show as sent.
-        if trade.bought {
-            Ok(trade.value / arrived.max(f64::MIN_POSITIVE))
+    /// What a trade really did, from what left the wallet and what arrived.
+    fn fill_of(&self, trade: &Trade, receipt: &Receipt) -> Result<Fill> {
+        let token = TOKENS[coin_of(&trade.symbol)?];
+        // The dollars that it bought for are in the note of the trade.
+        let (units, dollars) = if trade.bought {
+            (receipt.received(token.address, self.me)?, trade.value)
         } else {
-            let coins = token.amount(receipt.sent(token.address, self.me)?);
-            Ok(arrived / coins.max(f64::MIN_POSITIVE))
-        }
+            let dollars = USDC.amount(receipt.received(USDC.address, self.me)?);
+            (receipt.sent(token.address, self.me)?, dollars)
+        };
+        let price = dollars / token.amount(units).max(f64::MIN_POSITIVE);
+        Ok(Fill { price, units })
     }
 }
 
@@ -827,6 +904,8 @@ struct Deal {
     bought: bool,
     /// Of what is given away.
     units: u128,
+    /// The number of the moment that it opens or closes.
+    moment: Option<i64>,
 }
 
 impl Deal {
@@ -836,6 +915,7 @@ impl Deal {
             price,
             bought,
             units,
+            moment,
         } = self;
         let token = TOKENS[coin];
         let value = if bought {
@@ -861,9 +941,9 @@ impl Deal {
         } else {
             (token, &USDC, price)
         };
-        trader
-            .swap(Swap { from, to, units }, price, worst, Some(trade))
-            .await
+        let swap = Swap { from, to, units };
+        let step = trader.swap(swap, price, worst, Some(trade)).await?;
+        Ok(Step { moment, ..step })
     }
 }
 
@@ -884,17 +964,22 @@ mod tests {
     const KEY: [u8; 32] = [7; 32];
 
     fn trader(folder: &tempfile::TempDir) -> Trader {
+        trader_at(folder, "http://127.0.0.1:1", true)
+    }
+
+    /// `address` is that of a node and of a Coinbase.
+    pub(super) fn trader_at(folder: &tempfile::TempDir, address: &str, live: bool) -> Trader {
         let limits = Limits {
             loss: 0.25,
             buy: 60.0,
             buys_a_day: 100.0,
         };
         Trader::new(
-            Node::new("http://127.0.0.1:1".into()).unwrap(),
-            Coinbase::new("http://127.0.0.1:1".into()).unwrap(),
+            Node::new(address.into()).unwrap(),
+            Coinbase::new(address.into()).unwrap(),
             SigningKey::from_slice(&KEY).unwrap(),
             limits,
-            true,
+            live,
             Book::open(&folder.path().join("wallet.db")).unwrap(),
         )
     }
@@ -907,10 +992,7 @@ mod tests {
             cash,
             old_cash: 0,
         };
-        Seen {
-            has,
-            prices: [50_000.0, ether_price],
-        }
+        Seen::new(has, [50_000.0, ether_price])
     }
 
     fn look(trader: &Trader, seen: Seen, losses: &mut u32) -> Option<StopReason> {
@@ -977,10 +1059,8 @@ mod tests {
     fn an_empty_wallet_has_lost_nothing() {
         let folder = tempfile::TempDir::new().unwrap();
         let (trader, mut losses) = (trader(&folder), 0);
-        let nothing = Seen {
-            has: Balances::read("0 0 0 0 0").unwrap(),
-            prices: [50_000.0, 1_600.0],
-        };
+        let has = Balances::read("0 0 0 0 0").unwrap();
+        let nothing = Seen::new(has, [50_000.0, 1_600.0]);
         for _ in 0..4 {
             assert_eq!(look(&trader, nothing, &mut losses), None);
         }
@@ -1056,6 +1136,7 @@ mod tests {
                 bought: true,
                 value,
             }),
+            moment: None,
             nonce: 7,
             hash: String::new(),
             raw: String::new(),
@@ -1106,6 +1187,7 @@ mod tests {
             price: 1_600.0,
             bought: true,
             units: USDC.units(dollars),
+            moment: None,
         };
         let problem = |step: Result<Step>| format!("{:#}", step.err().unwrap());
         let too_much = problem(buy(61.0).make(&trader, WORST_PRICE).await);

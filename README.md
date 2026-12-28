@@ -223,8 +223,25 @@ address: there is no code for it.
   puts in or takes out does not count as a gain or a loss.
 - Buying is limited to $60 at once and $100 a day (`WALLET_MOST_PER_BUY`, `WALLET_MOST_PER_DAY`), so
   a larger deposit is put to work over days. Selling has no limit.
-- The dashboard can tell it "to cash" and "trade again", and nothing else. `quant-api` needs
-  `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
+- The dashboard can tell it "to cash", "trade again" and "buy this breakout", and nothing else.
+  `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
+
+A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to the daily rule
+and apart from its coins. **The rule behind it is not proven.**
+
+- The dashboard sends only the coin and the hour. The wallet fetches the prices from Coinbase
+  itself, and refuses what did not break out, is too old, or fell back.
+- It buys what loses 1% of the wallet at the stop, within the limits above and the USDC that is free,
+  and nothing below $5. A coin has one breakout at a time, and asking twice buys once.
+- The stop is one normal day's move below the entry and follows the price, four of them behind the
+  best one. It looks about every 10 seconds, and sells when two looks in a row are below the stop.
+- **The stop is not an order that waits on the chain.** The program has to run, and Coinbase, the
+  Arbitrum node and Uniswap have to answer. If the price jumps, it sells for less than the stop. It
+  does not sell while Uniswap pays over 2% less than Coinbase, while the network fee could be over
+  $2, or for up to 5 minutes after three sales failed. The metric
+  `quant_wallet_moment_past_its_stop_seconds` tells for how long that has been so.
+- What the owner puts into the wallet belongs to the daily rule. What they take out comes from the
+  daily rule's coins first, and then from the breakout's.
 
 Run it where nobody else gets in, by the digest of its image, with the key, the address and the token
 as files (see `quant-wallet --help`).

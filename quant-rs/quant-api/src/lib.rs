@@ -165,6 +165,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/crypto/moments/{id}/skip",
             post(routes::crypto::skip_moment),
         )
+        .route(
+            "/crypto/moments/{id}/wallet",
+            post(routes::crypto::buy_moment_with_wallet),
+        )
         .route("/crypto/preview", post(routes::crypto::preview))
         .route("/crypto/positions", post(routes::crypto::open))
         .route("/crypto/positions/{id}/close", post(routes::crypto::close))

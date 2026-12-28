@@ -10,6 +10,7 @@ import {
   type Moment,
   type MomentGroup,
   type Moments as AllMoments,
+  type Trader,
 } from '../lib/crypto';
 import { change, moment, money, price, score, sentence, share, soon } from '../lib/format';
 import { withRoom } from '../lib/plot';
@@ -21,6 +22,7 @@ import { Gain } from './Gain';
 import { Candles } from './PriceChart';
 import { crisp, Plot, type Pane } from './Plot';
 import { Section } from './Section';
+import { WalletAnswer } from './WalletMoments';
 
 const HOUR = 3600;
 const HOURS_SHOWN = 7 * 24;
@@ -47,10 +49,12 @@ interface Props {
   strategy: CoinStrategy;
   moments: AllMoments;
   coins: Coin[];
+  /** Of the real wallet. */
+  trader: Trader | null;
 }
 
 /** What waits for an answer, what is open, and how the answers so far turned out. */
-export function Moments({ strategy, moments, coins }: Props) {
+export function Moments({ strategy, moments, coins, trader }: Props) {
   const { waiting, past } = moments;
   const open = past.filter(({ taken }) => taken && taken.result === null);
   const now = (symbol: string) => coins.find((coin) => coin.symbol === symbol)?.price;
@@ -66,11 +70,13 @@ export function Moments({ strategy, moments, coins }: Props) {
       {waiting.map((m) => (
         <Card key={m.id} of={m} now={now(m.symbol)}>
           <Offer of={m} />
+          <WalletAnswer of={m} trader={trader} now={now(m.symbol)} />
         </Card>
       ))}
       {open.map((m) => (
         <Card key={m.id} of={m} now={now(m.symbol)}>
           <Position of={m} strategy={strategy} />
+          <WalletAnswer of={m} trader={trader} now={now(m.symbol)} />
         </Card>
       ))}
       {past.length > 0 && <Score moments={moments} />}

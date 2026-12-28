@@ -581,6 +581,13 @@ impl Desk {
         Ok(self.view())
     }
 
+    /// The coin of a moment, and the end of the hour in which its price broke out.
+    pub async fn breakout(&self, id: &str) -> Result<(String, i64), ApiError> {
+        let account = self.asking()?.account.lock().await;
+        let moment = known(&account, id)?;
+        Ok((moment.symbol, moment.hour))
+    }
+
     pub async fn skip_moment(&self, id: &str) -> Result<CryptoView, ApiError> {
         let runner = self.asking()?;
         let account = runner.account.lock().await;

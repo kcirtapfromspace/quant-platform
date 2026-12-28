@@ -131,6 +131,19 @@ pub async fn skip_moment(
     Ok(Json(view?))
 }
 
+/// Asks the real wallet to buy the breakout of a moment. What was done with play money does not
+/// matter, and is not changed.
+pub async fn buy_moment_with_wallet(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let (symbol, hour) = desk.breakout(&id).await?;
+    desk.trader()?.buy_moment(&symbol, hour).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
 /// What the strategies would have done since 2017.
 pub async fn get_results(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
     let answer = state.crypto.desk()?.results().await?;

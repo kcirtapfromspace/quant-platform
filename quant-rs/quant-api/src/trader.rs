@@ -1,7 +1,8 @@
 //! The line to `quant-wallet`, the program that trades the real wallet and has its key.
 //!
-//! This server only repeats what the trader reports, and passes on two wishes: everything to cash,
-//! and trade again. It could not send an amount or an address if it wanted to.
+//! This server only repeats what the trader reports, and passes on three wishes: everything to cash,
+//! trade again, and buy a breakout, of which it says only the coin and the hour. The trader finds
+//! that breakout itself. It could not send an amount or an address if it wanted to.
 
 use std::{
     sync::{PoisonError, RwLock},
@@ -12,7 +13,7 @@ use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::time::sleep;
 use tracing::warn;
 
@@ -21,6 +22,8 @@ use crate::error::ApiError;
 const PAUSE: Duration = Duration::from_secs(5);
 /// In milliseconds. After this long without an answer the dashboard says so.
 const PATIENCE: i64 = 60_000;
+/// The trader fetches the prices of some months before it answers whether it buys a breakout.
+const TIME_TO_LOOK: Duration = Duration::from_secs(45);
 
 /// What the dashboard gets.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -110,6 +113,13 @@ impl Trader {
         self.ask(self.http.post(self.page("resume"))).await
     }
 
+    /// `hour` is the end of the one in which the price broke out, in milliseconds.
+    pub async fn buy_moment(&self, symbol: &str, hour: i64) -> Result<(), ApiError> {
+        let wish = json!({ "symbol": symbol, "hour": hour });
+        let request = self.http.post(self.page("moment")).json(&wish);
+        self.ask(request.timeout(TIME_TO_LOOK)).await
+    }
+
     fn page(&self, name: &str) -> String {
         format!("{}/{name}", self.address)
     }
@@ -124,6 +134,9 @@ impl Trader {
         if answer.status() == StatusCode::CONFLICT {
             let reason = "The wallet still sells what it has. Try again in a moment";
             return Err(ApiError::Refused(reason.into()));
+        }
+        if answer.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(ApiError::Refused(answer.text().await.map_err(silent)?));
         }
         let answer = answer.error_for_status().map_err(silent)?;
         let report: Value = answer.json().await.map_err(silent)?;

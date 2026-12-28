@@ -53,7 +53,14 @@ function Hourly({ strategy, crypto }: { strategy: CoinStrategy; crypto: Crypto }
       <StrategiesHeader coins />
       <section>
         <h2>{name}</h2>
-        {moments && <Moments strategy={strategy} moments={moments} coins={crypto.coins} />}
+        {moments && (
+          <Moments
+            strategy={strategy}
+            moments={moments}
+            coins={crypto.coins}
+            trader={crypto.trader}
+          />
+        )}
         <div className="desk">
           <article>
             <p>{rule}</p>
