@@ -136,7 +136,7 @@ async fn news(address: &str, known: Option<&Hours>) -> Result<Option<Hours>> {
     let now = now();
     let last = now / HOUR * HOUR;
     let first = known.map_or(last - HOURS_NEEDED as i64 * HOUR, |hours| hours.end);
-    let http = reqwest::Client::builder()
+    let http = quant_crypto_egress::client(&[address])?
         .timeout(Duration::from_secs(20))
         // Coinbase refuses requests without a name.
         .user_agent("price-history")
