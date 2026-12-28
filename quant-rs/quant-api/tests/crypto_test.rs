@@ -383,7 +383,8 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
                 // Half of the short is closed at $110, and a stop that GMX could not carry out.
                 order(6, 150 * dollar, 0, price(110), 0),
                 order(6, 300 * dollar, 0, price(105), 1),
-                order(5, 300 * dollar, 0, price(80), 0),
+                // For all of it, GMX's own page and the wallet's program send the largest number.
+                order(5, -1, 0, price(80), 0),
                 // It opens a position later. GMX has its $25 already.
                 order(3, 100 * dollar, 25_000_000, price(90), 0),
             ];

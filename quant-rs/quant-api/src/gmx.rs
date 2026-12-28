@@ -715,8 +715,7 @@ fn owned(
         exits.push(Exit {
             kind,
             price: to_int(&order.price)? as f64 / 10f64.powi(30 - coin.decimals),
-            // "All of it" is the largest number there is.
-            share: to_int(&order.size).map_or(1.0, |part| (part as f64 / UNIT / size).min(1.0)),
+            share: share_of(&order.size, size),
         });
     }
     let direction = if long { "long" } else { "short" };
@@ -733,6 +732,15 @@ fn owned(
         opened_at: i64::try_from(to_int(&record[11])?)? * 1000,
         exits,
     })
+}
+
+/// The part of a position that an order closes. An order for all of it has the largest number that
+/// there is, which reads as -1.
+fn share_of(ordered: &Word, size: f64) -> f64 {
+    match to_int(ordered) {
+        Ok(part @ 0..) => (part as f64 / UNIT / size).min(1.0),
+        _ => 1.0,
+    }
 }
 
 /// The answer of `getExecutionPrice`: impact, price, balancing, kept impact, whole impact, excess.
@@ -773,6 +781,19 @@ fn tokens(value: f64, market: &Market) -> Result<i128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_order_closes_a_part_or_all_of_a_position() {
+        let dollars = |dollars: u128| uint(dollars * 10u128.pow(30));
+        assert_eq!(share_of(&dollars(5), 20.0), 0.25);
+        assert_eq!(share_of(&dollars(20), 20.0), 1.0);
+        // The position became smaller after the order.
+        assert_eq!(share_of(&dollars(30), 20.0), 1.0);
+        assert_eq!(share_of(&[0xff; 32], 20.0), 1.0);
+        let mut large = [0; 32];
+        large[0] = 0x7f;
+        assert_eq!(share_of(&large, 20.0), 1.0);
+    }
 
     #[test]
     fn texts_fill_whole_words() {
