@@ -7,7 +7,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::{
-    crypto::{CryptoView, OpenRequest, Preview, Wish},
+    crypto::{CryptoView, HourBar, OpenRequest, Preview, Wish},
     error::{ApiError, ApiResult},
     gmx::Candle,
     AppState,
@@ -26,6 +26,17 @@ pub async fn get_history(
     let days = state.crypto.desk()?.days(&symbol);
     days.map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("There are no prices for {symbol}")))
+}
+
+/// Hourly prices of a coin from the last two weeks, oldest first. All of them are finished.
+pub async fn get_hours(
+    State(state): State<Arc<AppState>>,
+    Path(symbol): Path<String>,
+) -> ApiResult<Json<Vec<HourBar>>> {
+    let hours = state.crypto.desk()?.hour_bars(&symbol);
+    hours
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound(format!("There are no hourly prices for {symbol}")))
 }
 
 /// What a trade would get now. Changes nothing.
@@ -95,6 +106,27 @@ pub async fn resume_strategy(
 ) -> ApiResult<Json<CryptoView>> {
     let desk = state.crypto.desk()?;
     let view = desk.resume_strategy(&key).await;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view?))
+}
+
+/// Opens the position that a moment offers, with its stop. Taking it twice opens one.
+pub async fn take_moment(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.take_moment(&id).await;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view?))
+}
+
+pub async fn skip_moment(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.skip_moment(&id).await;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(view?))
 }

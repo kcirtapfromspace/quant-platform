@@ -185,6 +185,15 @@ at GMX's live prices with its fees and the network fee. Nothing goes to a blockc
 - "Everything to cash" on the dashboard stops all of them and closes every position at once.
 - Once a month, a quarter of the new gains is saved, out of the strategy's reach.
 
+Two more are in `quant-rs/quant-strategy/src/hourly.rs`, for BTC, ETH and SOL. They decide with
+Coinbase's prices of every hour, because GMX does not tell how much was traded, and trade at GMX's.
+
+- The wave decides every hour. It lets its gains work instead of saving a part of them.
+- "Your moments" asks a person when a price breaks out of its range. Taking the moment opens one
+  position together with its stop, which is looked at with every new price. A moment without an
+  answer is missed after two hours. What the rule alone would have made of each moment is kept too,
+  so that the answers can be compared. **This rule is not proven.**
+
 `quant-api` needs `CRYPTO_DB_PATH`; the accounts are files next to that one.
 
 | Setting | Default | Meaning |

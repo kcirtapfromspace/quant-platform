@@ -23,7 +23,6 @@ import {
 
 const DAYS_HEIGHT = 28;
 const TAG_HEIGHT = 20;
-const DAY_TAG_WIDTH = 84;
 const LETTER = 7;
 /** Keeps the newest day away from the axis. */
 const EDGE = 6;
@@ -64,6 +63,8 @@ interface Props {
   name: string;
   /** The days in seconds, oldest first. */
   times: number[];
+  /** What the pointer says about where it is, and how wide that is. The day when missing. */
+  pointer?: { name: (i: number) => string; width: number };
   /** The position of the first day on show, until somebody moves the chart. */
   from: number;
   panes: [Pane, ...Pane[]];
@@ -84,7 +85,12 @@ interface Hand {
   pointer?: number;
 }
 
-export function Plot({ label, name, times, from, panes, movable, controls, reading }: Props) {
+export function Plot(props: Props) {
+  const { label, name, times, from, panes, movable, controls, reading } = props;
+  const { name: nameOf, width: tagWidth } = props.pointer ?? {
+    name: (i: number) => dayName(times[i]!),
+    width: 84,
+  };
   const box = useRef<HTMLDivElement>(null);
   const { width, height } = useSize(box);
   const [lastHand, setHand] = useState<Hand>({ name });
@@ -251,16 +257,16 @@ export function Plot({ label, name, times, from, panes, movable, controls, readi
                   <path className="pointer" d={`M${crisp(x(pointed))} 0V${bottom}`} />
                   <g
                     className="tag pointed day"
-                    transform={`translate(${between(x(pointed), DAY_TAG_WIDTH / 2, right - DAY_TAG_WIDTH / 2)} ${bottom + 14})`}
+                    transform={`translate(${between(x(pointed), tagWidth / 2, right - tagWidth / 2)} ${bottom + 14})`}
                   >
                     <rect
-                      x={-DAY_TAG_WIDTH / 2}
+                      x={-tagWidth / 2}
                       y={-TAG_HEIGHT / 2}
-                      width={DAY_TAG_WIDTH}
+                      width={tagWidth}
                       height={TAG_HEIGHT}
                       rx={3}
                     />
-                    <text>{dayName(times[pointed]!)}</text>
+                    <text>{nameOf(pointed)}</text>
                   </g>
                 </>
               )}

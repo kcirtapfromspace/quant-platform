@@ -10,6 +10,7 @@
 pub mod allocation;
 mod catalogue;
 pub mod coins;
+pub mod hourly;
 mod replay;
 
 pub use catalogue::{catalogue, PROGRAM_STOCKS};

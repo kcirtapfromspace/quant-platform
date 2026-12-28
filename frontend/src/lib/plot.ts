@@ -91,7 +91,8 @@ const periods: ((date: Date) => number)[] = [
   monthOf,
   // Weeks start on Monday, and the first day of 1970 was a Thursday.
   (date) => Math.floor((date.getTime() / DAY + 3) / 7),
-  (date) => date.getTime(),
+  (date) => Math.floor(date.getTime() / DAY / 3),
+  (date) => Math.floor(date.getTime() / DAY),
 ];
 const monthName = new Intl.DateTimeFormat('en-GB', { month: 'short', timeZone: 'UTC' });
 const dayName = new Intl.DateTimeFormat('en-GB', {

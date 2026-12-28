@@ -6,6 +6,9 @@ import type {
   CoinStrategy,
   Crypto,
   CryptoPosition,
+  Moment,
+  MomentGroup,
+  Moments,
   Preview,
   Wallet,
   WalletReport,
@@ -209,7 +212,9 @@ const coinStrategy = (
   key,
   name,
   rule: `The rule of ${name}.`,
+  tested: null,
   since: '2026-03-20',
+  every: 'day',
   account: { start: 5000, value: 5100, cash: 4000, highest: 5200, drawdown: 0.0192 },
   saved: 20,
   network_fees: 1.3,
@@ -239,6 +244,83 @@ const COIN_STRATEGIES = [
       { symbol: 'BTC', share: -0.2 },
       { symbol: 'ETH', share: 0 },
     ],
+  }),
+];
+
+const HOUR = DAY / 24;
+/** Finished hours, the last one ending at `LAST_DAY`. */
+const HOURS: Bar[] = Array.from({ length: 336 }, (_, i) => {
+  const close = 50_000 + 500 * Math.sin(i / 20);
+  return {
+    time: (LAST_DAY - (336 - i) * HOUR) / 1000,
+    open: close - 50,
+    high: close + 90,
+    low: close - 90,
+    close,
+    volume: 1e6,
+  };
+});
+
+const MOMENT: Moment = {
+  id: 'BTC-1774569600',
+  symbol: 'BTC',
+  side: 'long',
+  at: LAST_DAY,
+  price: 50_250,
+  day: 0.02,
+  ends_at: LAST_DAY + 2 * HOUR,
+  state: 'waiting',
+  offer: { price: 50_300, stop: 49_294, size: 2550, payment: 850, risk: 51 },
+  taken: null,
+  shadow: null,
+};
+const NO_MOMENTS: MomentGroup = { count: 0, finished: 0, won: 0, mean: null };
+const PAST: Moment[] = [
+  {
+    ...MOMENT,
+    id: 'ETH-2',
+    symbol: 'ETH',
+    side: 'short',
+    at: LAST_DAY - DAY,
+    state: 'skipped',
+    offer: null,
+    shadow: 3.25,
+  },
+  {
+    ...MOMENT,
+    id: 'BTC-1',
+    at: LAST_DAY - 5 * DAY,
+    state: 'taken',
+    offer: null,
+    taken: { entry: 48_000, stop: 47_040, risk: 50, result: -1.12, closed_at: LAST_DAY - 4 * DAY },
+    shadow: -1.05,
+  },
+];
+const MOMENTS: Moments = {
+  waiting: [MOMENT],
+  past: PAST,
+  taken: { count: 1, finished: 1, won: 0, mean: -1.05 },
+  skipped: { count: 1, finished: 1, won: 1, mean: 3.25 },
+  missed: NO_MOMENTS,
+  result: -1.12,
+};
+
+/** The two that decide every hour. */
+const hourly = (moments: Partial<Moments> = {}, more: Partial<CoinStrategy> = {}) => [
+  coinStrategy('wave', 'Wave', {
+    every: 'hour',
+    tested: 'It grew in past prices.',
+    decided: '2026-03-27T05:00:00Z',
+  }),
+  coinStrategy('moments', 'Your moments', {
+    every: 'hour',
+    tested: 'This is not proven.',
+    decided: '2026-03-27T05:00:00Z',
+    targets: [],
+    positions: [],
+    orders: [],
+    moments: { ...MOMENTS, ...moments },
+    ...more,
   }),
 ];
 
@@ -412,6 +494,7 @@ async function mockApi(page: Page, { acceptedKey = () => API_KEY, answers = {} }
     requests.push(path);
     const answer = { ...ANSWERS, ...answers }[path];
     if (answer !== undefined) return route.fulfill({ json: answer });
+    if (path.startsWith('/crypto/hours/')) return route.fulfill({ json: HOURS });
     if (path.startsWith('/history/') || path.startsWith('/crypto/history/'))
       return route.fulfill({ json: HISTORY });
     return route.fulfill({ status: 404, json: { error: `no answer for ${path}` } });
@@ -1317,6 +1400,106 @@ test.describe('crypto strategies', () => {
     await expect(running(page).first()).toContainText('Stopped by you');
   });
 
+  const withMoments = (...news: Parameters<typeof hourly>): Crypto => ({
+    ...CRYPTO,
+    strategies: [...COIN_STRATEGIES, ...hourly(...news)],
+  });
+  const moment = (page: Page) => page.getByRole('group', { name: 'Moment of BTC long' });
+
+  test('the hourly ones have a page of their own, without results by day', async ({ page }) => {
+    // Also while the results of the daily ones cannot be read.
+    const answers = { '/crypto': withMoments(), '/crypto/strategies/results': undefined };
+    await open(page, '/crypto', { answers });
+    await expect(page.getByText('Wave decides every hour.')).toBeVisible();
+    await page.getByRole('link', { name: 'Wave' }).click();
+    await expect(page).toHaveTitle('Wave – Quant');
+    await expect(page.getByText('It grew in past prices.')).toBeVisible();
+    await expect(
+      page.getByText(/^Last decided with the prices up to 2[67] Mar 2026, /),
+    ).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Orders of Wave' })).toBeVisible();
+    await expect(page.getByText('Were your answers good?')).toHaveCount(0);
+  });
+
+  test('a moment is announced, and taken once after a yes', async ({ page }) => {
+    const taken: Moment = {
+      ...MOMENT,
+      state: 'taken',
+      offer: null,
+      taken: { entry: 50_310, stop: 49_303.8, risk: 51, result: null, closed_at: null },
+    };
+    const position = { ...LONG, id: 'moments-BTC', size: 2550, gain: -2.5 };
+    const news = withMoments({ waiting: [], past: [taken, ...PAST] }, { positions: [position] });
+    const path = `/crypto/moments/${MOMENT.id}/take`;
+    await open(page, '/crypto', { answers: { '/crypto': withMoments(), [path]: news } });
+    const sent = changes(page);
+    await page.getByRole('link', { name: 'A moment waits for your answer' }).click();
+    await expect(page).toHaveURL(/\/strategies\/crypto\/moments$/);
+    await expect(page.getByText('This is not proven.')).toBeVisible();
+    await expect(moment(page).getByRole('img', { name: /^Hourly prices of BTC/ })).toBeVisible();
+    await expect(moment(page).locator('.lines')).toHaveText(
+      'Entry, about50,300.00Stop49,294.00 (−2.00%)Size$2,550.00You put in$850.00Lost at the stop$51.00',
+    );
+    await moment(page).getByRole('button', { name: 'Take BTC long' }).click();
+    await expect(dialog(page)).toContainText('A price that jumps over the stop loses more.');
+    // Pressing Enter too often takes nothing.
+    await page.keyboard.press('Enter');
+    await expect(dialog(page)).toHaveCount(0);
+    expect(sent.filter((path) => path.includes('moments'))).toEqual([]);
+    await moment(page).getByRole('button', { name: 'Take BTC long' }).click();
+    await dialog(page).getByRole('button', { name: 'Take it' }).click();
+    await expect(page.getByRole('heading', { name: 'BTC long: you are in' })).toBeVisible();
+    await expect(moment(page).locator('.lines')).toContainText('Stop now49,303.80');
+    await expect(page.getByRole('button', { name: /^Take/ })).toHaveCount(0);
+    expect(sent.filter((path) => path.includes('moments'))).toEqual([`/api/v1${path}`]);
+  });
+
+  test('a moment is skipped, and the answers are compared', async ({ page }) => {
+    const path = `/crypto/moments/${MOMENT.id}/skip`;
+    const skipped: Moment = { ...MOMENT, state: 'skipped', offer: null };
+    const news = withMoments({
+      waiting: [],
+      past: [skipped, ...PAST],
+      skipped: { count: 2, finished: 1, won: 1, mean: 3.25 },
+    });
+    await open(page, '/strategies/crypto/moments', {
+      answers: { '/crypto': withMoments(), [path]: news },
+    });
+    await moment(page).getByRole('button', { name: 'Skip BTC long' }).click();
+    await dialog(page).getByRole('button', { name: 'Skip it' }).click();
+    await expect(page.getByText('No moment waits for you.')).toBeVisible();
+    const rows = (name: string) => page.getByRole('region', { name }).locator('tbody tr');
+    await expect(rows('Moments by your answer')).toHaveText([
+      'Skipped21100%+3.25',
+      'Taken110%−1.05',
+      'Missed00––',
+    ]);
+    await expect(rows('Earlier moments')).toHaveText([
+      /BTCLong50,250\.00Skipped–Open$/,
+      /ETHShort50,250\.00Skipped–\+3\.25$/,
+      /BTCLong50,250\.00Taken−1\.12−1\.05$/,
+    ]);
+    await expect(page.getByText('Your own positions brought −1.12 on average')).toBeVisible();
+  });
+
+  test('says why a moment was not taken, and forgets one that is over', async ({ page }) => {
+    const { feeds } = await open(page, '/strategies/crypto/moments', {
+      answers: { '/crypto': withMoments() },
+    });
+    const error = 'GMX does not answer, so nothing was traded.';
+    await page.route('**/api/v1/crypto/moments/*/take', (route) =>
+      route.fulfill({ status: 503, json: { error } }),
+    );
+    await moment(page).getByRole('button', { name: 'Take BTC long' }).click();
+    await dialog(page).getByRole('button', { name: 'Take it' }).click();
+    await expect(dialog(page).getByRole('alert')).toHaveText(error);
+    const missed: Moment = { ...MOMENT, state: 'missed', offer: null };
+    const data = withMoments({ waiting: [], past: [missed, ...PAST] });
+    feeds[0]!.send(JSON.stringify({ type: 'crypto', data }));
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(moment(page)).toHaveCount(0);
+  });
+
   test('without strategies the page is as before', async ({ page }) => {
     const answers = { '/crypto': { ...CRYPTO, strategies: [], loss_limit: null } };
     await open(page, '/crypto', { answers });
@@ -1599,7 +1782,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
     test(`every page is accessible and fits, ${colorScheme}, ${device}`, async ({ page }) => {
       await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' });
       await page.setViewportSize({ width, height: 800 });
-      await open(page);
+      const strategies = [...COIN_STRATEGIES, ...hourly()];
+      await open(page, '/', { answers: { '/crypto': { ...CRYPTO, strategies } } });
       for (const path of [
         '/',
         '/markets',
@@ -1607,6 +1791,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         '/crypto',
         '/strategies',
         '/strategies/crypto',
+        '/strategies/crypto/wave',
+        '/strategies/crypto/moments',
         '/orders',
         '/signals',
       ]) {

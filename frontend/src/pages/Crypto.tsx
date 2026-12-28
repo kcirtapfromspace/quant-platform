@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
 import { Gain } from '../components/Gain';
+import { MomentNotice } from '../components/Moments';
 import PriceChart from '../components/PriceChart';
 import { Running } from '../components/Running';
 import { Section } from '../components/Section';
@@ -68,6 +69,7 @@ export default function CryptoPage() {
     <>
       <title>{`${coin.symbol} – Quant`}</title>
       <Problem crypto={crypto} />
+      <MomentNotice crypto={crypto} />
       <div className="desk">
         <article>
           <CoinHeader coin={coin} coins={coins} />

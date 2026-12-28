@@ -130,7 +130,10 @@ export interface CoinStrategy {
   key: string;
   name: string;
   rule: string;
+  /** What is known from past prices, for those that have no results to compare. */
+  tested: string | null;
   since: string;
+  every: 'day' | 'hour';
   account: Worth | null;
   /** The part of the value that is out of the strategy's reach. */
   saved: number;
@@ -147,11 +150,57 @@ export interface CoinStrategy {
   }[];
   /** Share of its money that it wants in each coin. Negative: a bet on a falling price. */
   targets: { symbol: string; share: number }[];
-  /** The last finished day that it has decided with. */
+  /** The last finished day that it has decided with, or the end of the last hour. */
   decided: string | null;
   stopped: { at: number; by: 'person' | 'loss' } | null;
   /** Why it could not do what it should. */
   problem: string | null;
+  /** Only for the strategy that asks before it opens a position. */
+  moments?: Moments;
+}
+
+/** A price left its range, and a person can take part or not. Results are multiples of the risk. */
+export interface Moment {
+  id: string;
+  symbol: string;
+  side: Side;
+  /** The end of the hour in which it happened, and the price then. */
+  at: number;
+  price: number;
+  /** How far the price goes on a normal day, as a fraction. */
+  day: number;
+  ends_at: number;
+  state: 'waiting' | 'taken' | 'skipped' | 'missed';
+  /** What taking it would do now, in dollars. */
+  offer: { price: number; stop: number; size: number; payment: number; risk: number } | null;
+  taken: {
+    entry: number;
+    stop: number;
+    risk: number;
+    result: number | null;
+    closed_at: number | null;
+  } | null;
+  /** What the rule made of it without a person, once that is over. */
+  shadow: number | null;
+}
+
+/** Moments with the same answer, by what the rule made of them. */
+export interface MomentGroup {
+  count: number;
+  finished: number;
+  won: number;
+  mean: number | null;
+}
+
+export interface Moments {
+  waiting: Moment[];
+  /** Newest first. */
+  past: Moment[];
+  taken: MomentGroup;
+  skipped: MomentGroup;
+  missed: MomentGroup;
+  /** What the positions really brought, on average. */
+  result: number | null;
 }
 
 /** The paper account for crypto. Times are in milliseconds, ratios are fractions. */
@@ -231,6 +280,14 @@ export const coinHistoryQuery = (symbol: string) =>
     refetchInterval: TEN_MINUTES,
   });
 
+/** Finished hours on Coinbase, oldest first. */
+export const coinHoursQuery = (symbol: string) =>
+  queryOptions({
+    queryKey: ['coin-hours', symbol],
+    queryFn: () => apiGet<Bar[]>(`/crypto/hours/${encodeURIComponent(symbol)}`),
+    refetchInterval: 60_000,
+  });
+
 /** What a trade would get now. Asks again while it is shown, because prices move. */
 export const previewQuery = (wish: Wish) =>
   queryOptions({
@@ -252,6 +309,11 @@ const strategy = (key: string, act: 'stop' | 'resume') =>
   apiPost<Crypto>(`/crypto/strategies/${encodeURIComponent(key)}/${act}`, {});
 export const stopStrategy = (key: string) => strategy(key, 'stop');
 export const resumeStrategy = (key: string) => strategy(key, 'resume');
+const answer = (id: string, act: 'take' | 'skip') =>
+  apiPost<Crypto>(`/crypto/moments/${encodeURIComponent(id)}/${act}`, {});
+/** Opens a position of play money with its stop. Doing it twice opens one. */
+export const takeMoment = (id: string) => answer(id, 'take');
+export const skipMoment = (id: string) => answer(id, 'skip');
 /** Stops every strategy and closes every position of the paper accounts. */
 export const everythingToCash = () => apiPost<Crypto>('/crypto/cash', {});
 

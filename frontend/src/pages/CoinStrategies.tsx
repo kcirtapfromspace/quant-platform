@@ -2,6 +2,7 @@ import { useSuspenseQuery } from '@tanstack/react-query';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
 import { GrowthChart } from '../components/GrowthChart';
+import { MomentNotice, Moments } from '../components/Moments';
 import { Running, State, Switch } from '../components/Running';
 import {
   coinResultsQuery,
@@ -9,6 +10,7 @@ import {
   type CoinBook,
   type CoinResults,
   type CoinStrategy,
+  type Crypto,
 } from '../lib/crypto';
 import { day, money, moment, price, share, whole } from '../lib/format';
 import { useRoute } from '../lib/router';
@@ -37,8 +39,46 @@ type Result = CoinResults['strategies'][number];
 export function CoinStrategies() {
   const { path } = useRoute();
   const { data: crypto } = useSuspenseQuery(cryptoQuery);
-  const { data: results } = useSuspenseQuery(coinResultsQuery);
   const key = coinStrategyAt(path);
+  const hourly = crypto.strategies.find((s) => s.key === key && s.every === 'hour');
+  // These have no results of every day, and must not wait for those of the others.
+  return hourly ? <Hourly strategy={hourly} crypto={crypto} /> : <Daily of={key} crypto={crypto} />;
+}
+
+function Hourly({ strategy, crypto }: { strategy: CoinStrategy; crypto: Crypto }) {
+  const { name, rule, tested, moments } = strategy;
+  return (
+    <>
+      <title>{`${name} – Quant`}</title>
+      <StrategiesHeader coins />
+      <section>
+        <h2>{name}</h2>
+        {moments && <Moments strategy={strategy} moments={moments} coins={crypto.coins} />}
+        <div className="desk">
+          <article>
+            <p>{rule}</p>
+            <p>{tested}</p>
+            <p className="muted">
+              It decides with the prices of Coinbase and trades play money at those of GMX.
+            </p>
+            <Orders of={strategy} />
+          </article>
+          <Now strategy={strategy} />
+        </div>
+      </section>
+      <section>
+        <h2>Running now</h2>
+        <Running crypto={crypto} />
+        <p>
+          <a href={COIN_STRATEGIES}>See how the daily ones did since 2017</a>
+        </p>
+      </section>
+    </>
+  );
+}
+
+function Daily({ of: key, crypto }: { of: string; crypto: Crypto }) {
+  const { data: results } = useSuspenseQuery(coinResultsQuery);
   const [hold, ...rules] = results.strategies;
   const chosen = key ? results.strategies.find((s) => s.key === key) : rules[0];
   if (!hold || !chosen) {
@@ -57,6 +97,7 @@ export function CoinStrategies() {
     <>
       <title>{key ? `${chosen.name} – Quant` : 'Crypto strategies – Quant'}</title>
       <StrategiesHeader coins />
+      <MomentNotice crypto={crypto} />
       <section>
         <h2>Running now</h2>
         <Running crypto={crypto} />
@@ -89,18 +130,23 @@ export function CoinStrategies() {
           </article>
           {live && <Now strategy={live} />}
         </div>
-        {live && live.orders.length > 0 && (
-          <DataTable
-            key={live.key}
-            caption={`Orders of ${live.name}`}
-            rows={live.orders}
-            columns={orderColumns}
-            rowKey={(order) => `${order.at} ${order.symbol}`}
-            sortedBy={{ label: 'Traded', descending: true }}
-          />
-        )}
+        {live && <Orders of={live} />}
       </section>
     </>
+  );
+}
+
+function Orders({ of: { key, name, orders } }: { of: CoinStrategy }) {
+  if (orders.length === 0) return null;
+  return (
+    <DataTable
+      key={key}
+      caption={`Orders of ${name}`}
+      rows={orders}
+      columns={orderColumns}
+      rowKey={(order) => `${order.at} ${order.symbol}`}
+      sortedBy={{ label: 'Traded', descending: true }}
+    />
   );
 }
 
@@ -171,7 +217,7 @@ function Growth({ chosen, hold, days }: { chosen: Result; hold: Result; days: st
 }
 
 function Now({ strategy }: { strategy: CoinStrategy }) {
-  const { account, targets, decided, saved, network_fees } = strategy;
+  const { account, targets, decided, saved, network_fees, every } = strategy;
   return (
     <aside className="holdings">
       <h3>Its account now</h3>
@@ -185,15 +231,16 @@ function Now({ strategy }: { strategy: CoinStrategy }) {
             {part === 0 ? 'None' : part < 0 ? `${share(-part)} short` : share(part)}
           </Line>
         ))}
-        <Line label="Saved from gains">{money(saved)}</Line>
+        {every === 'day' && <Line label="Saved from gains">{money(saved)}</Line>}
         <Line label="Network fees so far">{money(network_fees)}</Line>
       </dl>
       <div>
         <Switch strategy={strategy} />
       </div>
       <p className="muted">
-        {decided ? `Last decided with the prices up to ${day(decided)}. ` : ''}Written on{' '}
-        {day(strategy.since)}.
+        {decided &&
+          `Last decided with the prices up to ${every === 'day' ? day(decided) : moment(Date.parse(decided))}. `}
+        Written on {day(strategy.since)}.
       </p>
     </aside>
   );

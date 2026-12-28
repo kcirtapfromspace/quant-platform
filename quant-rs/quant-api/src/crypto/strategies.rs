@@ -1,8 +1,9 @@
 //! Strategies that trade on their own, each with its own play money in its own file.
 //!
 //! Once a day, after midnight UTC, a strategy decides with the finished days and trades at once, at
-//! GMX's prices, fees and network fee. It stays in cash after a person stopped it, or after it lost
-//! too much: then it sells everything and waits for a person.
+//! GMX's prices, fees and network fee. The wave does so every hour, and [`moments`] asks a person
+//! first. A strategy stays in cash after a person stopped it, or after it lost too much: then it
+//! sells everything and waits for a person.
 
 use axum::body::Bytes;
 use chrono::{DateTime, Days, NaiveDate};
@@ -10,14 +11,22 @@ use quant_strategy::coins::{
     self, coin_rules, hold_coins, replay_coins, replay_wallet, worth_a_trade, CoinBook, CoinRule,
     COINS, COIN_COST, LONG_COST, SAVED,
 };
+use quant_strategy::hourly::{wave, wave_is_off, HourlyRule, BREAKOUTS, HOURLY_COINS, WAVE};
 use rusqlite::OptionalExtension;
+use serde::Serializer;
 
-use super::*;
+use super::{
+    hours::HOUR,
+    moments::{self, MomentsView},
+    *,
+};
 
 /// Up to this much of its money a strategy pays for coins in full. For more it borrows.
 const MOST_USED: f64 = 0.9;
 /// In dollars. Smaller orders are not worth the network fee.
-const SMALLEST_ORDER: f64 = 10.0;
+pub(super) const SMALLEST_ORDER: f64 = 10.0;
+/// An hourly strategy says so when Coinbase has sent nothing new for this long.
+const OLDEST_HOUR: i64 = 2 * HOUR;
 const SHOWN_ORDERS: usize = 20;
 
 const TABLES: &str = "
@@ -41,7 +50,10 @@ pub struct StrategyView {
     pub key: &'static str,
     pub name: &'static str,
     pub rule: &'static str,
+    /// What is known from past prices, if the dashboard does not work it out itself.
+    pub tested: Option<&'static str>,
     pub since: NaiveDate,
+    pub every: Every,
     /// Missing until GMX has answered.
     pub account: Option<CryptoAccount>,
     /// The part of the value that is out of the strategy's reach.
@@ -52,11 +64,75 @@ pub struct StrategyView {
     pub orders: Vec<Order>,
     /// What it wants to hold, as a share of the money it works with. Negative: sold short.
     pub targets: Vec<Target>,
-    /// The last finished day that it has decided with.
-    pub decided: Option<NaiveDate>,
+    /// The last finished day or hour that it has decided with.
+    pub decided: Option<Until>,
     pub stopped: Option<Stop>,
     /// Why it could not do what it should, if so.
     pub problem: Option<String>,
+    /// Only for the strategy that asks a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moments: Option<MomentsView>,
+}
+
+/// How often a strategy decides.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    Day,
+    Hour,
+}
+
+/// Up to when a strategy knew the prices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Until {
+    /// To the end of this day.
+    Day(NaiveDate),
+    /// To this moment, the end of an hour.
+    Hour(i64),
+}
+
+impl Until {
+    /// In milliseconds.
+    pub fn end(self) -> i64 {
+        match self {
+            Self::Day(day) => {
+                let next = day.and_time(Default::default()) + Days::new(1);
+                next.and_utc().timestamp_millis()
+            }
+            Self::Hour(end) => end,
+        }
+    }
+}
+
+/// A strategy uses only one of the two. Sorted as texts, each kind is in the order of time.
+impl std::fmt::Display for Until {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Day(day) => write!(f, "{day}"),
+            Self::Hour(end) => {
+                let time = DateTime::from_timestamp_millis(*end).ok_or(std::fmt::Error)?;
+                write!(f, "{}", time.format("%Y-%m-%dT%H:%M:%SZ"))
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for Until {
+    type Err = chrono::ParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text.contains('T') {
+            let time = DateTime::parse_from_rfc3339(text)?;
+            return Ok(Self::Hour(time.timestamp_millis()));
+        }
+        Ok(Self::Day(text.parse()?))
+    }
+}
+
+impl Serialize for Until {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -91,23 +167,16 @@ pub enum StopReason {
 
 // ── The account of a strategy ─────────────────────────────────────────────────
 
-struct Account {
-    book: Book,
+pub(super) struct Account {
+    pub book: Book,
     saved: f64,
     /// Gains are saved from what is above this.
     mark: f64,
     /// The last month in which gains were saved.
     month: String,
     network_fees: f64,
-    decided: Option<NaiveDate>,
-    stopped: Option<Stop>,
-}
-
-/// What an order changes, apart from the position.
-struct Receipt<'a> {
-    order: Order,
-    /// The decision that is done with this order.
-    done: Option<&'a Target>,
+    pub decided: Option<Until>,
+    pub stopped: Option<Stop>,
 }
 
 impl Account {
@@ -144,12 +213,12 @@ impl Account {
             mark,
             month,
             network_fees,
-            decided: decided.map(|day| day.parse()).transpose()?,
+            decided: decided.map(|until| until.parse()).transpose()?,
             stopped: at.map(|at| Stop { at, by }),
         })
     }
 
-    fn position(&self, symbol: &str) -> Option<&Position> {
+    pub fn position(&self, symbol: &str) -> Option<&Position> {
         self.book.positions.iter().find(|p| p.symbol == symbol)
     }
 
@@ -178,40 +247,40 @@ impl Account {
         Ok(())
     }
 
-    fn is_done(&self, day: NaiveDate, symbol: &str) -> Result<bool> {
+    fn is_done(&self, until: Until, symbol: &str) -> Result<bool> {
         let found = self.book.file.query_row(
             "SELECT 1 FROM targets WHERE day = ?1 AND symbol = ?2",
-            params![day.to_string(), symbol],
+            params![until.to_string(), symbol],
             |_| Ok(()),
         );
         Ok(found.optional()?.is_some())
     }
 
-    fn note_target(&self, day: NaiveDate, target: &Target) -> Result<()> {
-        write_target(&self.book.file, day, target)?;
+    fn note_target(&self, until: Until, target: &Target) -> Result<()> {
+        write_target(&self.book.file, until, target)?;
         Ok(())
     }
 
-    fn note_decided(&mut self, day: NaiveDate) -> Result<()> {
-        let text = day.to_string();
+    fn note_decided(&mut self, until: Until) -> Result<()> {
+        let text = until.to_string();
         self.book
             .file
             .execute("UPDATE strategy SET decided = ?1", [text])?;
-        self.decided = Some(day);
+        self.decided = Some(until);
         Ok(())
     }
 
-    /// Writes down an order together with what it changed. `paid` is without the network fee.
+    /// Writes down an order together with what it changed, and with what `more` writes: all of it,
+    /// or nothing. `paid` is without the network fee.
     fn book_order(
         &mut self,
         id: &str,
         after: Option<Position>,
         closed: Option<&Trade>,
         paid: f64,
-        day: Option<NaiveDate>,
-        receipt: Receipt,
+        order: Order,
+        more: impl FnOnce(&Transaction) -> rusqlite::Result<()>,
     ) -> Result<()> {
-        let Receipt { order, done } = receipt;
         let fee = order.network_fee;
         self.book.change(id, after, closed, paid - fee, |file| {
             file.execute(
@@ -229,10 +298,7 @@ impl Account {
                 "UPDATE strategy SET network_fees = network_fees + ?1",
                 [fee],
             )?;
-            if let (Some(day), Some(target)) = (day, done) {
-                write_target(file, day, target)?;
-            }
-            Ok(())
+            more(file)
         })?;
         self.network_fees += fee;
         Ok(())
@@ -310,22 +376,41 @@ impl Account {
     }
 }
 
-fn write_target(file: &Connection, day: NaiveDate, target: &Target) -> rusqlite::Result<()> {
+fn write_target(file: &Connection, until: Until, target: &Target) -> rusqlite::Result<()> {
     file.execute(
         "INSERT INTO targets VALUES (?1, ?2, ?3)",
-        params![day.to_string(), target.symbol, target.share],
+        params![until.to_string(), target.symbol, target.share],
     )?;
     Ok(())
 }
 
 // ── A strategy at work ────────────────────────────────────────────────────────
 
+enum Rule {
+    Daily(CoinRule),
+    Wave,
+    /// Asks a person, see [`moments`].
+    Moments,
+}
+
+/// What a strategy wants to hold, and from when on it has to.
+struct Plan {
+    until: Until,
+    coins: &'static [&'static str],
+    /// Shares of the money, one for each of the coins.
+    shares: Vec<f64>,
+    /// Whether a coin is far enough from its share to pay for a trade.
+    is_off: fn(f64, f64) -> bool,
+}
+
 pub(super) struct Runner {
-    rule: CoinRule,
+    pub key: &'static str,
+    pub name: &'static str,
+    rule: Rule,
     loss_limit: f64,
     max_leverage: f64,
     /// Held while it trades, so a person who stops it and the strategy take turns.
-    account: Mutex<Account>,
+    pub account: Mutex<Account>,
     view: RwLock<StrategyView>,
 }
 
@@ -340,34 +425,79 @@ pub(super) fn open(
         start >= 100.0 && limit > 0.0 && limit < 1.0,
         "a strategy needs at least $100, and a loss limit between 0 and 1"
     );
-    (coin_rules().into_iter())
-        .map(|rule| {
-            let file = path.with_file_name(format!("strategy-{}.db", rule.key));
-            let account = Account::open(&file, start)?;
-            let view = StrategyView {
-                key: rule.key,
-                name: rule.name,
-                rule: rule.rule,
-                since: rule.since,
-                account: None,
-                saved: account.saved,
-                network_fees: account.network_fees,
-                positions: Vec::new(),
-                orders: Vec::new(),
-                targets: Vec::new(),
-                decided: account.decided,
-                stopped: account.stopped,
-                problem: None,
-            };
-            Ok(Runner {
-                rule,
-                loss_limit: limit,
-                max_leverage,
-                account: Mutex::new(account),
-                view: RwLock::new(view),
-            })
+    let open = |rule: Rule, about: About| -> Result<Runner> {
+        let file = path.with_file_name(format!("strategy-{}.db", about.key));
+        let account = Account::open(&file, start)?;
+        if let Rule::Moments = rule {
+            moments::prepare(&account)?;
+        }
+        let view = StrategyView {
+            key: about.key,
+            name: about.name,
+            rule: about.rule,
+            tested: about.tested,
+            since: about.since,
+            every: about.every,
+            account: None,
+            saved: account.saved,
+            network_fees: account.network_fees,
+            positions: Vec::new(),
+            orders: Vec::new(),
+            targets: Vec::new(),
+            decided: account.decided,
+            stopped: account.stopped,
+            problem: None,
+            moments: None,
+        };
+        Ok(Runner {
+            key: about.key,
+            name: about.name,
+            rule,
+            loss_limit: limit,
+            max_leverage,
+            account: Mutex::new(account),
+            view: RwLock::new(view),
         })
+    };
+    let daily = coin_rules().into_iter().map(|rule| {
+        let about = About {
+            key: rule.key,
+            name: rule.name,
+            rule: rule.rule,
+            tested: None,
+            since: rule.since,
+            every: Every::Day,
+        };
+        (Rule::Daily(rule), about)
+    });
+    let hourly = [(Rule::Wave, WAVE), (Rule::Moments, BREAKOUTS)];
+    let hourly = hourly.map(|(kind, rule)| (kind, About::from(rule)));
+    (daily.chain(hourly))
+        .map(|(rule, about)| open(rule, about))
         .collect()
+}
+
+/// What a person can know about a strategy before it has done anything.
+struct About {
+    key: &'static str,
+    name: &'static str,
+    rule: &'static str,
+    tested: Option<&'static str>,
+    since: NaiveDate,
+    every: Every,
+}
+
+impl From<HourlyRule> for About {
+    fn from(rule: HourlyRule) -> Self {
+        Self {
+            key: rule.key,
+            name: rule.name,
+            rule: rule.rule,
+            tested: Some(rule.tested),
+            since: rule.since,
+            every: Every::Hour,
+        }
+    }
 }
 
 impl Runner {
@@ -388,10 +518,15 @@ impl Runner {
         let problem = result.and(shown).err().map(|error| format!("{error:#}"));
         self.change_view(|view| {
             if let (Some(problem), None) = (&problem, &view.problem) {
-                warn!("the crypto strategy {}: {problem}", self.rule.key);
+                warn!("the crypto strategy {}: {problem}", self.key);
             }
             view.problem = problem;
         });
+    }
+
+    /// Whether this is the strategy that asks a person.
+    pub(super) fn asks(&self) -> bool {
+        matches!(self.rule, Rule::Moments)
     }
 
     async fn step(
@@ -409,29 +544,67 @@ impl Runner {
         }
         if account.stopped.is_none() && 1.0 - value / account.book.highest >= self.loss_limit {
             account.stop(StopReason::Loss)?;
-            warn!(
-                "the crypto strategy {} lost too much and stopped",
-                self.rule.key
-            );
+            warn!("the crypto strategy {} lost too much and stopped", self.key);
+        }
+        if self.asks() {
+            return self.mind_moments(desk, account, prices).await;
         }
         if account.stopped.is_some() {
             return self.sell_everything(desk, account, prices).await;
         }
-        let day = today() - Days::new(1);
-        if account.decided == Some(day) {
-            return Ok(());
+        match self.plan(desk, account.decided)? {
+            Some(plan) => self.follow(desk, account, prices, plan).await,
+            None => Ok(()),
         }
-        let Some(closes) = desk.closes()? else {
-            return Ok(());
-        };
-        // Just after midnight, GMX's newest days can still be those from before it.
-        if closes.days.last() != Some(&day) {
-            return Ok(());
+    }
+
+    /// What the rule says, if there are prices that it has not decided with.
+    fn plan(&self, desk: &Desk, decided: Option<Until>) -> Result<Option<Plan>> {
+        match &self.rule {
+            Rule::Daily(rule) => {
+                let day = today() - Days::new(1);
+                if decided == Some(Until::Day(day)) {
+                    return Ok(None);
+                }
+                // Just after midnight, GMX's newest days can still be those from before it.
+                let closes = desk.closes()?;
+                let Some(closes) = closes.filter(|c| c.days.last() == Some(&day)) else {
+                    return Ok(None);
+                };
+                let shares = (coins::targets(rule, &closes.closes).iter())
+                    .map(|targets| targets.last().copied().unwrap_or_default())
+                    .collect();
+                Ok(Some(Plan {
+                    until: Until::Day(day),
+                    coins: &COINS,
+                    shares,
+                    is_off: worth_a_trade,
+                }))
+            }
+            Rule::Wave => {
+                let Some(hours) = desk.hours() else {
+                    return Ok(None);
+                };
+                let until = Until::Hour(hours.end);
+                if decided == Some(until) {
+                    // Nothing to do, unless it should have heard more by now.
+                    return hours_are_new(hours.end).map(|()| None);
+                }
+                let shares = (hours.coins.iter())
+                    .map(|hours| {
+                        let closes: Vec<f64> = hours.iter().map(|hour| hour.close).collect();
+                        wave(&closes).last().copied().unwrap_or_default()
+                    })
+                    .collect();
+                Ok(Some(Plan {
+                    until,
+                    coins: &HOURLY_COINS,
+                    shares,
+                    is_off: wave_is_off,
+                }))
+            }
+            Rule::Moments => Ok(None),
         }
-        let shares: Vec<f64> = (coins::targets(&self.rule, &closes.closes).iter())
-            .map(|targets| targets.last().copied().unwrap_or_default())
-            .collect();
-        self.follow(desk, account, prices, day, &shares).await
     }
 
     /// Brings the account to what the rule says. If GMX fails halfway, the rest is done later.
@@ -440,44 +613,47 @@ impl Runner {
         desk: &Desk,
         account: &mut Account,
         prices: &Prices,
-        day: NaiveDate,
-        shares: &[f64],
+        plan: Plan,
     ) -> Result<()> {
-        account.save_gains(day, desk.valued(&account.book)?.1)?;
+        let until = plan.until;
+        // The wave lets its gains work.
+        if let Until::Day(day) = until {
+            account.save_gains(day, desk.valued(&account.book)?.1)?;
+        }
         let works = desk.valued(&account.book)?.1;
-        let used: f64 = shares.iter().map(|share| share.abs()).sum();
+        let used: f64 = plan.shares.iter().map(|share| share.abs()).sum();
         let leverage = (used / MOST_USED).max(1.0);
-        let mut plan = Vec::new();
-        for (symbol, &share) in COINS.iter().zip(shares) {
+        let mut steps = Vec::new();
+        for (symbol, share) in plan.coins.iter().zip(plan.shares) {
             let price = desk.known(symbol)?.1.middle();
             let held = account.position(symbol).map_or(0.0, |p| worth(p, price));
-            plan.push((*symbol, share, held));
+            steps.push((*symbol, share, held));
         }
         // What frees money comes before what needs it.
         let grows = |(_, share, held): &(&str, f64, f64)| share.abs() * works - held.abs();
-        plan.sort_by(|a, b| grows(a).total_cmp(&grows(b)));
-        for (symbol, share, held) in plan {
-            if account.is_done(day, symbol)? {
+        steps.sort_by(|a, b| grows(a).total_cmp(&grows(b)));
+        for (symbol, share, held) in steps {
+            if account.is_done(until, symbol)? {
                 continue;
             }
             let target = Target {
                 symbol: symbol.into(),
                 share,
             };
-            if !worth_a_trade(share, held / works) {
-                account.note_target(day, &target)?;
+            if !(plan.is_off)(share, held / works) {
+                account.note_target(until, &target)?;
                 continue;
             }
             let turned = held * share <= 0.0;
             if turned && held != 0.0 {
-                let done = (share == 0.0).then_some((day, &target));
+                let done = (share == 0.0).then_some((until, &target));
                 self.sell(desk, account, prices, symbol, 1.0, done).await?;
                 if share == 0.0 {
                     continue;
                 }
             }
             let (from, to) = (if turned { 0.0 } else { held.abs() }, share.abs() * works);
-            let done = (day, &target);
+            let done = (until, &target);
             if to < from {
                 let part = 1.0 - to / from;
                 self.sell(desk, account, prices, symbol, part, Some(done))
@@ -487,7 +663,7 @@ impl Runner {
                     .await?;
             }
         }
-        account.note_decided(day)
+        account.note_decided(until)
     }
 
     /// Makes a position larger by `size` dollars, or opens it.
@@ -498,66 +674,79 @@ impl Runner {
         prices: &Prices,
         size: f64,
         leverage: f64,
-        (day, target): (NaiveDate, &Target),
+        (until, target): (Until, &Target),
     ) -> Result<()> {
-        let (market, price, rates, rules) = desk.known(&target.symbol)?;
+        let (_, _, rates, _) = desk.known(&target.symbol)?;
         let (long, network_fee) = (target.share > 0.0, desk.network_fee()?);
-        desk.is_new(market, prices)?;
         let size = size.min(rates.room(long));
         let payment = (size / leverage).min(account.book.cash - network_fee);
         let size = size.min(payment * self.max_leverage);
         if size < SMALLEST_ORDER {
-            return account.note_target(day, target);
+            return account.note_target(until, target);
         }
-        let fill = desk.gmx.open(market, prices, long, size).await?;
         let wish = Wish {
             symbol: target.symbol.clone(),
             side: side(long),
             payment,
             leverage: size / payment,
         };
-        let held = account.position(&target.symbol).cloned();
+        self.add(desk, account, prices, wish, |file, _| {
+            write_target(file, until, target)
+        })
+        .await
+    }
+
+    /// Opens a position or makes it larger, together with what `more` writes down about it.
+    pub(super) async fn add(
+        &self,
+        desk: &Desk,
+        account: &mut Account,
+        prices: &Prices,
+        wish: Wish,
+        more: impl FnOnce(&Transaction, &Position) -> rusqlite::Result<()>,
+    ) -> Result<()> {
+        let (market, price, _, rules) = desk.known(&wish.symbol)?;
+        let (long, network_fee) = (wish.side == Side::Long, desk.network_fee()?);
+        let (payment, size) = (wish.payment, wish.payment * wish.leverage);
+        desk.is_new(market, prices)?;
+        let fill = desk.gmx.open(market, prices, long, size).await?;
+        let held = account.position(&wish.symbol).cloned();
         let id = match &held {
             Some(held) => held.id.clone(),
-            None => format!("{}-{}-{}", self.rule.key, target.symbol, now()),
+            None => format!("{}-{}-{}", self.key, wish.symbol, now()),
         };
-        let more = Position::open(id.clone(), &wish, price, fill, &rules, now());
+        let added = Position::open(id.clone(), &wish, price, fill, &rules, now());
         let order = Order {
             at: now(),
             symbol: wish.symbol,
             size: if long { size } else { -size },
             price: fill.price,
-            fee: payment - more.collateral,
+            fee: payment - added.collateral,
             network_fee,
         };
         let after = match held {
-            Some(held) => held.with(more),
-            None => more,
+            Some(held) => held.with(added.clone()),
+            None => added.clone(),
         };
         anyhow::ensure!(
             !after.must_close(price, &rules),
             "GMX would close the position at once"
         );
-        info!(
-            "the crypto strategy {} traded {}",
-            self.rule.key, order.symbol
-        );
-        let receipt = Receipt {
-            order,
-            done: Some(target),
-        };
-        account.book_order(&id, Some(after), None, -payment, Some(day), receipt)
+        info!("the crypto strategy {} traded {}", self.key, order.symbol);
+        account.book_order(&id, Some(after), None, -payment, order, |file| {
+            more(file, &added)
+        })
     }
 
     /// Closes a part of a position. 1 is all of it.
-    async fn sell(
+    pub(super) async fn sell(
         &self,
         desk: &Desk,
         account: &mut Account,
         prices: &Prices,
         symbol: &str,
         part: f64,
-        done: Option<(NaiveDate, &Target)>,
+        done: Option<(Until, &Target)>,
     ) -> Result<()> {
         let held = account.position(symbol).context("nothing to sell")?.clone();
         let (market, price, _, rules) = desk.known(symbol)?;
@@ -582,17 +771,14 @@ impl Runner {
             fee: trade.fees - (closed.payment - closed.collateral),
             network_fee,
         };
-        info!("the crypto strategy {} traded {symbol}", self.rule.key);
+        info!("the crypto strategy {} traded {symbol}", self.key);
         let after = (part < 1.0).then(|| held.part(1.0 - part));
-        let receipt = Receipt {
-            order,
-            done: done.map(|(_, target)| target),
-        };
-        let day = done.map(|(day, _)| day);
-        account.book_order(&held.id, after, Some(&trade), payout, day, receipt)
+        account.book_order(&held.id, after, Some(&trade), payout, order, |file| {
+            done.map_or(Ok(()), |(until, target)| write_target(file, until, target))
+        })
     }
 
-    async fn sell_everything(
+    pub(super) async fn sell_everything(
         &self,
         desk: &Desk,
         account: &mut Account,
@@ -605,10 +791,14 @@ impl Runner {
         Ok(())
     }
 
-    fn show(&self, desk: &Desk, account: &Account) -> Result<()> {
+    pub(super) fn show(&self, desk: &Desk, account: &Account) -> Result<()> {
         let (positions, works) = desk.valued(&account.book)?;
         let (book, value) = (&account.book, works + account.saved);
         let (orders, targets) = (account.orders()?, account.targets()?);
+        let moments = match self.asks() {
+            true => Some(moments::view(desk, account, works)?),
+            false => None,
+        };
         self.change_view(|view| {
             view.account = Some(CryptoAccount {
                 start: book.start,
@@ -624,6 +814,7 @@ impl Runner {
             view.targets = targets;
             view.decided = account.decided;
             view.stopped = account.stopped;
+            view.moments = moments;
         });
         Ok(())
     }
@@ -637,12 +828,15 @@ impl Runner {
             Ok(prices) => self.sell_everything(desk, &mut account, prices).await,
             Err(_) => Err(anyhow::anyhow!("GMX does not answer")),
         };
+        if self.asks() {
+            moments::tidy(&account, |_| None)?;
+        }
         let shown = self.show(desk, &account);
         sold.and(shown).map_err(|error| {
             warn!("could not sell everything: {error:#}");
             ApiError::Unavailable(format!(
                 "{} is stopped, but GMX does not answer. It sells everything as soon as GMX does.",
-                self.rule.name
+                self.name
             ))
         })
     }
@@ -672,6 +866,15 @@ fn worth(position: &Position, price: f64) -> f64 {
     }
 }
 
+/// Fails when Coinbase should have told about later hours.
+pub(super) fn hours_are_new(end: i64) -> Result<()> {
+    anyhow::ensure!(
+        now() - end < OLDEST_HOUR,
+        "Coinbase has sent no new hourly prices"
+    );
+    Ok(())
+}
+
 fn today() -> NaiveDate {
     DateTime::from_timestamp_millis(now()).map_or(NaiveDate::MIN, |time| time.date_naive())
 }
@@ -681,7 +884,7 @@ fn today() -> NaiveDate {
 impl Desk {
     fn runner(&self, key: &str) -> Result<&Runner, ApiError> {
         (self.runners.iter())
-            .find(|runner| runner.rule.key == key)
+            .find(|runner| runner.key == key)
             .ok_or_else(|| ApiError::NotFound("There is no such strategy".into()))
     }
 
@@ -721,15 +924,19 @@ impl Desk {
         }
     }
 
-    fn network_fee(&self) -> Result<f64> {
+    pub(super) fn network_fee(&self) -> Result<f64> {
         self.read_feed(|feed| feed.network_fee)
             .context("the network fee is not known yet")
     }
 
-    fn is_new(&self, market: &Market, prices: &Prices) -> Result<()> {
+    pub(super) fn is_new(&self, market: &Market, prices: &Prices) -> Result<()> {
         let age = now() - prices.time(market)? * 1000;
         anyhow::ensure!(age <= OLDEST_PRICE, "GMX's price is too old to trade at");
         Ok(())
+    }
+
+    pub(super) fn hours(&self) -> Option<Arc<Hours>> {
+        self.read_feed(|feed| feed.hours.clone())
     }
 
     /// The closes of all finished days, once the earlier ones are here.
@@ -874,12 +1081,12 @@ mod tests {
         let folder = tempfile::TempDir::new().unwrap();
         let mut book = account(&folder);
         book.book.highest = 9_000.0;
-        book.note_decided(day("2026-12-27")).unwrap();
+        book.note_decided(Until::Day(day("2026-12-27"))).unwrap();
         book.stop(StopReason::Loss).unwrap();
         book.stop(StopReason::Person).unwrap();
         let mut book = account(&folder);
         assert_eq!(book.stopped.unwrap().by, StopReason::Loss);
-        assert_eq!(book.decided, Some(day("2026-12-27")));
+        assert_eq!(book.decided, Some(Until::Day(day("2026-12-27"))));
 
         book.resume().unwrap();
         for book in [&book, &account(&folder)] {
@@ -894,7 +1101,7 @@ mod tests {
         let folder = tempfile::TempDir::new().unwrap();
         let book = account(&folder);
         let (today, target) = (
-            day("2026-12-27"),
+            Until::Day(day("2026-12-27")),
             Target {
                 symbol: "BTC".into(),
                 share: 0.3,
@@ -904,8 +1111,25 @@ mod tests {
         book.note_target(today, &target).unwrap();
         assert!(book.is_done(today, "BTC").unwrap());
         assert!(!book.is_done(today, "ETH").unwrap());
-        assert!(!book.is_done(day("2026-12-28"), "BTC").unwrap());
+        assert!(!(book.is_done(Until::Day(day("2026-12-28")), "BTC")).unwrap());
         assert!(book.note_target(today, &target).is_err());
         assert_eq!(book.targets().unwrap(), [target]);
+    }
+
+    #[test]
+    fn days_and_hours_are_kept_as_texts_in_the_order_of_time() {
+        let ends = [
+            Until::Day(day("2026-12-26")),
+            Until::Day(day("2027-01-02")),
+            Until::Hour(1_798_416_000_000),
+            Until::Hour(1_798_452_000_000),
+        ];
+        let texts = ends.map(|until| until.to_string());
+        assert_eq!(texts[2], "2026-12-28T00:00:00Z");
+        assert!(texts[..2].is_sorted() && texts[2..].is_sorted());
+        for (until, text) in ends.iter().zip(&texts) {
+            assert_eq!(text.parse::<Until>().unwrap(), *until);
+        }
+        assert_eq!(Until::Day(day("2026-12-27")).end(), 1_798_416_000_000);
     }
 }

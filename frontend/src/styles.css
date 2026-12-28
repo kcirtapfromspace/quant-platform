@@ -693,6 +693,11 @@
     }
   }
 
+  .answers {
+    display: flex;
+    gap: var(--s3);
+  }
+
   .chart {
     display: grid;
     gap: var(--s3);

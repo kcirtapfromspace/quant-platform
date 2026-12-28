@@ -156,6 +156,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/watchlist", get(routes::market::get_watchlist))
         .route("/crypto", get(routes::crypto::get_crypto))
         .route("/crypto/history/{symbol}", get(routes::crypto::get_history))
+        .route("/crypto/hours/{symbol}", get(routes::crypto::get_hours))
+        .route(
+            "/crypto/moments/{id}/take",
+            post(routes::crypto::take_moment),
+        )
+        .route(
+            "/crypto/moments/{id}/skip",
+            post(routes::crypto::skip_moment),
+        )
         .route("/crypto/preview", post(routes::crypto::preview))
         .route("/crypto/positions", post(routes::crypto::open))
         .route("/crypto/positions/{id}/close", post(routes::crypto::close))

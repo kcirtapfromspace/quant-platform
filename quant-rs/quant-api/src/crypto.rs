@@ -6,6 +6,8 @@
 //! person makes. The [`strategies`] pay it.
 
 mod history;
+mod hours;
+mod moments;
 mod strategies;
 
 use std::{
@@ -31,8 +33,11 @@ use crate::{
     AppState,
 };
 use history::Earlier;
+pub use hours::HourBar;
+use hours::Hours;
+pub use moments::{Group, MomentView, MomentsView, Offer, State, Taken};
 use strategies::Runner;
-pub use strategies::{Order, Stop, StopReason, StrategyView, Target};
+pub use strategies::{Every, Order, Stop, StopReason, StrategyView, Target, Until};
 
 const PAUSE: Duration = Duration::from_secs(5);
 // In milliseconds, like all times here.
@@ -65,7 +70,7 @@ pub struct StrategySettings {
     pub start: f64,
     /// A strategy sells everything and stops when it is this far below its highest value.
     pub loss_limit: f64,
-    /// Where the prices from before GMX come from. The default is Coinbase.
+    /// Where the prices from before GMX and those of every hour come from. The default is Coinbase.
     pub history: Option<String>,
 }
 
@@ -614,6 +619,8 @@ struct Feed {
     network_fee: Option<f64>,
     /// Daily prices from before GMX has any, once they are here.
     earlier: Option<Earlier>,
+    /// What Coinbase says about every hour, once it is here.
+    hours: Option<Arc<Hours>>,
     updated_at: Option<i64>,
 }
 
@@ -684,6 +691,17 @@ pub fn start(
             }
         }
     });
+    if let Some(address) = earlier.clone() {
+        let asking = state.clone();
+        tokio::spawn(async move {
+            let tell = |hours| {
+                if let Some(desk) = asking.crypto.0.get() {
+                    desk.change_feed(|feed| feed.hours = Some(hours));
+                }
+            };
+            hours::follow(address, tell).await;
+        });
+    }
     if let Some(address) = earlier {
         let asking = state.clone();
         let path = path.to_owned();
@@ -766,6 +784,11 @@ impl Desk {
     /// Daily prices, oldest first.
     pub fn days(&self, symbol: &str) -> Option<Vec<Candle>> {
         self.read_feed(|feed| feed.days.get(symbol).cloned())
+    }
+
+    /// Hourly prices of the last two weeks, oldest first.
+    pub fn hour_bars(&self, symbol: &str) -> Option<Vec<HourBar>> {
+        self.read_feed(|feed| feed.hours.clone())?.bars(symbol)
     }
 
     fn read_feed<T>(&self, read: impl FnOnce(&Feed) -> T) -> T {

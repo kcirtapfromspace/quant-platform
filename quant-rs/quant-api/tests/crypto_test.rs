@@ -44,11 +44,15 @@ struct Pretend {
     wallet_position: AtomicBool,
     /// Whether the price history from before GMX can be read.
     history_down: AtomicBool,
+    /// Whether BTC rises on Coinbase, and has just left its range. Otherwise no price moves there.
+    breaks_out: AtomicBool,
 }
 
 const OWNER: &str = "1111111111111111111111111111111111111111";
 const SOL_MARKET: &str = "2222222222222222222222222222222222222222";
 const SOL: &str = "3333333333333333333333333333333333333333";
+/// The one that GMX really has.
+const SOLANA: &str = "0x2bcC6D6CdBbDC0a4071e48bb3B969b06B3330c07";
 
 fn word(value: i128) -> String {
     let filler = if value < 0 { "f" } else { "0" };
@@ -67,6 +71,7 @@ async fn tickers(State(gmx): State<Arc<Pretend>>) -> Json<Value> {
         ticker(BTC, btc, 22),
         ticker(WBTC, btc, 22),
         ticker(ETH, 2_000, 12),
+        ticker(SOLANA, 100, 21),
         ticker(USDC, 1, 24),
         ticker(USDC_E, 1, 24),
         ticker(&format!("0x{SOL}"), 100, 21),
@@ -85,6 +90,7 @@ async fn infos() -> Json<Value> {
         { "marketToken": "0x0000000000000000000000000000000000000001" },
         market("0x47c031236e19d024b42f8AE6780E44A573170703"),
         market("0x70d95587d40A2caf56bd97485aB3Eec10Bee6336"),
+        market("0x09400D9DB990D5ed3f35D7be61DfAEB900Af03C9"),
     ]}))
 }
 
@@ -135,6 +141,38 @@ async fn candles(Query(coin): Query<Coin>) -> Json<Value> {
 struct Span {
     start: String,
     end: String,
+    granularity: i64,
+}
+
+const HOUR: i64 = 3_600;
+
+/// The hours of a coin. BTC rises a little every hour, and by 2% in the last one, up to $50,000.
+fn hours(breaks_out: bool, symbol: &str, span: &Span) -> Json<Value> {
+    let time = |text: &str| {
+        let time = chrono::DateTime::parse_from_rfc3339(text).unwrap();
+        time.timestamp()
+    };
+    let (first, end) = (time(&span.start), time(&span.end));
+    assert!(end - first < 300 * HOUR);
+    // The one that is not over yet.
+    let current = chrono::Utc::now().timestamp() / HOUR * HOUR;
+    let first = (first + HOUR - 1) / HOUR * HOUR;
+    let hours: Vec<Value> = (first..=end.min(current))
+        .step_by(HOUR as usize)
+        .map(|time| {
+            let ago = (current - time) / HOUR;
+            let (close, volume) = match ago {
+                _ if !breaks_out || symbol != "BTC" => (1_000.0, 1.0),
+                ..=1 => (50_000.0, 900.0),
+                _ => {
+                    let swing = if ago % 2 == 0 { 0.998 } else { 1.0 };
+                    (49_000.0 * (1.0 - 5e-5 * ago as f64) * swing, 100.0)
+                }
+            };
+            json!([time, close, close, close, close, volume])
+        })
+        .collect();
+    Json(json!(hours))
 }
 
 /// The pretend Coinbase.
@@ -145,6 +183,10 @@ async fn earlier(
 ) -> Result<Json<Value>, StatusCode> {
     if gmx.history_down.load(Ordering::Relaxed) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if span.granularity == HOUR {
+        let breaks_out = gmx.breaks_out.load(Ordering::Relaxed);
+        return Ok(hours(breaks_out, product.trim_end_matches("-USD"), &span));
     }
     let day = |text: &str| text[..10].parse::<NaiveDate>().unwrap();
     let (first, last) = (day(&span.start), day(&span.end));
@@ -347,11 +389,19 @@ async fn started() -> Fixture {
 }
 
 async fn begin(new_state: fn(&tempfile::TempDir, &str) -> Arc<AppState>) -> Fixture {
+    begin_with(new_state, false).await
+}
+
+async fn begin_with(
+    new_state: fn(&tempfile::TempDir, &str) -> Arc<AppState>,
+    breaks_out: bool,
+) -> Fixture {
     let gmx = Arc::new(Pretend {
         btc: AtomicU64::new(50_000),
         chain_down: AtomicBool::new(false),
         wallet_position: AtomicBool::new(false),
         history_down: AtomicBool::new(false),
+        breaks_out: AtomicBool::new(breaks_out),
     });
     let app = Router::new()
         .route("/prices/tickers", get(tickers))
@@ -802,6 +852,12 @@ fn strategy<'a>(view: &'a Value, key: &str) -> &'a Value {
     all.iter().find(|strategy| strategy["key"] == key).unwrap()
 }
 
+/// Those that decide once a day. The others do nothing while no price moves on Coinbase.
+fn daily(view: &Value) -> impl Iterator<Item = &Value> {
+    let all = view["strategies"].as_array().unwrap();
+    all.iter().filter(|strategy| strategy["every"] == "day")
+}
+
 fn all_decided(view: &Value) -> bool {
     let all = view["strategies"].as_array().unwrap();
     !all.is_empty() && all.iter().all(|strategy| strategy["decided"].is_string())
@@ -958,12 +1014,8 @@ async fn a_strategy_that_loses_too_much_stops_on_its_own() {
         ("quant_crypto_strategy_stopped{strategy=\"slow\"}", 1.0),
         ("quant_crypto_strategies_stopped_by_loss", 4.0),
     ];
-    gmx.until(|view| {
-        let all = view["strategies"].as_array().unwrap();
-        all.iter()
-            .all(|strategy| strategy["stopped"]["by"] == "loss")
-    })
-    .await;
+    gmx.until(|view| daily(view).all(|strategy| strategy["stopped"]["by"] == "loss"))
+        .await;
     for (name, expected) in figures {
         assert_eq!(figure(&gmx.state, name).await, Some(expected), "{name}");
     }
@@ -996,8 +1048,8 @@ async fn everything_goes_to_cash_also_when_gmx_is_silent_at_first() {
     let view = gmx.view().await;
     for strategy in view["strategies"].as_array().unwrap() {
         assert_eq!(strategy["stopped"]["by"], "person");
-        assert!(len(&strategy["positions"]) > 0);
     }
+    assert!(daily(&view).all(|strategy| len(&strategy["positions"]) > 0));
 
     // Nobody presses again: the strategies sell on their own.
     gmx.gmx.chain_down.store(false, Ordering::Relaxed);
@@ -1070,4 +1122,343 @@ async fn the_strategies_need_the_key_and_a_json_body_too() {
     let view = gmx.view().await;
     assert_eq!(strategy(&view, "slow")["stopped"], json!(null));
     assert_eq!(len(&strategy(&view, "slow")["positions"]), 1);
+}
+
+// ── Strategies that decide every hour ─────────────────────────────────────────
+
+/// With a moment that waits: BTC has just left its range on Coinbase.
+async fn with_a_moment() -> (Fixture, Value) {
+    let gmx = begin_with(new_state_with_strategies, true).await;
+    let view = gmx.until(|view| len(&moments(view)["waiting"]) == 1).await;
+    let moment = moments(&view)["waiting"][0].clone();
+    (gmx, moment)
+}
+
+fn moments(view: &Value) -> &Value {
+    &strategy(view, "moments")["moments"]
+}
+
+/// What a moment brought, once its position is closed.
+fn result(view: &Value) -> Option<f64> {
+    moments(view)["past"][0]["taken"]["result"].as_f64()
+}
+
+impl Fixture {
+    async fn answer(&self, moment: &Value, answer: &str) -> (StatusCode, Value) {
+        let path = format!("/moments/{}/{answer}", moment["id"].as_str().unwrap());
+        self.send("POST", &path, json!({})).await
+    }
+
+    /// Another server with the files as they are now. The one before never ends in these tests, so it
+    /// keeps files of its own.
+    fn restart(&mut self) {
+        let folder = tempfile::TempDir::new().unwrap();
+        for file in std::fs::read_dir(self.folder.path()).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), folder.path().join(file.file_name())).unwrap();
+        }
+        self.state = new_state_with_strategies(&folder, &self.address);
+        self.folder = folder;
+    }
+
+    fn change_moments(&self, change: &str) {
+        let path = self.folder.path().join("strategy-moments.db");
+        let file = rusqlite::Connection::open(path).unwrap();
+        file.busy_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(file.execute(change, []).unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_wave_follows_every_hour_and_trades_it_once() {
+    let mut gmx = begin_with(new_state_with_strategies, true).await;
+    let view = gmx
+        .until(|view| strategy(view, "wave")["decided"].is_string())
+        .await;
+    let wave = strategy(&view, "wave");
+    assert_eq!(wave["every"], "hour");
+    let hour = chrono::Utc::now().timestamp() / HOUR * HOUR;
+    let decided_at = wave["decided"].clone();
+    let decided = chrono::DateTime::parse_from_rfc3339(decided_at.as_str().unwrap()).unwrap();
+    assert_eq!(decided.timestamp(), hour);
+    // BTC rises and the others stay where they are.
+    let shares: Vec<f64> = (wave["targets"].as_array().unwrap().iter())
+        .map(|target| number(&target["share"]))
+        .collect();
+    assert_eq!((shares.len(), shares[1], shares[2]), (3, 0.0, 0.0));
+    assert!((0.05..0.67).contains(&shares[0]), "{shares:?}");
+    assert_eq!((len(&wave["positions"]), len(&wave["orders"])), (1, 1));
+    near(&wave["positions"][0]["size"], shares[0] * 5_000.0);
+
+    gmx.restart();
+    let again = gmx.until(|view| len(&strategy(view, "wave")["positions"]) == 1);
+    let again = again.await;
+    for part in ["orders", "targets", "decided"] {
+        assert_eq!(strategy(&again, "wave")[part], wave[part]);
+    }
+    let figure = |name: &'static str| figure(&gmx.state, name);
+    assert_eq!(
+        figure("quant_crypto_strategy_decided_timestamp_seconds{strategy=\"wave\"}").await,
+        Some(hour as f64)
+    );
+
+    // As if that had been an hour ago. In this hour the rise is gone, so the coin is sold.
+    gmx.gmx.breaks_out.store(false, Ordering::Relaxed);
+    let earlier = chrono::DateTime::from_timestamp(hour - HOUR, 0).unwrap();
+    let earlier = earlier.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let file = rusqlite::Connection::open(gmx.folder.path().join("strategy-wave.db")).unwrap();
+    file.execute("UPDATE strategy SET decided = ?1", [&earlier])
+        .unwrap();
+    file.execute("UPDATE targets SET day = ?1", [&earlier])
+        .unwrap();
+    drop(file);
+    gmx.restart();
+    let sold = |view: &Value| {
+        let wave = strategy(view, "wave");
+        wave["decided"] == decided_at && len(&wave["orders"]) == 2
+    };
+    let view = gmx.until(sold).await;
+    let wave = strategy(&view, "wave");
+    assert_eq!(len(&wave["positions"]), 0);
+    let shares = wave["targets"].as_array().unwrap().iter();
+    assert!(shares
+        .map(|t| number(&t["share"]))
+        .all(|share| share == 0.0));
+}
+
+#[tokio::test]
+async fn everything_to_cash_stops_the_wave_too() {
+    let gmx = begin_with(new_state_with_strategies, true).await;
+    gmx.until(|view| len(&strategy(view, "wave")["positions"]) == 1)
+        .await;
+    let (status, view) = gmx.send("POST", "/cash", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let wave = strategy(&view, "wave");
+    assert_eq!((len(&wave["positions"]), len(&wave["orders"])), (0, 2));
+    assert_eq!(wave["stopped"]["by"], "person");
+}
+
+#[tokio::test]
+async fn a_moment_says_what_it_would_do_and_can_be_skipped() {
+    let (gmx, moment) = with_a_moment().await;
+    assert_eq!(
+        (&moment["symbol"], &moment["side"]),
+        (&json!("BTC"), &json!("long"))
+    );
+    assert_eq!(moment["state"], "waiting");
+    let day = number(&moment["day"]);
+    assert!((0.01..0.02).contains(&day), "{day}");
+    let offer = &moment["offer"];
+    near(&offer["price"], 50_000.0);
+    near(&offer["stop"], 50_000.0 * (1.0 - day));
+    near(&offer["risk"], 50.0);
+    near(&offer["size"], 50.0 / day);
+    near(&offer["payment"], 50.0 / day / 3.0);
+    assert_eq!(
+        number(&moment["ends_at"]) - number(&moment["at"]),
+        7_200_000.0
+    );
+    let waiting = "quant_crypto_moments_waiting";
+    assert_eq!(figure(&gmx.state, waiting).await, Some(1.0));
+
+    let (status, hours) = gmx.send("GET", "/hours/BTC", json!(null)).await;
+    assert_eq!((status, len(&hours)), (StatusCode::OK, 14 * 24));
+    near(&hours[335]["close"], 50_000.0);
+    assert_eq!(
+        number(&hours[335]["time"]) * 1000.0 + 3.6e6,
+        number(&moment["at"])
+    );
+    let (status, _) = gmx.send("GET", "/hours/DOGE", json!(null)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for _ in 0..2 {
+        let (status, view) = gmx.answer(&moment, "skip").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(len(&moments(&view)["waiting"]), 0);
+        assert_eq!(moments(&view)["past"][0]["state"], "skipped");
+        assert_eq!(moments(&view)["skipped"]["count"], 1);
+    }
+    let (status, answer) = gmx.answer(&moment, "take").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer["error"].as_str().unwrap().contains("have skipped"));
+    assert_eq!(len(&strategy(&gmx.view().await, "moments")["positions"]), 0);
+    assert_eq!(figure(&gmx.state, waiting).await, Some(0.0));
+    let (status, _) = gmx.send("POST", "/moments/BTC-1/take", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_moment_that_is_taken_twice_opens_one_position_whose_stop_follows_the_price() {
+    let (mut gmx, moment) = with_a_moment().await;
+    let (one, two) = tokio::join!(gmx.answer(&moment, "take"), gmx.answer(&moment, "take"));
+    assert_eq!((one.0, two.0), (StatusCode::OK, StatusCode::OK));
+    let view = gmx.view().await;
+    let it = strategy(&view, "moments");
+    assert_eq!((len(&it["positions"]), len(&it["orders"])), (1, 1));
+    let taken = moments(&view)["past"][0]["taken"].clone();
+    // The effect on the market makes the price 0.1% worse. The stop starts from what was paid.
+    let (entry, day) = (number(&taken["entry"]), number(&moment["day"]));
+    near(&taken["stop"], entry * (1.0 - day));
+    near(&it["positions"][0]["size"], 50.0 / day);
+    near(&taken["risk"], 50.0);
+    let limit = number(&it["positions"][0]["liquidation_price"]);
+    assert!(limit < number(&taken["stop"]) - 5_000.0, "{limit}");
+    let (status, _) = gmx.answer(&moment, "skip").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // The stop is four normal days behind the best price, also after a restart.
+    gmx.gmx.btc.store(60_000, Ordering::Relaxed);
+    let follows = 60_000.0 - 4.0 * day * entry;
+    let moved = |view: &Value| number(&moments(view)["past"][0]["taken"]["stop"]) > 55_000.0;
+    let view = gmx.until(moved).await;
+    near(&moments(&view)["past"][0]["taken"]["stop"], follows);
+    gmx.gmx.btc.store(follows as u64 + 1, Ordering::Relaxed);
+    gmx.restart();
+    let view = gmx
+        .until(|view| strategy(view, "moments")["account"].is_object())
+        .await;
+    near(&moments(&view)["past"][0]["taken"]["stop"], follows);
+    assert_eq!(len(&strategy(&view, "moments")["positions"]), 1);
+
+    gmx.gmx.btc.store(follows as u64 - 1, Ordering::Relaxed);
+    let view = gmx.until(|view| result(view).is_some()).await;
+    let it = strategy(&view, "moments");
+    assert_eq!((len(&it["positions"]), len(&it["orders"])), (0, 2));
+    let (value, brought) = (number(&it["account"]["value"]), result(&view).unwrap());
+    // What it brought is what the account gained, in parts of the $50 at risk.
+    assert!(
+        (brought - (value - 5_000.0) / 50.0).abs() < 1e-6,
+        "{brought}"
+    );
+    // Fees, the effect on the market and the network fee are about a third of the $50.
+    let ideal = (follows - entry) / (day * entry);
+    assert!(
+        (ideal - 0.4..ideal).contains(&brought),
+        "{brought} of {ideal}"
+    );
+    assert_eq!(moments(&view)["result"], json!(brought));
+    assert!(moments(&view)["past"][0]["taken"]["closed_at"].is_i64());
+    // The rule's own trade is still open, so there is no score yet.
+    assert_eq!(moments(&view)["taken"]["count"], 1);
+    assert_eq!(moments(&view)["taken"]["finished"], 0);
+}
+
+#[tokio::test]
+async fn a_price_that_jumps_over_the_stop_costs_more_and_a_silent_chain_only_delays_the_sale() {
+    let (gmx, moment) = with_a_moment().await;
+    gmx.gmx.chain_down.store(true, Ordering::Relaxed);
+    let (status, answer) = gmx.answer(&moment, "take").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let nothing = answer["error"].as_str().unwrap();
+    assert!(nothing.contains("nothing was traded"));
+    assert_eq!(len(&moments(&gmx.view().await)["waiting"]), 1);
+    gmx.gmx.chain_down.store(false, Ordering::Relaxed);
+    assert_eq!(gmx.answer(&moment, "take").await.0, StatusCode::OK);
+
+    // The price falls by a tenth at once, while the chain is silent.
+    gmx.gmx.chain_down.store(true, Ordering::Relaxed);
+    gmx.gmx.btc.store(45_000, Ordering::Relaxed);
+    let view = gmx
+        .until(|view| strategy(view, "moments")["problem"].is_string())
+        .await;
+    assert_eq!(len(&strategy(&view, "moments")["positions"]), 1);
+    gmx.gmx.chain_down.store(false, Ordering::Relaxed);
+    let view = gmx.until(|view| result(view).is_some()).await;
+    let (day, brought) = (number(&moment["day"]), result(&view).unwrap());
+    assert!(
+        (-0.1 / day - 0.4..-0.1 / day).contains(&brought),
+        "{brought}"
+    );
+    // A tenth of the position and the costs, and not more.
+    let lost = 5_000.0 - number(&strategy(&view, "moments")["account"]["value"]);
+    let size = 50.0 / day;
+    assert!(
+        (0.1 * size..0.105 * size + 1.0).contains(&lost),
+        "{lost} of {size}"
+    );
+}
+
+#[tokio::test]
+async fn a_moment_is_missed_when_nobody_answers_or_the_price_goes_back() {
+    for late in [true, false] {
+        let (gmx, moment) = with_a_moment().await;
+        if late {
+            gmx.change_moments("UPDATE moments SET ends_at = 1");
+        } else {
+            gmx.gmx.btc.store(48_000, Ordering::Relaxed);
+        }
+        // Whether it was noticed before or not.
+        let (status, answer) = gmx.answer(&moment, "take").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(answer["error"].as_str().unwrap().contains("too late"));
+        let view = gmx.view().await;
+        assert_eq!(moments(&view)["past"][0]["state"], "missed");
+        assert_eq!(moments(&view)["missed"]["count"], 1);
+        assert_eq!(
+            gmx.answer(&moment, "skip").await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(len(&strategy(&view, "moments")["orders"]), 0);
+    }
+}
+
+#[tokio::test]
+async fn everything_to_cash_and_a_stop_end_moments_too() {
+    let (gmx, moment) = with_a_moment().await;
+    assert_eq!(gmx.answer(&moment, "take").await.0, StatusCode::OK);
+    let (status, view) = gmx.send("POST", "/cash", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let it = strategy(&view, "moments");
+    assert_eq!((len(&it["positions"]), len(&it["orders"])), (0, 2));
+    assert_eq!(it["account"]["cash"], it["account"]["value"]);
+    // Only the costs: 0.4% of the size, and twice the network fee.
+    let costs = 50.0 / number(&moment["day"]) * 0.004 + 1.0;
+    assert!((result(&view).unwrap() + costs / 50.0).abs() < 0.01);
+
+    let (gmx, moment) = with_a_moment().await;
+    let (status, view) = gmx
+        .send("POST", "/strategies/moments/stop", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(moments(&view)["past"][0]["state"], "missed");
+    assert_eq!(
+        gmx.answer(&moment, "take").await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let (status, view) = gmx
+        .send("POST", "/strategies/moments/resume", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(strategy(&view, "moments")["stopped"], json!(null));
+    // The same hour does not make another one.
+    tokio::time::sleep(Duration::from_millis(6_000)).await;
+    let view = gmx.view().await;
+    assert_eq!(
+        (
+            len(&moments(&view)["waiting"]),
+            len(&moments(&view)["past"])
+        ),
+        (0, 1)
+    );
+}
+
+#[tokio::test]
+async fn moments_need_the_key_and_a_json_body_too() {
+    let (gmx, moment) = with_a_moment().await;
+    for (key, kind, expected) in [
+        ("wrong", "application/json", StatusCode::UNAUTHORIZED),
+        ("secret", "text/plain", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+    ] {
+        for answer in ["take", "skip"] {
+            let id = moment["id"].as_str().unwrap();
+            let request = Request::post(format!("/api/v1/crypto/moments/{id}/{answer}"))
+                .header("x-api-key", key)
+                .header("content-type", kind)
+                .body(Body::from("{}"))
+                .unwrap();
+            let answer = build_router(gmx.state.clone()).oneshot(request).await;
+            assert_eq!(answer.unwrap().status(), expected);
+        }
+    }
+    assert_eq!(len(&moments(&gmx.view().await)["waiting"]), 1);
 }

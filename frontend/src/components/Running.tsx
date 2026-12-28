@@ -22,14 +22,11 @@ export function Running({ crypto }: { crypto: Crypto }) {
   const values = strategies.flatMap(({ account }) => account ?? []);
   const total = values.reduce((sum, { value }) => sum + value, 0);
   const start = values.reduce((sum, account) => sum + account.start, 0);
-  const running = strategies.filter(({ stopped }) => !stopped).length;
   const troubled = strategies.filter(({ problem }) => problem);
   return (
     <>
       <p>
-        Play money, at GMX’s live prices, fees and network fee.{' '}
-        {running > 0 &&
-          `They decide once a day, next ${soonAt(nextMidnight())}, and trade right after.`}{' '}
+        Play money, at GMX’s live prices, fees and network fee. {rhythm(strategies)}{' '}
         {loss_limit !== null &&
           `One that falls ${share(loss_limit)} below its highest value sells everything and stops.`}
       </p>
@@ -68,6 +65,21 @@ export function Running({ crypto }: { crypto: Crypto }) {
       />
     </>
   );
+}
+
+/** When those that run decide. */
+function rhythm(strategies: CoinStrategy[]): string {
+  const running = strategies.filter(({ stopped }) => !stopped);
+  const daily = running.some(({ every }) => every === 'day');
+  const hourly = running.filter(({ every, moments }) => every === 'hour' && !moments);
+  const asking = running.filter(({ moments }) => moments);
+  return [
+    daily && `The daily ones decide next ${soonAt(nextMidnight())}, and trade right after.`,
+    ...hourly.map(({ name }) => `${name} decides every hour.`),
+    ...asking.map(({ name }) => `${name} looks every hour too, but asks you before it buys.`),
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 const soonAt = (time: number) => {
@@ -151,7 +163,7 @@ export function State({ of: { stopped, decided } }: { of: CoinStrategy }) {
 }
 
 export function Switch({ strategy }: { strategy: CoinStrategy }) {
-  const { key, name, stopped, positions } = strategy;
+  const { key, name, stopped, positions, moments } = strategy;
   if (stopped) {
     return (
       <ConfirmButton
@@ -164,8 +176,10 @@ export function Switch({ strategy }: { strategy: CoinStrategy }) {
         shownBy={cryptoQuery.queryKey}
       >
         <p>
-          It decides at once and buys what its rule says now. Its loss limit counts from the value
-          that it has now.
+          {moments
+            ? 'It asks you again at the next breakout.'
+            : 'It decides at once and buys what its rule says now.'}{' '}
+          Its loss limit counts from the value that it has now.
         </p>
       </ConfirmButton>
     );
@@ -183,6 +197,7 @@ export function Switch({ strategy }: { strategy: CoinStrategy }) {
       <p>
         It closes {countOf(positions.length, 'position')} at the price of this moment, and stays in
         cash until you resume it.
+        {moments && moments.waiting.length > 0 && ' The moment that waits for you is then missed.'}
       </p>
     </ConfirmButton>
   );

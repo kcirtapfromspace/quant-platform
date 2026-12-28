@@ -761,13 +761,14 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
         );
         each(
             "quant_crypto_strategy_decided_timestamp_seconds",
-            "The end of the last day that a crypto strategy has decided with. 0 means none.",
-            |s| {
-                let end = s.decided.and_then(|day| day.succ_opt());
-                Some(end.map_or(0.0, |day| {
-                    day.and_time(Default::default()).and_utc().timestamp() as f64
-                }))
-            },
+            "The end of the last day or hour that a crypto strategy has decided with. 0 means none.",
+            |s| Some(s.decided.map_or(0.0, |until| until.end() as f64 / 1000.0)),
+        );
+        let moments = crypto.strategies.iter().find_map(|s| s.moments.as_ref());
+        gauge(
+            "quant_crypto_moments_waiting",
+            "Moments that wait for a person to take or to skip them.",
+            &[("", moments.map(|moments| moments.waiting.len() as f64))],
         );
         let lost = |s: &&StrategyView| s.stopped.is_some_and(|stop| stop.by == StopReason::Loss);
         gauge(

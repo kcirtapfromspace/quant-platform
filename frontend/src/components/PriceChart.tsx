@@ -114,7 +114,7 @@ function reach(step: number) {
 }
 
 /** Rising candles are hollow and falling ones filled, so they differ without color too. */
-function Candles({ bars, scale: { x, y, step, first, last } }: MarksProps) {
+export function Candles({ bars, scale: { x, y, step, first, last } }: MarksProps) {
   const side = reach(step);
   let up = '';
   let down = '';

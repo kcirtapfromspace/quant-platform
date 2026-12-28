@@ -13,7 +13,7 @@ use tracing::{info, warn};
 
 use crate::gmx::Candle;
 
-const COINBASE: &str = "https://api.exchange.coinbase.com";
+pub(super) const COINBASE: &str = "https://api.exchange.coinbase.com";
 /// GMX has prices from this day on.
 const GMX_BEGINS: NaiveDate = NaiveDate::from_ymd_opt(2021, 10, 25).expect("a valid day");
 /// Coinbase sends at most this many days at once.

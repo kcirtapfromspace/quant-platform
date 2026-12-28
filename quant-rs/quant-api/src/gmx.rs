@@ -34,7 +34,7 @@ pub struct Market {
     decimals: i32,
 }
 
-pub const MARKETS: [Market; 2] = [
+pub const MARKETS: [Market; 3] = [
     Market {
         symbol: "BTC",
         address: "47c031236e19d024b42f8AE6780E44A573170703",
@@ -50,6 +50,14 @@ pub const MARKETS: [Market; 2] = [
         long: "82aF49447D8a07e3bd95BD0d56f35241523fBab1",
         short: "af88d065e77c8cC2239327C5EDb3A432268e5831",
         decimals: 18,
+    },
+    Market {
+        symbol: "SOL",
+        address: "09400D9DB990D5ed3f35D7be61DfAEB900Af03C9",
+        index: "2bcC6D6CdBbDC0a4071e48bb3B969b06B3330c07",
+        long: "2bcC6D6CdBbDC0a4071e48bb3B969b06B3330c07",
+        short: "af88d065e77c8cC2239327C5EDb3A432268e5831",
+        decimals: 9,
     },
 ];
 
