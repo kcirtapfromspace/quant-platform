@@ -726,7 +726,103 @@
     }
     & .canvas {
       height: clamp(18rem, 56dvh, 40rem);
+      min-width: 0;
       background: var(--surface);
+      font-size: 12px;
+      font-stretch: 90%;
+      cursor: crosshair;
+      user-select: none;
+      /* A finger moves the chart sideways, and the page up and down. */
+      touch-action: pan-y;
+      &.movable {
+        position: relative;
+        &:active {
+          cursor: grabbing;
+        }
+      }
+      & .stretch {
+        position: absolute;
+        top: 0;
+        right: 0;
+        cursor: ns-resize;
+        touch-action: none;
+      }
+      & > svg {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+    }
+    & text {
+      fill: var(--muted);
+      dominant-baseline: central;
+      &.day,
+      &.year,
+      .day > & {
+        text-anchor: middle;
+      }
+      &.year {
+        font-weight: 640;
+        fill: var(--text);
+      }
+    }
+    & path {
+      fill: none;
+      &.grid {
+        stroke: var(--line);
+      }
+      &.pointer {
+        stroke: var(--muted);
+        stroke-dasharray: 4 4;
+      }
+      &.up {
+        stroke: var(--up-mark);
+        fill: var(--surface);
+      }
+      &.down {
+        stroke: var(--down-mark);
+        fill: var(--down-mark);
+      }
+      &.volume {
+        fill: var(--volume);
+      }
+      &.chosen,
+      &.other {
+        stroke: var(--accent);
+        stroke-width: 2;
+        stroke-linejoin: round;
+      }
+      &.other {
+        stroke: var(--edge);
+        stroke-dasharray: 6 4;
+      }
+    }
+    & .tag {
+      & text {
+        fill: var(--on-accent);
+        font-weight: 600;
+      }
+      &.up {
+        fill: var(--up-mark);
+      }
+      &.down {
+        fill: var(--down-mark);
+      }
+      &.chosen {
+        fill: var(--accent);
+      }
+      &.other {
+        fill: var(--line);
+        & text {
+          fill: var(--text);
+        }
+      }
+      &.pointed {
+        fill: var(--text);
+        & text {
+          fill: var(--bg);
+        }
+      }
     }
     & figcaption {
       display: flex;

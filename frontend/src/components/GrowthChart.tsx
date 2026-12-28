@@ -1,22 +1,11 @@
-import {
-  LineSeries,
-  LineStyle,
-  PriceScaleMode,
-  type IChartApi,
-  type ISeriesApi,
-} from 'lightweight-charts';
-import type { UTCTimestamp } from 'lightweight-charts';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { emptyChart, paintChart } from '../lib/chart';
+import { useState } from 'react';
 import { day as dayName, dollars } from '../lib/format';
-import { useTheme } from '../lib/theme';
+import { withRatioRoom, withRoom } from '../lib/plot';
 import { Change } from './Change';
-import { ChartCredit } from './ChartCredit';
+import { Plot, type Pane, type Scale } from './Plot';
 
 const START = 10_000;
 const TRADING_DAYS = 252;
-/** More points than this do not fit next to each other on a phone. */
-const MOST_POINTS = 900;
 
 export interface Line {
   name: string;
@@ -38,22 +27,10 @@ interface Props {
   ratios?: boolean;
 }
 
-interface Parts {
-  chart: IChartApi;
-  chosen: ISeriesApi<'Line'>;
-  other: ISeriesApi<'Line'>;
-}
-
-const time = (day: string) => (Date.parse(day) / 1000) as UTCTimestamp;
-
 /** What $10,000 became with one strategy, next to what it became with another. */
-export default function GrowthChart(props: Props) {
+export function GrowthChart(props: Props) {
   const { days, chosen, other, since, year = TRADING_DAYS, ratios = false } = props;
-  const box = useRef<HTMLDivElement>(null);
-  const parts = useRef<Parts>(undefined);
   const [period, setPeriod] = useState('all');
-  const [pointed, setPointed] = useState<number>();
-  const theme = useTheme();
 
   const written = days.findLastIndex((day) => day <= since);
   const periods = [
@@ -67,93 +44,70 @@ export default function GrowthChart(props: Props) {
   ];
   const { first } = periods.find(({ key }) => key === period) ?? periods.at(-1)!;
 
-  const lines = useMemo(() => {
-    const last = days.length - 1;
-    const step = Math.ceil((last - first) / MOST_POINTS) || 1;
-    // The last day is always one of them.
-    const shown = days.flatMap((_, i) => (i >= first && (last - i) % step === 0 ? [i] : []));
-    const points = (line?: Line) =>
-      line
-        ? shown.map((i) => ({
-            time: time(days[i]!),
-            value: (START * line.values[i]!) / line.values[first]!,
-          }))
-        : [];
-    return { chosen: points(chosen), other: points(other) };
-  }, [days, chosen, other, first]);
+  const worth = ({ values }: Line, i: number) => (START * values[i]!) / values[first]!;
+  // The chosen line is drawn last, so it is on top.
+  const lines = [
+    ...(other ? [{ line: other, look: 'other' }] : []),
+    { line: chosen, look: 'chosen' },
+  ];
+  const pane: Pane = {
+    share: 1,
+    ratios,
+    range: (first, last) => {
+      const values = lines.flatMap(({ line }) =>
+        line.values.slice(first, last + 1).map((_, i) => worth(line, first + i)),
+      );
+      return ratios ? withRatioRoom(values) : withRoom(values);
+    },
+    format: dollars,
+    draw: (scale) =>
+      lines.map(({ line, look }) => (
+        <path key={look} className={look} d={path((i) => worth(line, i), scale)} />
+      )),
+    tags: lines.map(({ line, look }) => ({
+      value: worth(line, days.length - 1),
+      className: look,
+    })),
+    pointed: (i) => worth(chosen, i),
+  };
 
-  useEffect(() => {
-    const chart = emptyChart(box.current!, { handleScroll: false, handleScale: false });
-    const options = {
-      lineWidth: 2,
-      priceLineVisible: false,
-      priceFormat: { type: 'custom', formatter: dollars, minMove: 1 },
-    } as const;
-    const other = chart.addSeries(LineSeries, { ...options, lineStyle: LineStyle.Dashed });
-    parts.current = { chart, other, chosen: chart.addSeries(LineSeries, options) };
-    chart.subscribeCrosshairMove(({ time }) => setPointed(time as number | undefined));
-    return () => {
-      parts.current = undefined;
-      chart.remove();
-    };
-  }, []);
-
-  useEffect(() => {
-    const mode = ratios ? PriceScaleMode.Logarithmic : PriceScaleMode.Normal;
-    parts.current?.chart.priceScale('right').applyOptions({ mode });
-  }, [ratios]);
-
-  useEffect(() => {
-    if (!parts.current) return;
-    const { chart, chosen, other } = parts.current;
-    const colors = paintChart(chart, box.current!);
-    chosen.applyOptions({ color: colors.chosen });
-    other.applyOptions({ color: colors.other });
-  }, [theme]);
-
-  useEffect(() => {
-    if (!parts.current) return;
-    parts.current.chosen.setData(lines.chosen);
-    parts.current.other.setData(lines.other);
-    parts.current.chart.timeScale().fitContent();
-  }, [lines]);
-
-  const found = lines.chosen.findIndex(({ time }) => time === pointed);
-  const at = found < 0 ? lines.chosen.length - 1 : found;
   return (
     <figure className="chart">
-      <div className="controls">
-        <fieldset className="choices">
-          <legend className="unseen">Period</legend>
-          {periods.map(({ key, label, first: start }) => (
-            <label key={key}>
-              <input
-                type="radio"
-                name="period"
-                checked={start === first}
-                onChange={() => setPeriod(key)}
-              />
-              {label}
-            </label>
-          ))}
-        </fieldset>
-        <p className="reading">
-          <span>{dayName(lines.chosen[at]!.time)}</span>
-          <span className="key">
-            {chosen.name} {dollars(lines.chosen[at]!.value)}
-          </span>
-          {other && (
-            <span className="key other">
-              {other.name} {dollars(lines.other[at]!.value)}
+      <Plot
+        label={`What $10,000 became with ${chosen.name}. The table below has the gain of each year.`}
+        name={`${chosen.name} ${first}`}
+        times={days.map((day) => Date.parse(day) / 1000)}
+        from={first}
+        panes={[pane]}
+        controls={
+          <fieldset className="choices">
+            <legend className="unseen">Period</legend>
+            {periods.map(({ key, label, first: start }) => (
+              <label key={key}>
+                <input
+                  type="radio"
+                  name="period"
+                  checked={start === first}
+                  onChange={() => setPeriod(key)}
+                />
+                {label}
+              </label>
+            ))}
+          </fieldset>
+        }
+        reading={(i) => (
+          <>
+            <span>{dayName(days[i]!)}</span>
+            <span className="key">
+              {chosen.name} {dollars(worth(chosen, i))}
             </span>
-          )}
-        </p>
-      </div>
-      <div
-        ref={box}
-        className="canvas"
-        role="img"
-        aria-label={`What $10,000 became with ${chosen.name}. The table below has the gain of each year.`}
+            {other && (
+              <span className="key other">
+                {other.name} {dollars(worth(other, i))}
+              </span>
+            )}
+          </>
+        )}
       />
       <figcaption>
         <details>
@@ -164,10 +118,17 @@ export default function GrowthChart(props: Props) {
           What $10,000 at the start of the period became, after costs.
           {ratios && ' The same distance up or down is the same percentage.'}
         </small>
-        <ChartCredit />
       </figcaption>
     </figure>
   );
+}
+
+function path(value: (i: number) => number, { x, y, first, last }: Scale) {
+  let line = '';
+  for (let i = first; i <= last; i++) {
+    line += `${line ? 'L' : 'M'}${x(i).toFixed(1)} ${y(value(i)).toFixed(1)}`;
+  }
+  return line;
 }
 
 function YearTable({ days, chosen, other }: Pick<Props, 'days' | 'chosen' | 'other'>) {

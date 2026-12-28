@@ -426,6 +426,14 @@ async function open(page: Page, path = '/', setup?: Setup) {
 
 const headline = (page: Page) => page.getByRole('heading', { level: 1 });
 
+/** The names under the chart, which tell what part of the days is on show. */
+const daysOnShow = (page: Page) => page.locator('.chart svg > text').allTextContents();
+
+async function pointAtChart(page: Page, share: number) {
+  const { x, y, width } = (await page.getByRole('img', { name: /^Daily prices/ }).boundingBox())!;
+  await page.mouse.move(x + width * share, y + 60);
+}
+
 test.describe('login', () => {
   test('asks for the API key, checks it and remembers it', async ({ page }) => {
     const { feeds } = await mockApi(page);
@@ -620,6 +628,99 @@ test.describe('markets', () => {
     expect(requests.filter((path) => path === '/history/NVDA')).toHaveLength(1);
   });
 
+  test('the chart shows the day under the pointer, and moves by hand', async ({ page }) => {
+    await open(page, '/markets/NVDA');
+    const reading = page.locator('.reading');
+    const pointedDay = async () => Date.parse((await reading.innerText()).split('Open')[0]!);
+    await expect(reading).toContainText('27 Mar 2026');
+    const atFirst = await daysOnShow(page);
+
+    await pointAtChart(page, 0.5);
+    await expect(reading).not.toContainText('27 Mar 2026');
+    await expect(reading).toContainText('Volume');
+    const day = await pointedDay();
+
+    // The wheel brings the days closer, around the one under the pointer.
+    await page.mouse.wheel(0, -600);
+    await expect.poll(() => daysOnShow(page)).not.toEqual(atFirst);
+    expect(await pointedDay()).toBe(day);
+    expect(await page.evaluate(() => scrollY)).toBe(0);
+
+    // A dragged day stays under the pointer, and an earlier one takes its place.
+    await page.mouse.down();
+    await pointAtChart(page, 0.7);
+    await page.mouse.up();
+    expect(await pointedDay()).toBe(day);
+    await pointAtChart(page, 0.5);
+    await expect.poll(pointedDay).toBeLessThan(day);
+
+    // Two clicks put it back.
+    await pointAtChart(page, 0.5);
+    await page.mouse.down({ clickCount: 1 });
+    await page.mouse.up({ clickCount: 1 });
+    await page.mouse.down({ clickCount: 2 });
+    await page.mouse.up({ clickCount: 2 });
+    await expect.poll(() => daysOnShow(page)).toEqual(atFirst);
+  });
+
+  test('the prices stretch by dragging their axis', async ({ page }) => {
+    await open(page, '/markets/NVDA');
+    const chart = (await page.getByRole('img', { name: /^Daily prices/ }).boundingBox())!;
+    const axis = chart.x + chart.width - 20;
+    const drag = async (x: number, from: number, to: number) => {
+      await page.mouse.move(x, chart.y + from);
+      await page.mouse.down();
+      await page.mouse.move(x, chart.y + to, { steps: 5 });
+      await page.mouse.up();
+    };
+    /** The lowest and the highest number on the axis, once the pointer covers none of them. */
+    const prices = async () => {
+      await page.mouse.move(0, 0);
+      const numbers = await page
+        .locator('.chart svg > g')
+        .first()
+        .locator('> text')
+        .allTextContents();
+      const values = numbers.map((text) => Number(text.replaceAll(',', '')));
+      return { low: Math.min(...values), high: Math.max(...values) };
+    };
+    const span = async () => {
+      const { low, high } = await prices();
+      return high - low;
+    };
+    const days = await daysOnShow(page);
+    const atFirst = await prices();
+    const fits = atFirst.high - atFirst.low;
+
+    // Up makes the chart taller, so fewer prices fit. The days stay.
+    await drag(axis, 200, 80);
+    await expect.poll(span).toBeLessThan(fits * 0.75);
+    expect(await daysOnShow(page)).toEqual(days);
+
+    // Now the chart also moves down, to higher prices.
+    const stretched = await prices();
+    await drag(chart.x + chart.width / 2, 80, 160);
+    await expect.poll(async () => (await prices()).low).toBeGreaterThan(stretched.low);
+
+    // Two clicks on the axis make the prices fit again.
+    await page.mouse.dblclick(axis, chart.y + 100);
+    await expect.poll(prices).toEqual(atFirst);
+
+    // Down squeezes, and never shows a price below zero.
+    await drag(axis, 40, 300);
+    await expect.poll(span).toBeGreaterThan(fits * 1.5);
+    expect((await prices()).low).toBeGreaterThanOrEqual(0);
+
+    // Two clicks on the chart put everything back, and so does another period.
+    await page.mouse.dblclick(chart.x + chart.width / 2, chart.y + 100);
+    await expect.poll(prices).toEqual(atFirst);
+    await drag(axis, 200, 80);
+    await expect.poll(prices).not.toEqual(atFirst);
+    await page.getByText('6 months').click();
+    await page.getByText('1 year').click();
+    await expect.poll(prices).toEqual(atFirst);
+  });
+
   test('works from the keyboard', async ({ page }) => {
     await open(page, '/markets');
     await expect(headline(page)).toHaveText('AAPL');
@@ -697,8 +798,14 @@ test.describe('live prices', () => {
     await expect(list.getByRole('row', { name: /^AAPL/ })).toContainText('248.80');
 
     const before = requests.length;
+    await pointAtChart(page, 0.3);
+    await page.mouse.wheel(0, -600);
+    await page.mouse.move(0, 0);
+    await expect(page.locator('.reading')).toContainText('Now 175.90');
+    const moved = await daysOnShow(page);
     feeds.at(-1)!.send(JSON.stringify({ type: 'prices', data: [live('NVDA', 160)] }));
     await expect(page.locator('.reading')).toContainText('Now 160.00');
+    expect(await daysOnShow(page)).toEqual(moved);
     await expect(list.getByRole('row', { name: /^NVDA/ })).toContainText('−4.49%');
     expect(requests.length).toBe(before);
   });
@@ -1048,6 +1155,33 @@ test.describe('crypto strategies', () => {
     await expect(page.getByRole('region', { name: /^Orders of/ })).toHaveCount(0);
     await page.goto('/strategies/crypto/nope');
     await expect(headline(page)).toHaveText('There is no strategy at this address');
+  });
+
+  /** Prices that became a hundred times as high in nine years, on a rough way. */
+  function nineYears(): typeof COIN_RESULTS {
+    const first = Date.parse('2017-08-17');
+    const days = Array.from({ length: 3400 }, (_, i) =>
+      new Date(first + i * 86_400_000).toISOString().slice(0, 10),
+    );
+    const strategies = COIN_RESULTS.strategies.map((s, line) => ({
+      ...s,
+      book: {
+        ...s.book,
+        values: days.map((_, i) => 10 ** ((i / 3399) * (2 - line / 2) + Math.sin(i / 160) * 0.2)),
+      },
+    }));
+    return { ...COIN_RESULTS, days, strategies };
+  }
+
+  test('the same distance in their chart is the same percentage', async ({ page }) => {
+    await open(page, '/strategies/crypto', {
+      answers: { '/crypto/strategies/results': nineYears() },
+    });
+    const at = async (number: string) =>
+      (await page.locator('.chart svg').getByText(number, { exact: true }).boundingBox())!.y;
+    const [low, middle, high] = [await at('$10,000'), await at('$100,000'), await at('$1,000,000')];
+    expect(middle - high).toBeGreaterThan(50);
+    expect(low - middle).toBeCloseTo(middle - high, 0);
   });
 
   test('everything goes to cash only after a yes', async ({ page }) => {

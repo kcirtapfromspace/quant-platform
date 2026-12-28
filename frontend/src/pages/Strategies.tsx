@@ -2,16 +2,16 @@ import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
 import { Gain } from '../components/Gain';
+import { GrowthChart } from '../components/GrowthChart';
 import { StockLink } from '../components/StockLink';
 import { TradingStatus } from '../components/TradingStatus';
 import { WarningIcon } from '../components/WarningIcon';
 import { day, money, share } from '../lib/format';
-import { useCode } from '../lib/loadCode';
 import { riskSnapshotQuery } from '../lib/queries';
 import { useRoute } from '../lib/router';
 import { strategiesQuery, type Book, type Strategy, type StrategyResults } from '../lib/strategies';
 import { CoinStrategies, StrategiesHeader } from './CoinStrategies';
-import { growthChart, isCoinStrategies, strategyAt, strategyPath } from '.';
+import { isCoinStrategies, strategyAt, strategyPath } from '.';
 
 export default function Strategies() {
   const { path } = useRoute();
@@ -175,7 +175,6 @@ interface DetailProps {
 }
 
 function Detail({ strategy, book, results }: DetailProps) {
-  const GrowthChart = useCode(growthChart);
   const base = results.strategies[0]!;
   return (
     <div className="desk">

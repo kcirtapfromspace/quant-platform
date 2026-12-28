@@ -1,6 +1,7 @@
 import { useSuspenseQuery } from '@tanstack/react-query';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
+import { GrowthChart } from '../components/GrowthChart';
 import { Running, State, Switch } from '../components/Running';
 import {
   coinResultsQuery,
@@ -10,9 +11,8 @@ import {
   type CoinStrategy,
 } from '../lib/crypto';
 import { day, money, moment, price, share, whole } from '../lib/format';
-import { useCode } from '../lib/loadCode';
 import { useRoute } from '../lib/router';
-import { COIN_STRATEGIES, coinPath, coinStrategyAt, coinStrategyPath, growthChart } from '.';
+import { COIN_STRATEGIES, coinPath, coinStrategyAt, coinStrategyPath } from '.';
 
 const YEAR = 365;
 
@@ -153,7 +153,6 @@ const columns = (chosen: string): Column<Result>[] => {
 };
 
 function Growth({ chosen, hold, days }: { chosen: Result; hold: Result; days: string[] }) {
-  const GrowthChart = useCode(growthChart);
   const line = ({ name, book }: Result) => ({ name, values: book.values });
   return (
     <GrowthChart

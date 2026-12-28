@@ -5,10 +5,6 @@ import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
 import { strategiesQuery } from '../lib/strategies';
 
-/** The chart library is the largest part of the dashboard, so only pages with a chart load it. */
-export const priceChart = code(() => import('../components/PriceChart'));
-export const growthChart = code(() => import('../components/GrowthChart'));
-
 export interface Page {
   href: string;
   label: string;
@@ -63,10 +59,7 @@ export const pages: Page[] = [
   {
     href: MARKETS,
     label: 'Markets',
-    code: code(async () => {
-      const [page] = await Promise.all([import('./Markets'), priceChart.load()]);
-      return page;
-    }),
+    code: code(() => import('./Markets')),
     fetchData: async (client, path) => {
       void client.prefetchQuery(signalsQuery);
       const quotes = client.fetchQuery(quotesQuery);
@@ -77,10 +70,7 @@ export const pages: Page[] = [
   {
     href: CRYPTO,
     label: 'Crypto',
-    code: code(async () => {
-      const [page] = await Promise.all([import('./Crypto'), priceChart.load()]);
-      return page;
-    }),
+    code: code(() => import('./Crypto')),
     fetchData: async (client, path) => {
       const crypto = await client.fetchQuery(cryptoQuery);
       const symbol = coinAt(path) || crypto.coins[0]?.symbol;
@@ -91,10 +81,7 @@ export const pages: Page[] = [
   {
     href: STRATEGIES,
     label: 'Strategies',
-    code: code(async () => {
-      const [page] = await Promise.all([import('./Strategies'), growthChart.load()]);
-      return page;
-    }),
+    code: code(() => import('./Strategies')),
     fetchData: (client, path) =>
       isCoinStrategies(path)
         ? Promise.all([client.prefetchQuery(cryptoQuery), client.prefetchQuery(coinResultsQuery)])

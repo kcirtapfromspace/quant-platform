@@ -2,11 +2,11 @@ import { useSuspenseQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
+import PriceChart from '../components/PriceChart';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
 import { StockLink } from '../components/StockLink';
 import { clockTime, compact, day, money, price, rsi } from '../lib/format';
-import { useCode } from '../lib/loadCode';
 import {
   dayChange,
   historyQuery,
@@ -18,7 +18,7 @@ import {
 } from '../lib/queries';
 import { useRoute } from '../lib/router';
 import { useStocks } from '../lib/stocks';
-import { priceChart, stockAt } from '.';
+import { stockAt } from '.';
 
 export default function Markets() {
   const { path, nextPath } = useRoute();
@@ -120,7 +120,6 @@ function StockList({ quotes, current }: { quotes: Quote[]; current: string }) {
 
 function Stock({ symbol, quote }: { symbol: string; quote?: Quote }) {
   const { data: bars } = useSuspenseQuery(historyQuery(symbol));
-  const PriceChart = useCode(priceChart);
   if (!quote || bars.length === 0) {
     return (
       <>

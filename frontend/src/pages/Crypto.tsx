@@ -9,6 +9,7 @@ import { useEffect, useState } from 'react';
 import { Change } from '../components/Change';
 import { DataTable, type Column } from '../components/DataTable';
 import { Gain } from '../components/Gain';
+import PriceChart from '../components/PriceChart';
 import { Running } from '../components/Running';
 import { Section } from '../components/Section';
 import { WarningIcon } from '../components/WarningIcon';
@@ -27,10 +28,9 @@ import {
   type Wish,
 } from '../lib/crypto';
 import { change, count, gain, moment, money, price, sentence, share } from '../lib/format';
-import { useCode } from '../lib/loadCode';
 import type { Bar } from '../lib/queries';
 import { useRoute } from '../lib/router';
-import { COIN_STRATEGIES, coinAt, coinPath, priceChart } from '.';
+import { COIN_STRATEGIES, coinAt, coinPath } from '.';
 
 export default function CryptoPage() {
   const { path } = useRoute();
@@ -144,7 +144,6 @@ function CoinHeader({ coin, coins }: { coin: Coin; coins: Coin[] }) {
 
 function CoinChart({ coin }: { coin: Coin }) {
   const { data: days } = useSuspenseQuery(coinHistoryQuery(coin.symbol));
-  const PriceChart = useCode(priceChart);
   const [finished, setFinished] = useState({ days, bars: days.slice(0, -1) });
   if (finished.days !== days) setFinished({ days, bars: days.slice(0, -1) });
   const last = days.at(-1);
