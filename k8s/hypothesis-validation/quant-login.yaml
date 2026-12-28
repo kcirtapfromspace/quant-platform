@@ -1,6 +1,11 @@
 # quant-login: GitHub login (oauth2-proxy) in front of the dashboard at quant.tail16ecc2.ts.net
 #
 #   Tailscale ingress -> quant-login -> quant-frontend (nginx) -> quant-api
+#                                    -> etrade-gate -> etrade-view, at /etrade/
+#
+# The proxy adds the API key for etrade-view as well, which must not get it. etrade-gate takes it
+# out. That gate and etrade-view are set up from the owner's private cluster repository. Without
+# them only /etrade/ fails.
 #
 # Only the GitHub accounts under `users` get in. For them the proxy adds the API key, and it
 # drops an X-API-Key header that a visitor sends. Never add a skip-auth route: the proxy
@@ -26,6 +31,12 @@ data:
         - id: dashboard
           path: /
           uri: http://quant-frontend
+        - id: etrade
+          path: /etrade/
+          uri: http://etrade-gate
+        - id: etrade-start
+          path: /etrade
+          uri: http://etrade-gate
     injectRequestHeaders:
       - name: X-API-Key
         values:

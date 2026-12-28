@@ -2222,6 +2222,23 @@ test('loads the page again when its code is gone, but not forever', async ({ pag
   expect(loads).toBe(2);
 });
 
+test('the menu leads out of the dashboard to E*TRADE, and fits on a phone', async ({ page }) => {
+  await open(page);
+  await page.route('**/etrade/', (route) =>
+    route.fulfill({ contentType: 'text/html', body: '<h1>The other program</h1>' }),
+  );
+  const menu = page.getByRole('navigation', { name: 'Pages' });
+  const link = menu.getByRole('link', { name: 'E*TRADE' });
+  for (const width of [320, 360, 800, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect(link).toBeInViewport({ ratio: 1 });
+    const tooWide = await menu.evaluate((element) => element.scrollWidth - element.clientWidth);
+    expect(tooWide, `too wide for ${width}`).toBeLessThanOrEqual(0);
+  }
+  await link.click();
+  await expect(headline(page)).toHaveText('The other program');
+});
+
 test('an unknown address says so', async ({ page }) => {
   await open(page, '/nowhere');
   await expect(headline(page)).toHaveText('There is no page at this address');
