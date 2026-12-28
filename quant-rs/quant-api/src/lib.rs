@@ -7,12 +7,14 @@
 //! - The WebSocket endpoint at `/ws` pushes live price ticks and position updates.
 //! - A background Tokio task drives the WebSocket broadcast channel.
 //! - With a key for Alpaca, more tasks keep the paper account and live prices up to date.
-//! - With a file for it, there is a second paper account, for leveraged crypto at GMX's prices.
+//! - With a file for it, there is a second paper account, for leveraged crypto at GMX's prices,
+//!   and a third one at dYdX's.
 
 pub mod alpaca;
 pub mod auth;
 pub mod controls;
 pub mod crypto;
+pub mod dydx;
 pub mod error;
 pub mod gmx;
 pub mod live;
@@ -57,6 +59,8 @@ pub struct AppState {
     pub live: live::Live,
     /// The paper account for crypto. Empty unless [`crypto::start`] was called.
     pub crypto: crypto::Crypto,
+    /// The paper account at dYdX's prices. Empty unless [`dydx::start`] was called.
+    pub dydx: dydx::Dydx,
     /// Changes to the account at Alpaca. Refuses them unless [`live::start`] was called.
     pub controls: controls::Controls,
     /// What the strategies would have earned, until there are new prices.
@@ -101,6 +105,7 @@ impl AppState {
             broadcast_tx,
             live: live::Live::default(),
             crypto: crypto::Crypto::default(),
+            dydx: dydx::Dydx::default(),
             controls: controls::Controls::default(),
             strategy_results: Default::default(),
         })
@@ -187,6 +192,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/crypto/strategies/results",
             get(routes::crypto::get_results),
         )
+        .route("/dydx", get(routes::dydx::get_dydx))
+        .route("/dydx/days/{symbol}", get(routes::dydx::get_days))
+        .route("/dydx/hours/{symbol}", get(routes::dydx::get_hours))
+        .route("/dydx/preview", post(routes::dydx::preview))
+        .route("/dydx/positions", post(routes::dydx::open))
+        .route("/dydx/positions/{id}/close", post(routes::dydx::close))
+        .route("/dydx/cash", post(routes::dydx::everything_to_cash))
         .route_layer(middleware::from_fn(auth::require_json_for_changes))
         .route_layer(auth_layer.clone());
 

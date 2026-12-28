@@ -89,6 +89,10 @@ spec:
             # (dollars in a new account) and CRYPTO_MAX_LEVERAGE change its rules.
             - name: CRYPTO_DB_PATH
               value: /crypto/account.db
+            # Play money at dYdX's prices. It only reads public prices, and reads them directly: dYdX's
+            # terms forbid a VPN, so this must not go through the proxy above.
+            - name: DYDX_MARKET_DATA
+              value: direct
             # The public address of a real wallet to look at. There is no key for it here.
             - name: CRYPTO_WALLET
               valueFrom:

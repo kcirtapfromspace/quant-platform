@@ -1,0 +1,28 @@
+{
+ "markets": {
+  "SOL-USD": {
+   "clobPairId": "5",
+   "ticker": "SOL-USD",
+   "status": "ACTIVE",
+   "oraclePrice": "58.99094999",
+   "priceChange24H": "-1.05761649",
+   "volume24H": "1210662.475",
+   "trades24H": 217,
+   "nextFundingRate": "-0.00000182552083333333",
+   "initialMarginFraction": "0.05",
+   "maintenanceMarginFraction": "0.03",
+   "openInterest": "112231.5",
+   "atomicResolution": -7,
+   "quantumConversionExponent": -9,
+   "tickSize": "0.01",
+   "stepSize": "0.1",
+   "stepBaseQuantums": 1000000,
+   "subticksPerTick": 1000000,
+   "marketType": "CROSS",
+   "openInterestLowerCap": "40000000",
+   "openInterestUpperCap": "100000000",
+   "baseOpenInterest": "136045.7",
+   "defaultFundingRate1H": "0"
+  }
+ }
+}

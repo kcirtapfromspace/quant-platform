@@ -143,7 +143,7 @@ export interface Trader {
   report: WalletReport | null;
 }
 
-interface Worth {
+export interface Worth {
   start: number;
   value: number;
   cash: number;

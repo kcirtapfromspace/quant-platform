@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { accountQuery, type Account } from './account';
 import { getApiKey } from './apiKey';
 import { cryptoQuery, type Crypto } from './crypto';
+import { dydxQuery, type Dydx } from './dydx';
 import { LIVE, livePricesQuery, quotesQuery, type LivePrice, type Quote } from './queries';
 import { strategiesQuery } from './strategies';
 
@@ -14,6 +15,7 @@ type Message =
   | { type: 'prices'; data: LivePrice[] }
   | { type: 'account'; data: Account }
   | { type: 'crypto'; data: Crypto }
+  | { type: 'dydx'; data: Dydx }
   | { type: 'heartbeat' };
 
 function socketUrl(): string {
@@ -64,6 +66,7 @@ export function useLiveUpdates(): boolean {
     function receive(message: Message) {
       if (message.type === 'account') client.setQueryData(accountQuery.queryKey, message.data);
       if (message.type === 'crypto') client.setQueryData(cryptoQuery.queryKey, message.data);
+      if (message.type === 'dydx') client.setQueryData(dydxQuery.queryKey, message.data);
       if (message.type === 'quote') newQuotes.set(message.data.symbol, message.data);
       if (message.type === 'prices') {
         for (const price of message.data) newPrices.set(price.symbol, price);

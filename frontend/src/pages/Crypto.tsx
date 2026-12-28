@@ -5,16 +5,20 @@ import {
   useQueryClient,
   useSuspenseQuery,
 } from '@tanstack/react-query';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Change } from '../components/Change';
+import { Choice } from '../components/Choice';
 import { DataTable, type Column } from '../components/DataTable';
+import { Exchanges } from '../components/Exchanges';
 import { Gain } from '../components/Gain';
+import { Line } from '../components/Line';
 import { MomentNotice } from '../components/Moments';
 import PriceChart from '../components/PriceChart';
 import { Running } from '../components/Running';
 import { Section } from '../components/Section';
 import { WalletTrader } from '../components/WalletTrader';
 import { WarningIcon } from '../components/WarningIcon';
+import { Worth } from '../components/Worth';
 import {
   closePosition,
   coinHistoryQuery,
@@ -30,13 +34,24 @@ import {
   type Wallet,
   type Wish,
 } from '../lib/crypto';
-import { change, count, gain, moment, money, price, sentence, share } from '../lib/format';
+import { change, count, gain, moment, money, price, sentence } from '../lib/format';
 import type { Bar } from '../lib/queries';
 import { useRoute } from '../lib/router';
-import { COIN_STRATEGIES, coinAt, coinPath } from '.';
+import { useSettled } from '../lib/useSettled';
+import { Dydx } from './Dydx';
+import { COIN_STRATEGIES, coinAt, coinPath, isDydx } from '.';
 
 export default function CryptoPage() {
   const { path } = useRoute();
+  return (
+    <>
+      <Exchanges dydx={isDydx(path)} />
+      {isDydx(path) ? <Dydx path={path} /> : <Gmx path={path} />}
+    </>
+  );
+}
+
+function Gmx({ path }: { path: string }) {
   const { data: crypto } = useSuspenseQuery(cryptoQuery);
   const { account, coins } = crypto;
   if (!crypto.active || !account) {
@@ -171,16 +186,6 @@ const sides: { side: Side; hint: string }[] = [
   { side: 'short', hint: 'Gains when the price falls.' },
 ];
 
-/** The value once it has stayed the same for a moment, so typing does not ask for every digit. */
-function useSettled<T>(value: T, delay = 300): T {
-  const [settled, setSettled] = useState(value);
-  useEffect(() => {
-    const timer = setTimeout(() => setSettled(value), delay);
-    return () => clearTimeout(timer);
-  }, [value, delay]);
-  return settled;
-}
-
 interface TradeFormProps {
   coin: Coin;
   crypto: Crypto;
@@ -281,38 +286,6 @@ function TradeForm({ coin, crypto, cash }: TradeFormProps) {
 
 const newId = () => globalThis.crypto.randomUUID();
 
-interface ChoiceProps<T> {
-  legend: string;
-  name: string;
-  value: T;
-  onChange: (value: T) => void;
-  options: { value: T; label: string }[];
-  hint?: string;
-}
-
-function Choice<T extends string | number>(props: ChoiceProps<T>) {
-  const { legend, name, value, onChange, options, hint } = props;
-  return (
-    <fieldset>
-      <legend>{legend}</legend>
-      <div className="choices">
-        {options.map((option) => (
-          <label key={option.value}>
-            <input
-              type="radio"
-              name={name}
-              checked={option.value === value}
-              onChange={() => onChange(option.value)}
-            />
-            {option.label}
-          </label>
-        ))}
-      </div>
-      {hint && <small>{hint}</small>}
-    </fieldset>
-  );
-}
-
 function Costs({ wish }: { wish: Wish }) {
   const { symbol, side, payment, leverage } = wish;
   const settled = useSettled(payment);
@@ -342,42 +315,7 @@ function Costs({ wish }: { wish: Wish }) {
   );
 }
 
-function Line({ label, children }: { label: string; children: string }) {
-  return (
-    <div>
-      <dt>{label}</dt>
-      <dd>{children}</dd>
-    </div>
-  );
-}
-
 // ── The account ───────────────────────────────────────────────────────────────
-
-function Worth({ account }: { account: NonNullable<Crypto['account']> }) {
-  const total = account.value - account.start;
-  return (
-    <dl className="facts">
-      <div>
-        <dt>Value</dt>
-        <dd>{money(account.value)}</dd>
-      </div>
-      <div>
-        <dt>Since the start with {money(account.start)}</dt>
-        <dd>
-          <Gain value={total} />
-        </dd>
-      </div>
-      <div>
-        <dt>Cash</dt>
-        <dd>{money(account.cash)}</dd>
-      </div>
-      <div>
-        <dt>Below its highest value</dt>
-        <dd>{share(account.drawdown)}</dd>
-      </div>
-    </dl>
-  );
-}
 
 function Positions({ positions }: { positions: CryptoPosition[] }) {
   if (positions.length === 0) return <p>No open positions.</p>;

@@ -139,7 +139,7 @@ export function Candles({ bars, scale: { x, y, step, first, last } }: MarksProps
   );
 }
 
-function Columns({ bars, scale: { x, y, step, height, first, last } }: MarksProps) {
+export function Columns({ bars, scale: { x, y, step, height, first, last } }: MarksProps) {
   const side = reach(step) + 0.5;
   let columns = '';
   for (let i = first; i <= last; i++) {

@@ -209,6 +209,33 @@ Coinbase's prices of every hour, because GMX does not tell how much was traded, 
 | `CRYPTO_STRATEGY_START` | `5000` | Play money of each strategy. `0` turns them off. |
 | `CRYPTO_STRATEGY_LOSS_LIMIT` | `0.25` | The fall from the highest value that stops a strategy. |
 
+### A second paper account, at dYdX's prices
+
+`/crypto/dydx` on the dashboard is a paper account for BTC, ETH and SOL with the prices and rules of
+dYdX. It is play money and stays that: dYdX's perpetuals are not open to people in the United States.
+There is no key, no wallet and no code that could send an order, and none may be added.
+
+- An order is filled with the orders that wait in dYdX's order book at that moment, one after the
+  other, and is refused when there are too few. The fee is the one that dYdX's chain names.
+- A position needs a stop. Its size follows from what the stop may lose: 1% of the account unless a
+  person chooses otherwise, and never more than 5%. A stop behind the price at which dYdX itself would
+  close the position is refused.
+- Stops, funding and forced closes go by dYdX's oracle price, which can be 0.2% away from the book.
+  They work only while `quant-api` runs.
+- The order book, the large orders and the volume are shown as information. **Nobody has tested
+  whether they tell where the price goes.**
+
+It is off until `DYDX_MARKET_DATA` is `direct`. `quant-api` then asks `indexer.dydx.trade` and one
+public node of the chain without any proxy, even if `HTTPS_PROXY` is set: dYdX's terms forbid a VPN as
+a way around its rules on where people live. If dYdX refuses to answer, the page says so, and
+`quant-api` stops asking until it is started again.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `DYDX_MARKET_DATA` | `off` | `direct` starts the account. It needs `CRYPTO_DB_PATH`; its file is `dydx.db` next to that one. |
+| `DYDX_START` | `5000` | Play money of a new account. |
+| `DYDX_MAX_LEVERAGE` | `10` | The highest leverage. A market can allow less. |
+
 ### A real wallet
 
 `quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_targets` in

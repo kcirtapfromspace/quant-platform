@@ -7,8 +7,17 @@
 //!
 //! `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` of a paper account add that account and live prices.
 
-use clap::Parser;
+use anyhow::Context;
+use clap::{Parser, ValueEnum};
 use tracing_subscriber::EnvFilter;
+
+/// Where the prices of dYdX come from.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DydxMarketData {
+    Off,
+    /// From dYdX itself, without a proxy.
+    Direct,
+}
 
 #[derive(Parser)]
 #[command(
@@ -77,6 +86,19 @@ struct Cli {
     #[arg(long, env = "ARBITRUM_RPC_URL", hide_env_values = true)]
     arbitrum_rpc: Option<String>,
 
+    /// "direct" starts the paper account at dYdX's prices, which asks dYdX directly and never through a
+    /// proxy. Its file is dydx.db, next to the one of the paper account for crypto.
+    #[arg(long, env = "DYDX_MARKET_DATA", value_enum, default_value = "off")]
+    dydx_market_data: DydxMarketData,
+
+    /// Dollars of play money in a new account at dYdX's prices.
+    #[arg(long, env = "DYDX_START", default_value = "5000")]
+    dydx_start: f64,
+
+    /// The highest leverage that the account at dYdX's prices allows.
+    #[arg(long, env = "DYDX_MAX_LEVERAGE", default_value = "10")]
+    dydx_max_leverage: f64,
+
     /// Enable verbose (DEBUG) logging.
     #[arg(long)]
     verbose: bool,
@@ -107,6 +129,20 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("no Alpaca key: the paper account and live prices stay empty"),
     }
 
+    if cli.dydx_market_data == DydxMarketData::Direct {
+        let path = cli.crypto_db.as_ref();
+        let path =
+            path.context("DYDX_MARKET_DATA needs CRYPTO_DB_PATH, to know where its file goes")?;
+        quant_api::dydx::start(
+            state.clone(),
+            quant_api::dydx::Indexer::new(None, None)?,
+            &path.with_file_name("dydx.db"),
+            quant_api::dydx::Settings {
+                start: cli.dydx_start,
+                max_leverage: cli.dydx_max_leverage,
+            },
+        )?;
+    }
     if let Some(path) = cli.crypto_db {
         // Read here and not by clap, whose errors repeat what they were given: a private key put
         // here by mistake would be in the log.

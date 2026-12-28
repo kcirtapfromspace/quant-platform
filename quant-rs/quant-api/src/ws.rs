@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 
 use crate::{
     crypto::CryptoView,
+    dydx::DydxView,
     live::{AccountView, LivePrice},
     AppState,
 };
@@ -29,6 +30,8 @@ pub enum WsEvent {
     Prices(Vec<LivePrice>),
     /// The same shape as `/api/v1/crypto`.
     Crypto(Box<CryptoView>),
+    /// The same shape as `/api/v1/dydx`.
+    Dydx(Box<DydxView>),
     Heartbeat,
 }
 

@@ -1,6 +1,7 @@
 pub mod account;
 pub mod backtest;
 pub mod crypto;
+pub mod dydx;
 pub mod health;
 pub mod market;
 pub mod metrics;

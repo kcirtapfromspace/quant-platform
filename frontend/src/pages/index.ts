@@ -1,6 +1,7 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { accountQuery } from '../lib/account';
 import { coinHistoryQuery, coinResultsQuery, cryptoQuery } from '../lib/crypto';
+import { dydxHoursQuery, dydxQuery } from '../lib/dydx';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
 import { strategiesQuery } from '../lib/strategies';
@@ -19,6 +20,9 @@ const STRATEGIES = '/strategies';
 export const stockPath = (symbol: string) => `${MARKETS}/${encodeURIComponent(symbol)}`;
 export const coinPath = (symbol: string) => `${CRYPTO}/${encodeURIComponent(symbol)}`;
 export const strategyPath = (key: string) => `${STRATEGIES}/${encodeURIComponent(key)}`;
+/** Below the page for GMX: the one for dYdX. */
+export const DYDX = `${CRYPTO}/dydx`;
+export const dydxPath = (symbol: string) => `${DYDX}/${encodeURIComponent(symbol)}`;
 /** Below the strategies for stocks: those for coins. */
 export const COIN_STRATEGIES = `${STRATEGIES}/crypto`;
 export const coinStrategyPath = (key: string) => `${COIN_STRATEGIES}/${encodeURIComponent(key)}`;
@@ -26,6 +30,9 @@ export const coinStrategyPath = (key: string) => `${COIN_STRATEGIES}/${encodeURI
 export const stockAt = (path: string) => partAfter(MARKETS, path);
 /** The coin in an address, or an empty text. */
 export const coinAt = (path: string) => partAfter(CRYPTO, path);
+export const isDydx = (path: string) => path === DYDX || path.startsWith(`${DYDX}/`);
+/** The coin in an address of the page for dYdX, or an empty text. */
+export const dydxCoinAt = (path: string) => partAfter(DYDX, path);
 export const isCoinStrategies = (path: string) =>
   path === COIN_STRATEGIES || path.startsWith(`${COIN_STRATEGIES}/`);
 /** The strategy for coins in an address, or an empty text. */
@@ -72,6 +79,13 @@ export const pages: Page[] = [
     label: 'Crypto',
     code: code(() => import('./Crypto')),
     fetchData: async (client, path) => {
+      if (isDydx(path)) {
+        const { markets } = await client.fetchQuery(dydxQuery);
+        const symbol = dydxCoinAt(path) || markets[0]?.symbol;
+        const known = markets.some((market) => market.symbol === symbol);
+        if (symbol && known) await client.prefetchQuery(dydxHoursQuery(symbol));
+        return;
+      }
       const crypto = await client.fetchQuery(cryptoQuery);
       const symbol = coinAt(path) || crypto.coins[0]?.symbol;
       const known = crypto.coins.some((coin) => coin.symbol === symbol);

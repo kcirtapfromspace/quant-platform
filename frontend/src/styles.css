@@ -112,7 +112,7 @@
       cursor: progress;
     }
   }
-  input:not([type='radio']) {
+  input:not([type='radio'], [type='checkbox']) {
     width: 100%;
     padding: var(--s2) var(--s3);
     border: 1px solid var(--edge);
@@ -269,9 +269,20 @@
     align-content: start;
     gap: var(--s4);
     & > label,
+    & > div,
     & fieldset {
       display: grid;
       gap: var(--s1);
+    }
+    & > .check {
+      grid-template-columns: auto 1fr;
+      gap: var(--s2);
+      accent-color: var(--accent);
+    }
+    & .quiet {
+      justify-self: start;
+      padding: 0;
+      color: var(--accent);
     }
   }
   .gate {
