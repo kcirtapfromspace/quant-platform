@@ -12,6 +12,7 @@
 
 pub mod alpaca;
 pub mod auth;
+pub mod balances;
 pub mod controls;
 pub mod crypto;
 pub mod dydx;
@@ -61,6 +62,8 @@ pub struct AppState {
     pub crypto: crypto::Crypto,
     /// The paper account at dYdX's prices. Empty unless [`dydx::start`] was called.
     pub dydx: dydx::Dydx,
+    /// What the crypto accounts were worth. Empty unless [`balances::start`] was called.
+    pub balances: balances::Balances,
     /// Changes to the account at Alpaca. Refuses them unless [`live::start`] was called.
     pub controls: controls::Controls,
     /// What the strategies would have earned, until there are new prices.
@@ -106,6 +109,7 @@ impl AppState {
             live: live::Live::default(),
             crypto: crypto::Crypto::default(),
             dydx: dydx::Dydx::default(),
+            balances: balances::Balances::default(),
             controls: controls::Controls::default(),
             strategy_results: Default::default(),
         })
@@ -162,6 +166,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto", get(routes::crypto::get_crypto))
         .route("/crypto/history/{symbol}", get(routes::crypto::get_history))
         .route("/crypto/hours/{symbol}", get(routes::crypto::get_hours))
+        .route(
+            "/crypto/balances/{account}",
+            get(routes::crypto::get_balances),
+        )
+        .route("/crypto/stops", get(routes::crypto::get_stops))
         .route(
             "/crypto/moments/{id}/take",
             post(routes::crypto::take_moment),

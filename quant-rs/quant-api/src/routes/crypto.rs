@@ -1,12 +1,14 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::header,
     response::IntoResponse,
     Json,
 };
+use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::{
+    balances::{History, Range},
     crypto::{CryptoView, HourBar, OpenRequest, Preview, Wish},
     error::{ApiError, ApiResult},
     gmx::Candle,
@@ -37,6 +39,29 @@ pub async fn get_hours(
     hours
         .map(Json)
         .ok_or_else(|| ApiError::NotFound(format!("There are no hourly prices for {symbol}")))
+}
+
+#[derive(Deserialize)]
+pub struct Span {
+    range: Range,
+}
+
+/// What an account was worth over time and what was at risk. "real" is all wallets together, and
+/// "play" all accounts with play money.
+pub async fn get_balances(
+    State(state): State<Arc<AppState>>,
+    Path(account): Path<String>,
+    Query(span): Query<Span>,
+) -> ApiResult<Json<History>> {
+    let read = move || state.balances.history(&account, span.range);
+    Ok(Json(tokio::task::spawn_blocking(read).await??))
+}
+
+/// Where the stops of positions were, by account and position: times in milliseconds, and the price
+/// from then on.
+pub async fn get_stops(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
+    let read = move || state.balances.stops();
+    Ok(Json(tokio::task::spawn_blocking(read).await??))
 }
 
 /// What a trade would get now. Changes nothing.

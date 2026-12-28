@@ -29,6 +29,7 @@ use tokio::{sync::Mutex, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
+    balances::{Exposure, Past},
     crypto::{CryptoAccount, Side},
     error::ApiError,
     ws::WsEvent,
@@ -218,6 +219,8 @@ pub struct PositionView {
     pub side: Side,
     pub coins: f64,
     pub size: f64,
+    /// What its coins cost now.
+    pub in_market: f64,
     pub payment: f64,
     /// Size over what is left of the payment.
     pub leverage: Option<f64>,
@@ -225,6 +228,8 @@ pub struct PositionView {
     /// The oracle's price.
     pub price: f64,
     pub stop: f64,
+    /// How much less it is worth there than now.
+    pub lost_at_stop: f64,
     pub trailing: bool,
     /// The stop is reached, and the book has too few orders to close the position.
     pub stuck: bool,
@@ -667,7 +672,9 @@ impl Desk {
     fn position_view(&self, position: &Position) -> Result<PositionView> {
         let Known { data, book, .. } = self.known(&position.symbol)?;
         let exit = book.fill(!is_long(position.side), position.coins);
-        let (value, _) = position.payout(exit.unwrap_or(data.oracle), self.fee(&data));
+        let fee = self.fee(&data);
+        let (value, _) = position.payout(exit.unwrap_or(data.oracle), fee);
+        let (at_stop, _) = position.payout(position.stop.price, fee);
         let left = position.worth(data.oracle);
         Ok(PositionView {
             id: position.id.clone(),
@@ -675,11 +682,13 @@ impl Desk {
             side: position.side,
             coins: position.coins,
             size: position.size(),
+            in_market: position.coins * data.oracle,
             payment: position.payment,
             leverage: (left > 0.0).then(|| position.coins * data.oracle / left),
             entry_price: position.entry(),
             price: data.oracle,
             stop: position.stop.price,
+            lost_at_stop: (value - at_stop).max(0.0),
             trailing: position.trailing,
             stuck: exit.is_none() && position.stop.is_hit(data.oracle),
             liquidation_price: position.liquidation_price(data.maintenance),
@@ -689,6 +698,11 @@ impl Desk {
             risk: position.risk,
             opened_at: position.opened_at,
         })
+    }
+
+    /// What the books of the account say about its past.
+    pub async fn past(&self) -> Result<Past> {
+        self.account.lock().await.past()
     }
 
     /// The positions, and what they are worth together with the cash.
@@ -703,11 +717,20 @@ impl Desk {
     fn show(&self, account: &mut Account) -> Result<()> {
         let (positions, value) = self.valued(account)?;
         account.note_value(value)?;
+        let mut exposure = Exposure::default();
+        for position in &positions {
+            exposure.add(
+                position.side,
+                position.in_market,
+                Some(position.lost_at_stop),
+            );
+        }
+        let updated_at = self.read_feed(|feed| feed.updated_at);
         let markets = MARKETS.iter().map(|market| self.market_view(market.symbol));
         let blocked = self.read_feed(|feed| feed.blocked);
         let view = DydxView {
             active: true,
-            updated_at: self.read_feed(|feed| feed.updated_at),
+            updated_at,
             problem: blocked.then(|| Blocked.to_string()),
             blocked,
             most_risk: MOST_RISK,
@@ -719,6 +742,8 @@ impl Desk {
                 cash: account.cash,
                 highest: account.highest,
                 drawdown: 1.0 - value / account.highest,
+                exposure,
+                at: updated_at.unwrap_or(0),
             }),
             positions,
             trades: account.trades()?,

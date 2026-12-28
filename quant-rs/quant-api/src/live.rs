@@ -622,6 +622,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let format = "text/plain; version=0.0.4; charset=utf-8";
     let mut text = render(&state.live.read(), &state.crypto.view());
     text += &state.dydx.metrics();
+    text += &state.balances.metrics();
     ([(header::CONTENT_TYPE, format)], text)
 }
 

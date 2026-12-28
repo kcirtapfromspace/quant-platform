@@ -25,6 +25,7 @@ use tokio::{sync::Mutex, time::sleep};
 use tracing::{info, warn};
 
 use crate::{
+    balances::{self, Exposure, Past},
     error::ApiError,
     gmx::{market, Candle, Fill, Gmx, Held, Market, Price, Prices, Rates, Rules, Wallet, MARKETS},
     trader::{Trader, TraderView},
@@ -162,6 +163,9 @@ pub struct CryptoAccount {
     pub highest: f64,
     /// How far the value is below the highest, as a fraction.
     pub drawdown: f64,
+    pub exposure: Exposure,
+    /// How old the prices are that all of this is worked out with.
+    pub at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -170,6 +174,8 @@ pub struct PositionView {
     pub symbol: String,
     pub side: Side,
     pub size: f64,
+    /// What its coins cost now.
+    pub in_market: f64,
     pub payment: f64,
     /// Size over what closing would bring.
     pub leverage: Option<f64>,
@@ -180,6 +186,10 @@ pub struct PositionView {
     pub gain: f64,
     /// Funding and borrowing so far. Negative: it earned.
     pub costs: f64,
+    /// The price that closes it, if there is one.
+    pub stop: Option<f64>,
+    /// How much less it is worth there than now.
+    pub lost_at_stop: Option<f64>,
     pub opened_at: i64,
 }
 
@@ -387,13 +397,21 @@ impl Position {
         }
     }
 
-    fn view(&self, price: Price, rules: &Rules) -> PositionView {
+    fn view(&self, price: Price, rules: &Rules, stop: Option<f64>) -> PositionView {
         let value = self.value(price, rules);
+        let at_stop = |stop| {
+            let there = Price {
+                min: stop,
+                max: stop,
+            };
+            (value - self.value(there, rules)).max(0.0)
+        };
         PositionView {
             id: self.id.clone(),
             symbol: self.symbol.clone(),
             side: self.side,
             size: self.size,
+            in_market: self.tokens * price.to_close(self.long()),
             payment: self.payment,
             leverage: (value > 0.0).then(|| self.size / value),
             entry_price: self.entry_price,
@@ -402,6 +420,8 @@ impl Position {
             value,
             gain: value - self.payment,
             costs: self.costs,
+            stop,
+            lost_at_stop: stop.map(at_stop),
             opened_at: self.opened_at,
         }
     }
@@ -619,6 +639,8 @@ struct Feed {
     network_fee: Option<f64>,
     /// Daily prices from before GMX has any, once they are here.
     earlier: Option<Earlier>,
+    /// How old the prices are, by GMX's own account.
+    measured_at: i64,
     /// What Coinbase says about every hour, once it is here.
     hours: Option<Arc<Hours>>,
     updated_at: Option<i64>,
@@ -763,9 +785,11 @@ impl Crypto {
 impl Desk {
     pub fn view(&self) -> CryptoView {
         let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
+        let trader = self.trader.as_ref().map(Trader::view);
+        let wallet = self.wallet.as_ref().map(Watcher::view);
         CryptoView {
-            wallet: self.wallet.as_ref().map(Watcher::view),
-            trader: self.trader.as_ref().map(Trader::view),
+            wallet: wallet.map(|wallet| wallet.with_risk(trader.as_ref())),
+            trader,
             strategies: self.runners.iter().map(Runner::view).collect(),
             loss_limit: self.settings.strategies.as_ref().map(|s| s.loss_limit),
             ..view.clone()
@@ -854,7 +878,11 @@ impl Desk {
         for market in &MARKETS {
             news.insert(market.symbol, prices.of(market)?);
         }
-        self.change_feed(|feed| (feed.prices, feed.updated_at) = (news, Some(now())));
+        let measured_at = prices.measured_at()?.min(now());
+        self.change_feed(|feed| {
+            (feed.prices, feed.updated_at) = (news, Some(now()));
+            feed.measured_at = measured_at;
+        });
         Ok(prices)
     }
 
@@ -895,13 +923,51 @@ impl Desk {
 
     /// The positions, and what they are worth together with the cash.
     fn valued(&self, book: &Book) -> Result<(Vec<PositionView>, f64)> {
+        self.valued_with(book, |_| None)
+    }
+
+    /// `stop` tells the price that closes a position, by its id.
+    fn valued_with(
+        &self,
+        book: &Book,
+        stop: impl Fn(&str) -> Option<f64>,
+    ) -> Result<(Vec<PositionView>, f64)> {
         let mut positions = Vec::new();
         for position in &book.positions {
             let (_, price, _, rules) = self.known(&position.symbol)?;
-            positions.push(position.view(price, &rules));
+            positions.push(position.view(price, &rules, stop(&position.id)));
         }
         let value = book.cash + positions.iter().map(|position| position.value).sum::<f64>();
         Ok((positions, value))
+    }
+
+    /// `value` is what the account is worth with these positions.
+    fn account_view(&self, book: &Book, positions: &[PositionView], value: f64) -> CryptoAccount {
+        let mut exposure = Exposure::default();
+        for position in positions {
+            exposure.add(position.side, position.in_market, position.lost_at_stop);
+        }
+        CryptoAccount {
+            start: book.start,
+            value,
+            cash: book.cash,
+            highest: book.highest,
+            drawdown: 1.0 - value / book.highest,
+            exposure,
+            at: self.read_feed(|feed| feed.measured_at),
+        }
+    }
+
+    /// What the books of an account say about its past. None if there is no such account here.
+    pub async fn past(&self, account: &str) -> Result<Option<Past>> {
+        if account == balances::GMX {
+            let book = self.book.lock().await;
+            return Past::read(&book.file, book.start, book.cash, false).map(Some);
+        }
+        match self.runners.iter().find(|runner| runner.key == account) {
+            Some(runner) => runner.past().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Makes the account and prices as they are now visible.
@@ -928,13 +994,7 @@ impl Desk {
             problem: None,
             max_leverage: self.settings.max_leverage,
             coins,
-            account: Some(CryptoAccount {
-                start: book.start,
-                value,
-                cash: book.cash,
-                highest: book.highest,
-                drawdown: 1.0 - value / book.highest,
-            }),
+            account: Some(self.account_view(book, &positions, value)),
             positions,
             trades: book.trades()?,
             ..CryptoView::default()

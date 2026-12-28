@@ -209,6 +209,23 @@ Coinbase's prices of every hour, because GMX does not tell how much was traded, 
 | `CRYPTO_STRATEGY_START` | `5000` | Play money of each strategy. `0` turns them off. |
 | `CRYPTO_STRATEGY_LOSS_LIMIT` | `0.25` | The fall from the highest value that stops a strategy. |
 
+### The history of the crypto accounts
+
+`quant-api` writes down about every five minutes what each crypto account is worth and what is at
+risk: the dollars long and short, what would be lost if the price went to every stop, and what is in
+positions without a stop. The file is `history.db`, next to the one of `CRYPTO_DB_PATH`. After 60
+days one line for each hour is kept.
+
+- A line is left out when the prices are old. A gap is honest, a guess is not.
+- A wallet is read at one block of the chain, with its positions and orders at GMX. Money that moves
+  into a position therefore stays part of the wallet. Money that the owner moves in or out is written
+  down as such, so it is neither a gain nor a loss.
+- For the time before the first line, the books of an account tell its value only while it had no
+  positions. Such points are marked as worked out.
+
+`/api/v1/crypto/balances/{account}?range=day|week|month|all` returns it, thinned for a screen. The
+accounts `real` and `play` are the sums of each kind. The two are never added together.
+
 ### A second paper account, at dYdX's prices
 
 `/crypto/dydx` on the dashboard is a paper account for BTC, ETH and SOL with the prices and rules of

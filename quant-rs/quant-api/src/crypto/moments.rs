@@ -334,6 +334,16 @@ fn offer(desk: &Desk, account: &Account, moment: &Moment, works: f64) -> Result<
     })
 }
 
+/// The price that closes each open position, by its id.
+pub(super) fn stops(account: &Account) -> Result<HashMap<String, f64>> {
+    let mut query = account
+        .book
+        .file
+        .prepare("SELECT position, stop FROM moments WHERE state = 'taken' AND result IS NULL")?;
+    let stops = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(stops.collect::<Result<_, _>>()?)
+}
+
 pub(super) fn view(desk: &Desk, account: &Account, works: f64) -> Result<MomentsView> {
     let file = &account.book.file;
     let mut waiting = Vec::new();

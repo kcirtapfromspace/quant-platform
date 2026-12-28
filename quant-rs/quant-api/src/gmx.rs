@@ -17,6 +17,8 @@ const RPC: &str = "https://arb1.arbitrum.io/rpc";
 /// GMX replaces this contract with some of its releases. The current one is in
 /// `docs/arbitrum-deployments.md` of the repository gmx-io/gmx-synthetics.
 const READER: &str = "470fbC46bcC0f16532691Df360A07d8Bf5ee0789";
+/// A newer one, which also tells the orders of a wallet.
+const ORDER_READER: &str = "Ada708aFf0f1D784D28cd8Ff4d6D977fF9599e5D";
 const DATA_STORE: &str = "FD70de6b91282D8017aA4E741e9Ae325CAb992d8";
 
 /// GMX counts dollars, factors and yearly rates in units of 10^-30.
@@ -126,6 +128,13 @@ impl Prices {
     /// When GMX measured the price, in seconds.
     pub fn time(&self, market: &Market) -> Result<i64> {
         Ok(self.ticker(market.index)?.timestamp)
+    }
+
+    /// When GMX measured the oldest price of those that are traded here, in milliseconds.
+    pub fn measured_at(&self) -> Result<i64> {
+        let times = MARKETS.iter().map(|market| self.time(market));
+        let times = times.collect::<Result<Vec<_>>>()?;
+        Ok(times.into_iter().min().unwrap_or(0) * 1000)
     }
 
     /// The price of any token GMX knows, in dollars.
@@ -452,50 +461,90 @@ impl Gmx {
         Ok(u128::from_str_radix(price.trim_start_matches("0x"), 16)? as f64 / 1e18)
     }
 
+    /// The newest block. What is asked about the same block belongs together: money that is on its
+    /// way from the wallet into a position is never seen twice, and never missing.
+    pub async fn block(&self) -> Result<Block> {
+        self.ask("eth_blockNumber", json!([])).await.map(Block)
+    }
+
     /// What a wallet has of the coin that pays for transactions.
-    pub async fn ether(&self, wallet: &Wallet) -> Result<f64> {
+    pub async fn ether(&self, wallet: &Wallet, at: &Block) -> Result<f64> {
         let words = self
-            .ask("eth_getBalance", json!([wallet.to_string(), "latest"]))
+            .ask("eth_getBalance", json!([wallet.to_string(), at.0]))
             .await?;
         // This answer is a plain number, not filled up to a whole word.
         let hex = words.trim_start_matches("0x");
         Ok(u128::from_str_radix(hex, 16)? as f64 / 1e18)
     }
 
-    pub async fn balance(&self, wallet: &Wallet, token: &str, decimals: i32) -> Result<f64> {
+    pub async fn balance(
+        &self,
+        wallet: &Wallet,
+        token: &str,
+        decimals: i32,
+        at: &Block,
+    ) -> Result<f64> {
         let words = self
-            .call(token, "balanceOf(address)", &[address(&wallet.0)])
+            .call_at(token, "balanceOf(address)", &[address(&wallet.0)], at)
             .await?;
         let raw = to_int(words.first().context("a token sent an empty answer")?)?;
         Ok(raw as f64 / 10f64.powi(decimals))
     }
 
-    /// The open positions of a wallet, in any market of GMX.
-    pub async fn positions(&self, wallet: &Wallet, prices: &Prices) -> Result<Vec<Owned>> {
-        let signature = "getAccountPositions(address,address,uint256,uint256)";
-        let range = [uint(0), uint(MOST_POSITIONS)];
-        let words = [address(DATA_STORE), address(&wallet.0), range[0], range[1]];
-        let words = self.call(READER, signature, &words).await?;
+    /// What a wallet has at GMX: its open positions in any market, and the money in its orders.
+    pub async fn owned(&self, wallet: &Wallet, prices: &Prices, at: &Block) -> Result<AtGmx> {
+        let words = [
+            address(DATA_STORE),
+            address(&wallet.0),
+            uint(0),
+            uint(MOST_POSITIONS),
+        ];
+        let positions = "getAccountPositions(address,address,uint256,uint256)";
+        let orders = "getAccountOrders(address,address,uint256,uint256)";
+        let (positions, orders) = tokio::try_join!(
+            self.call_at(READER, positions, &words, at),
+            self.call_at(ORDER_READER, orders, &words, at)
+        )?;
         // Where the list starts, its length, and then every position.
-        let count = to_int(words.get(1).context("GMX sent a short answer")?)? as usize;
-        let records = &words[2..];
+        let count = to_int(positions.get(1).context("GMX sent a short answer")?)? as usize;
+        let records = &positions[2..];
         ensure!(
             records.len() == count * POSITION_WORDS,
             "GMX's positions are not laid out as they were"
         );
-        if count == 0 {
-            return Ok(Vec::new());
+        let orders = read_orders(&orders)?;
+        if count == 0 && orders.is_empty() {
+            return Ok(AtGmx::default());
         }
         let (markets, tokens) =
             tokio::try_join!(self.get::<Listed>("/markets"), self.get::<Known>("/tokens"))?;
-        records
+        let positions = records
             .chunks(POSITION_WORDS)
-            .map(|record| owned(record, prices, &markets, &tokens))
-            .collect()
+            .map(|record| owned(record, &orders, prices, &markets, &tokens));
+        let waiting = orders.iter().filter(|order| order.holds_money());
+        let waiting = waiting.map(|order| {
+            let token = tokens.token(&order.token)?;
+            Ok(token.amount(&order.deposit)? * token.price(prices)?)
+        });
+        Ok(AtGmx {
+            positions: positions.collect::<Result<_>>()?,
+            waiting: waiting.sum::<Result<_>>()?,
+        })
     }
 
     /// Asks a contract without changing anything (`eth_call`).
     async fn call(&self, contract: &str, signature: &str, words: &[Word]) -> Result<Vec<Word>> {
+        let newest = Block("latest".into());
+        self.call_at(contract, signature, words, &newest).await
+    }
+
+    async fn call_at(
+        &self,
+        contract: &str,
+        signature: &str,
+        words: &[Word],
+        at: &Block,
+    ) -> Result<Vec<Word>> {
         let mut data = String::from("0x");
         for byte in keccak(signature.as_bytes())[..4]
             .iter()
@@ -503,7 +552,7 @@ impl Gmx {
         {
             data.push_str(&format!("{byte:02x}"));
         }
-        let question = json!([{ "to": format!("0x{contract}"), "data": data }, "latest"]);
+        let question = json!([{ "to": format!("0x{contract}"), "data": data }, at.0]);
         to_words(&self.ask("eth_call", question).await?)
     }
 
@@ -519,6 +568,9 @@ impl Gmx {
         }
     }
 }
+
+/// The number of a block, as the node writes it.
+pub struct Block(String);
 
 /// The public address of a wallet, which is enough to look at it and to do nothing else.
 #[derive(Clone, Debug, PartialEq)]
@@ -544,17 +596,46 @@ impl fmt::Display for Wallet {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AtGmx {
+    pub positions: Vec<Owned>,
+    /// Dollars that GMX keeps for orders that are not carried out yet.
+    pub waiting: f64,
+}
+
 /// A real position of a wallet. Funding, borrowing and the fee of closing it are not in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Owned {
+    /// Its market, its collateral and its direction, which name it at GMX too.
+    pub id: String,
     pub symbol: String,
     pub long: bool,
     pub size: f64,
     pub entry_price: f64,
     pub price: f64,
-    /// Dollars that secure the position.
-    pub collateral: f64,
+    /// What secures the position: the amount, and the dollars for one of it.
+    pub deposit: f64,
+    pub deposit_price: f64,
     pub gain: f64,
+    /// When it was opened, or added to for the last time, in milliseconds. GMX keeps no other.
+    pub opened_at: i64,
+    pub exits: Vec<Exit>,
+}
+
+/// An order that waits at GMX to close a position, or a part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Exit {
+    pub kind: ExitKind,
+    pub price: f64,
+    /// Of the position.
+    pub share: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExitKind {
+    Stop,
+    Target,
 }
 
 const MOST_POSITIONS: u128 = 100;
@@ -577,6 +658,13 @@ struct Known {
     tokens: Vec<Token>,
 }
 
+impl Known {
+    fn token(&self, word: &Word) -> Result<&Token> {
+        let token = self.tokens.iter().find(|token| is(&token.address, word));
+        token.context("GMX does not name a token of a position")
+    }
+}
+
 #[derive(Deserialize)]
 struct Token {
     symbol: String,
@@ -584,17 +672,94 @@ struct Token {
     decimals: i32,
 }
 
+impl Token {
+    fn amount(&self, word: &Word) -> Result<f64> {
+        Ok(to_int(word)? as f64 / 10f64.powi(self.decimals))
+    }
+
+    fn price(&self, prices: &Prices) -> Result<f64> {
+        prices.of_token(self.address.trim_start_matches("0x"), self.decimals)
+    }
+}
+
+fn is(text: &str, word: &Word) -> bool {
+    let hex = text.trim_start_matches("0x");
+    hex.len() == 40 && address(hex) == *word
+}
+
+/// An order of a wallet, with GMX's numbers.
+struct Waiting {
+    market: Word,
+    token: Word,
+    kind: i128,
+    size: Word,
+    deposit: Word,
+    price: Word,
+    long: bool,
+    /// GMX tried it and could not. It may never try again.
+    frozen: bool,
+}
+
+impl Waiting {
+    /// Swaps, and what opens a position or adds to one. GMX takes their money when they are made.
+    fn holds_money(&self) -> bool {
+        matches!(self.kind, 0..=3 | 8)
+    }
+
+    fn closes(&self) -> Option<ExitKind> {
+        match self.kind {
+            5 => Some(ExitKind::Target),
+            6 => Some(ExitKind::Stop),
+            _ => None,
+        }
+    }
+}
+
+/// A list of places, of which each leads to a key and to the place of an order. The order starts
+/// with the place of its addresses.
+fn read_orders(words: &[Word]) -> Result<Vec<Waiting>> {
+    let at = |index: usize| words.get(index).context("GMX sent a short answer");
+    let follow = |from: usize, index: usize| -> Result<usize> {
+        let bytes = usize::try_from(to_int(at(index)?)?)?;
+        ensure!(
+            bytes.is_multiple_of(32),
+            "GMX's orders are not laid out as they were"
+        );
+        Ok(from + bytes / 32)
+    };
+    let list = follow(0, 0)?;
+    let count = usize::try_from(to_int(at(list)?)?)?;
+    ensure!(count <= words.len(), "GMX sent a short answer");
+    let places = list + 1;
+    (places..places + count)
+        .map(|place| {
+            let info = follow(places, place)?;
+            let order = follow(info, info + 1)?;
+            let who = follow(order, order)?;
+            let yes = |index: usize| Ok::<_, anyhow::Error>(to_int(at(order + index)?)? != 0);
+            Ok(Waiting {
+                market: *at(who + 5)?,
+                token: *at(who + 6)?,
+                kind: to_int(at(order + 1)?)?,
+                size: *at(order + 3)?,
+                deposit: *at(order + 4)?,
+                price: *at(order + 5)?,
+                long: yes(14)?,
+                frozen: yes(16)?,
+            })
+        })
+        .collect()
+}
+
 /// Reads one position. Its words: account, market, collateral token, dollars, tokens, collateral,
 /// then amounts for costs, two times, and the direction.
-fn owned(record: &[Word], prices: &Prices, markets: &Listed, tokens: &Known) -> Result<Owned> {
-    let is = |text: &str, word: &Word| {
-        let hex = text.trim_start_matches("0x");
-        hex.len() == 40 && address(hex) == *word
-    };
-    let token = |word: &Word| {
-        let token = tokens.tokens.iter().find(|t| is(&t.address, word));
-        token.context("GMX does not name a token of a position")
-    };
+fn owned(
+    record: &[Word],
+    orders: &[Waiting],
+    prices: &Prices,
+    markets: &Listed,
+    tokens: &Known,
+) -> Result<Owned> {
     let market = markets
         .markets
         .iter()
@@ -602,25 +767,39 @@ fn owned(record: &[Word], prices: &Prices, markets: &Listed, tokens: &Known) -> 
     let market = market.context("GMX does not name the market of a position")?;
     let index = market.index_token.trim_start_matches("0x");
     ensure!(index.len() == 40, "GMX sent a wrong address");
-    let coin = token(&address(index))?;
-    let paid = token(&record[2])?;
-    let worth =
-        |token: &Token| prices.of_token(token.address.trim_start_matches("0x"), token.decimals);
-    let amount = |at: usize, decimals: i32| -> Result<f64> {
-        Ok(to_int(&record[at])? as f64 / 10f64.powi(decimals))
-    };
-    let (size, held) = (amount(3, 30)?, amount(4, coin.decimals)?);
+    let coin = tokens.token(&address(index))?;
+    let paid = tokens.token(&record[2])?;
+    let size = to_int(&record[3])? as f64 / UNIT;
+    let held = coin.amount(&record[4])?;
     ensure!(held > 0.0, "GMX sent a position without a size");
-    let (long, price) = (to_int(&record[13])? != 0, worth(coin)?);
+    let (long, price) = (to_int(&record[13])? != 0, coin.price(prices)?);
     let rise = held * price - size;
+    let mut exits = Vec::new();
+    for order in orders {
+        let mine = order.market == record[1] && order.token == record[2] && order.long == long;
+        let Some(kind) = order.closes().filter(|_| mine && !order.frozen) else {
+            continue;
+        };
+        exits.push(Exit {
+            kind,
+            price: to_int(&order.price)? as f64 / 10f64.powi(30 - coin.decimals),
+            // "All of it" is the largest number there is.
+            share: to_int(&order.size).map_or(1.0, |part| (part as f64 / UNIT / size).min(1.0)),
+        });
+    }
+    let direction = if long { "long" } else { "short" };
     Ok(Owned {
+        id: format!("{}-{}-{direction}", market.market_token, paid.symbol),
         symbol: coin.symbol.clone(),
         long,
         size,
         entry_price: size / held,
         price,
-        collateral: amount(5, paid.decimals)? * worth(paid)?,
+        deposit: paid.amount(&record[5])?,
+        deposit_price: paid.price(prices)?,
         gain: if long { rise } else { -rise },
+        opened_at: i64::try_from(to_int(&record[11])?)? * 1000,
+        exits,
     })
 }
 

@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, Row};
 use serde::Serialize;
 
 use super::indexer::{Funding, OrderBook};
-use crate::crypto::Side;
+use crate::{balances::Past, crypto::Side};
 
 /// The most that dYdX takes from a position that it has to close, as a part of its size.
 const PENALTY: f64 = 0.015;
@@ -370,6 +370,10 @@ impl Account {
             })
         })?;
         Ok(trades.collect::<Result<_, _>>()?)
+    }
+
+    pub fn past(&self) -> Result<Past> {
+        Past::read(&self.file, self.start, self.cash, false)
     }
 
     /// Whether a position with this name is or was open.

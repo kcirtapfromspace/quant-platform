@@ -791,22 +791,27 @@ impl Runner {
         Ok(())
     }
 
+    pub(super) async fn past(&self) -> Result<Past> {
+        let account = self.account.lock().await;
+        let (book, saved) = (&account.book, account.saved);
+        Past::read(&book.file, book.start, book.cash + saved, true)
+    }
+
     pub(super) fn show(&self, desk: &Desk, account: &Account) -> Result<()> {
-        let (positions, works) = desk.valued(&account.book)?;
+        let stops = match self.asks() {
+            true => moments::stops(account)?,
+            false => HashMap::new(),
+        };
+        let (positions, works) = desk.valued_with(&account.book, |id| stops.get(id).copied())?;
         let (book, value) = (&account.book, works + account.saved);
         let (orders, targets) = (account.orders()?, account.targets()?);
         let moments = match self.asks() {
             true => Some(moments::view(desk, account, works)?),
             false => None,
         };
+        let shown = desk.account_view(book, &positions, value);
         self.change_view(|view| {
-            view.account = Some(CryptoAccount {
-                start: book.start,
-                value,
-                cash: book.cash,
-                highest: book.highest,
-                drawdown: 1.0 - value / book.highest,
-            });
+            view.account = Some(shown);
             view.saved = account.saved;
             view.network_fees = account.network_fees;
             view.positions = positions;

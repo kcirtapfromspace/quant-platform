@@ -19,7 +19,7 @@ use axum::{
 use chrono::{Days, NaiveDate};
 use http_body_util::BodyExt;
 use quant_api::{
-    build_router,
+    balances, build_router,
     crypto::{self, Settings, StrategySettings},
     gmx::Gmx,
     live,
@@ -42,6 +42,8 @@ struct Pretend {
     chain_down: AtomicBool,
     /// Whether the wallet has a position in a market that the paper account does not know.
     wallet_position: AtomicBool,
+    /// Millionths of a dollar in the wallet.
+    dollars: AtomicU64,
     /// Whether the price history from before GMX can be read.
     history_down: AtomicBool,
     /// Whether BTC rises on Coinbase, and has just left its range. Otherwise no price moves there.
@@ -250,8 +252,14 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
         // 50 million for each of 5 million units are 0.00025 ether, or $0.50.
         return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x2faf080" }));
     }
+    if call["method"] == "eth_blockNumber" {
+        return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x9" }));
+    }
     let data = call["params"][0]["data"].as_str().unwrap();
     assert_eq!(call["method"], "eth_call");
+    // All that belongs to the wallet is asked about the same block.
+    let of_wallet = ["70a08231", "77cfb162", "42a6f8d3"].contains(&&data[2..10]);
+    assert_eq!(call["params"][1], if of_wallet { "0x9" } else { "latest" });
     let words = match &data[2..10] {
         "bd02d0f5" => word(setting(&data[10..])),
         "689031a2" => {
@@ -270,7 +278,7 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
             assert_eq!(&data[34..], OWNER);
             let token = call["params"][0]["to"].as_str().unwrap();
             word(match token {
-                USDC_E => 9_000_000,
+                USDC_E => gmx.dollars.load(Ordering::Relaxed).into(),
                 USDC => 4_000,
                 _ => 0,
             })
@@ -295,6 +303,53 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
             [word(32), word(1), addresses, numbers.map(word).concat()].concat()
         }
         "77cfb162" => [word(32), word(0)].concat(),
+        "42a6f8d3" if gmx.wallet_position.load(Ordering::Relaxed) => {
+            let order = |kind: i128, size: i128, dollars: i128, price: i128, frozen: i128| {
+                let address = |hex: &str| format!("{hex:0>64}");
+                let mut order = vec![word(7), word(32 * 2)];
+                // The place of the addresses, 13 numbers, four signs, and then the addresses.
+                let numbers = [kind, 0, size, dollars, price, 0, 0, 0, 0, 0, 0, 0, 0];
+                order.push(word(32 * 18));
+                order.extend(numbers.map(word));
+                order.extend([0, 0, frozen, 1].map(word));
+                let nobody = "0".repeat(40);
+                let who = [
+                    OWNER,
+                    OWNER,
+                    &nobody,
+                    &nobody,
+                    &nobody,
+                    SOL_MARKET,
+                    &USDC[2..],
+                ];
+                order.extend(who.map(address));
+                order
+            };
+            let dollar = 10i128.pow(30);
+            let price = |dollars: i128| dollars * 10i128.pow(21);
+            let orders = [
+                // Half of the short is closed at $110, and a stop that GMX could not carry out.
+                order(6, 150 * dollar, 0, price(110), 0),
+                order(6, 300 * dollar, 0, price(105), 1),
+                order(5, 300 * dollar, 0, price(80), 0),
+                // It opens a position later. GMX has its $25 already.
+                order(3, 100 * dollar, 25_000_000, price(90), 0),
+            ];
+            let mut places = Vec::new();
+            let mut at = orders.len();
+            for order in &orders {
+                places.push(word(32 * at as i128));
+                at += order.len();
+            }
+            [
+                vec![word(32), word(orders.len() as i128)],
+                places,
+                orders.concat(),
+            ]
+            .concat()
+            .concat()
+        }
+        "42a6f8d3" => [word(32), word(0)].concat(),
         other => panic!("an unknown call: {other}"),
     };
     Json(json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{words}") }))
@@ -410,6 +465,7 @@ async fn begin_with(
         btc: AtomicU64::new(50_000),
         chain_down: AtomicBool::new(false),
         wallet_position: AtomicBool::new(false),
+        dollars: AtomicU64::new(9_000_000),
         history_down: AtomicBool::new(false),
         breaks_out: AtomicBool::new(breaks_out),
     });
@@ -736,7 +792,21 @@ async fn shows_a_wallet_without_touching_the_paper_account() {
     near(&position["price"], 100.0);
     near(&position["gain"], 100.0);
     near(&position["value"], 200.0);
-    near(&view["wallet"]["value"], 1_209.0);
+    assert_eq!(position["opened_at"], 1_000);
+    let exits = json!([
+        { "kind": "stop", "price": 110.0, "share": 0.5 },
+        { "kind": "target", "price": 80.0, "share": 1.0 },
+    ]);
+    assert_eq!(position["exits"], exits);
+    // With the $25 that GMX keeps for an order.
+    near(&view["wallet"]["waiting"], 25.0);
+    near(&view["wallet"]["value"], 1_234.0);
+    // Half of 2 coins has a stop, which is $10 away. The ether and the other half have none.
+    let risk = &view["wallet"]["exposure"];
+    near(&risk["long"], 1_000.0);
+    near(&risk["short"], 200.0);
+    near(&risk["at_stops"], 10.0);
+    near(&risk["without_stop"], 1_100.0);
     assert!(view["positions"].as_array().unwrap().is_empty());
 }
 
@@ -1512,4 +1582,144 @@ async fn the_wallet_hears_only_the_coin_and_the_hour_of_a_moment() {
     assert_eq!(moments(&view)["waiting"][0]["state"], "waiting");
     assert_eq!(gmx.answer(&moment, "take").await.0, StatusCode::OK);
     assert_eq!(told.lock().unwrap().len(), 2);
+}
+
+// ── What the accounts were worth over time ────────────────────────────────────
+
+/// Writes the history of these accounts, in the file next to them.
+fn with_history(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
+    let owner = format!("0x{OWNER}");
+    let money = Some(play_money(address));
+    let state = start(folder, address, Some(&owner), money, None);
+    balances::start(state.clone(), &folder.path().join("history.db")).unwrap();
+    state
+}
+
+impl Fixture {
+    async fn history(&self, account: &str) -> Value {
+        let path = format!("/balances/{account}?range=day");
+        let (status, history) = self.send("GET", &path, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{history}");
+        history
+    }
+
+    async fn until_history(&self, account: &str, points: usize) -> Value {
+        for _ in 0..400 {
+            balances::note(&self.state).await.unwrap();
+            let history = self.history(account).await;
+            if history["points"].as_array().unwrap().len() >= points {
+                return history;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no history: {}", self.history(account).await);
+    }
+}
+
+#[tokio::test]
+async fn writes_down_what_every_account_is_worth() {
+    let mut gmx = begin(with_history).await;
+    let wallet = gmx.until_history("wallet", 1).await;
+    let point = &wallet["points"][0];
+    near(&point["value"], 1_009.0);
+    near(&point["exposure"]["long"], 1_000.0);
+    near(&point["exposure"]["without_stop"], 1_000.0);
+    assert_eq!(point["worked_out"], false);
+    assert_eq!(wallet["since"], point["at"]);
+    near(&wallet["highest"]["value"], 1_009.0);
+    near(
+        &gmx.until_history("real", 1).await["points"][0]["value"],
+        1_009.0,
+    );
+
+    // Six strategies with $5,000 each, and $25,000 by hand. The strategies trade right away, so
+    // they have paid a little.
+    let play = gmx.until_history("play", 1).await;
+    let value = play["points"][0]["value"].as_f64().unwrap();
+    assert!((54_800.0..=55_000.1).contains(&value), "{value}");
+    assert!(play["moves"].as_array().unwrap().is_empty());
+
+    // Another look within the same five minutes, and one after a restart, write nothing new.
+    balances::note(&gmx.state).await.unwrap();
+    gmx.state = with_history(&gmx.folder, &gmx.address);
+    gmx.until(|view| view["wallet"]["updated_at"].is_i64())
+        .await;
+    balances::note(&gmx.state).await.unwrap();
+    let again = gmx.history("gmx").await;
+    assert!(again["points"].as_array().unwrap().len() <= 2, "{again}");
+    assert!(again["moves"].as_array().unwrap().is_empty());
+    let last = "quant_crypto_history_last_timestamp_seconds";
+    let now = chrono::Utc::now().timestamp() as f64;
+    assert!(figure(&gmx.state, last).await.unwrap() > now - 60.0);
+}
+
+#[tokio::test]
+async fn money_that_the_owner_moves_is_written_down_as_such() {
+    let mut gmx = begin(with_history).await;
+    gmx.until_history("wallet", 1).await;
+    // As if that had been an hour ago. Then $100 comes in while this server is off.
+    let file = rusqlite::Connection::open(gmx.folder.path().join("history.db")).unwrap();
+    let earlier = "UPDATE lines SET at = at - 3600000";
+    file.execute(earlier, []).unwrap();
+    gmx.gmx.dollars.store(109_000_000, Ordering::Relaxed);
+    gmx.state = with_history(&gmx.folder, &gmx.address);
+    let history = gmx.until_history("wallet", 2).await;
+    near(&history["points"][1]["value"], 1_109.0);
+    assert_eq!(history["moves"].as_array().unwrap().len(), 1);
+    near(&history["moves"][0]["amount"], 100.0);
+    assert_eq!(history["moves"][0]["at"], history["points"][1]["at"]);
+}
+
+#[tokio::test]
+async fn what_happened_before_the_first_line_comes_from_the_books_or_not_at_all() {
+    let mut gmx = started().await;
+    let order = wish("first-trade", "long", 10_000.0, 3.0);
+    let (status, _) = gmx.send("POST", "/positions", order).await;
+    assert_eq!(status, StatusCode::OK);
+    // As if the position had been closed an hour ago, after an hour.
+    gmx.send("POST", "/positions/first-trade/close", json!(null))
+        .await;
+    let file = rusqlite::Connection::open(gmx.folder.path().join("crypto.db")).unwrap();
+    let hour = 3_600_000;
+    file.execute(
+        "UPDATE trades SET opened_at = opened_at - ?1, closed_at = closed_at - ?2",
+        [2 * hour, hour],
+    )
+    .unwrap();
+    let cash: f64 = file
+        .query_row("SELECT cash FROM account", [], |row| row.get(0))
+        .unwrap();
+    gmx.state = with_history(&gmx.folder, &gmx.address);
+    let history = gmx.until_history("gmx", 3).await;
+    let points = history["points"].as_array().unwrap();
+    // At the beginning of the trade, every five minutes after its end, and the first real line.
+    assert!((13..=15).contains(&points.len()), "{}", points.len());
+    near(&points[0]["value"], 25_000.0);
+    near(&points[1]["value"], cash);
+    assert_eq!(
+        (&points[0]["gap"], &points[1]["gap"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(points[1]["worked_out"], true);
+    let newest = &points[points.len() - 1];
+    assert_eq!(newest["worked_out"], false);
+    assert_eq!(history["since"], newest["at"]);
+    assert_eq!(gmx.history("nobody").await["points"], json!([]));
+}
+
+#[tokio::test]
+async fn only_somebody_with_the_key_can_read_the_history() {
+    let gmx = begin(with_history).await;
+    for path in ["balances/wallet?range=day", "stops"] {
+        let request = Request::builder()
+            .uri(format!("/api/v1/crypto/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        let answer = build_router(gmx.state.clone()).oneshot(request).await;
+        assert_eq!(answer.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+    let (status, _) = gmx
+        .send("GET", "/balances/wallet?range=year", json!(null))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
