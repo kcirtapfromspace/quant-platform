@@ -174,6 +174,7 @@ struct Known {
     missing_days: Option<usize>,
     days_checked_at: Option<i64>,
     program: Option<Program>,
+    program_unreadable: bool,
 }
 
 /// How the program that trades stocks is doing, from its own books.
@@ -392,17 +393,20 @@ async fn refresh_daily(state: &AppState, alpaca: &Alpaca) -> anyhow::Result<()> 
     let newest = stored.iter().map(|quote| quote.bar.date).max();
     let ledger = state.oms_db_path.clone();
     let program = tokio::task::spawn_blocking(move || match ledger {
-        Some(path) => program(&path, newest).unwrap_or_else(|error| {
+        Some(path) => program(&path, newest).map_err(|error| {
             warn!("cannot read the books of the stock program: {error:#}");
-            None
         }),
-        None => None,
+        None => Ok(None),
     })
     .await?;
     {
         let mut known = state.live.write();
         known.symbols = stored.into_iter().map(|quote| quote.bar.symbol).collect();
-        known.program = program;
+        known.program_unreadable = program.is_err();
+        // What was known stays. Unreadable books must not look like a program without a halt.
+        if let Ok(program) = program {
+            known.program = program;
+        }
     }
 
     let (clock, history) = tokio::try_join!(alpaca.clock(), alpaca.history())?;
@@ -662,6 +666,11 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
         "quant_stock_program_halted",
         "Whether the stock program reached a loss limit and places no orders.",
         &[("", program.map(|program| flag(program.halted)))],
+    );
+    gauge(
+        "quant_stock_program_unreadable",
+        "Whether the books of the stock program cannot be read, so the figures above can be old.",
+        &[("", Some(flag(known.program_unreadable)))],
     );
     let market = known.account.market.as_ref();
     gauge(

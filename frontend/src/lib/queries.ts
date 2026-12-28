@@ -70,6 +70,8 @@ export interface RiskSnapshot {
   haltReason: 'daily' | 'drawdown' | null;
   marketSession: string | null;
   dataStatus: 'available' | 'partial' | 'unavailable' | 'invalid' | 'stale';
+  /** Unreadable: the program has books, and nobody can tell what is in them. */
+  source: 'oms' | 'metrics' | 'unavailable' | 'unreadable';
   /** The first day that the trading program was there to trade, and the account's value then. */
   since: string | null;
   startValue: number | null;

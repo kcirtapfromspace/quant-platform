@@ -160,6 +160,20 @@ pub struct SqliteStateStore {
     conn: Connection,
 }
 
+fn open_unchanging(path: &Path) -> OmsResult<Connection> {
+    let mut uri = String::from("file:");
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'%' | b'?' | b'#' => uri.push_str(&format!("%{byte:02X}")),
+            _ if byte.is_ascii() => uri.push(byte.into()),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri.push_str("?immutable=1");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    Ok(Connection::open_with_flags(uri, flags)?)
+}
+
 impl SqliteStateStore {
     /// Open (or create) the store at `db_path`.  Use `":memory:"` for tests.
     pub fn new(db_path: impl AsRef<Path>) -> OmsResult<Self> {
@@ -170,10 +184,25 @@ impl SqliteStateStore {
     }
 
     /// Never create a database, migrate tables or change journal mode on a read path.
+    /// Open the books without a way to change them, also in a folder that cannot be written to.
+    ///
+    /// The last writer to close removes the files next to the database. A reader needs them, and
+    /// cannot create them in such a folder. Then nothing is missing from the database itself, so
+    /// it is read as a file that does not change. A program that stopped at a loss limit has
+    /// closed its books this way, and that is when they matter most.
     pub fn open_read_only(db_path: impl AsRef<Path>) -> OmsResult<Self> {
-        Ok(Self {
-            conn: Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
-        })
+        let path = db_path.as_ref();
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // Opening alone does not read the file yet.
+        let readable = conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()));
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let conn = match readable {
+            Ok(()) => conn,
+            Err(_) if !Path::new(&log).exists() => open_unchanging(path)?,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self { conn })
     }
 
     fn ensure_schema(&self) -> OmsResult<()> {
@@ -909,6 +938,40 @@ mod tests {
         assert!(snapshot.execution_mode.is_none());
         assert!(snapshot.simulation_sessions.is_empty());
         assert!(reader.save_order(&order).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn books_stay_readable_in_a_locked_folder_after_the_writer_has_left() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ledger.db");
+        let lock = |mode| {
+            fs::set_permissions(folder.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let halt = || {
+            let reader = SqliteStateStore::open_read_only(&path)?;
+            reader.load_metadata("risk_halted")
+        };
+        let writer = SqliteStateStore::new(&path).unwrap();
+        writer.save_metadata("risk_halted", "none").unwrap();
+        lock(0o555);
+        assert_eq!(halt().unwrap().as_deref(), Some("none"));
+        lock(0o755);
+        writer.save_metadata("risk_halted", "drawdown").unwrap();
+        drop(writer);
+        lock(0o555);
+        let after = halt();
+        // The next writer is seen again.
+        lock(0o755);
+        let writer = SqliteStateStore::new(&path).unwrap();
+        writer.save_metadata("risk_halted", "daily").unwrap();
+        lock(0o555);
+        let next = halt();
+        lock(0o755);
+        assert_eq!(after.unwrap().as_deref(), Some("drawdown"));
+        assert_eq!(next.unwrap().as_deref(), Some("daily"));
+        assert!(SqliteStateStore::open_read_only(folder.path().join("none.db")).is_err());
     }
 
     #[test]

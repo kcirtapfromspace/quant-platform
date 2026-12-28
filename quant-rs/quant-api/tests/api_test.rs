@@ -512,6 +512,26 @@ async fn risk_and_portfolio_use_the_same_nav_and_persisted_halt() {
 }
 
 #[tokio::test]
+async fn unreadable_books_are_told_apart_from_none() {
+    let fixture = TestFixture::seeded();
+    let source = || async {
+        let state = fixture.state.clone();
+        let (status, json) = json_response(state, "/api/v1/risk/snapshot", Some(API_KEY)).await;
+        assert_eq!(status, StatusCode::OK);
+        (json["source"].clone(), json["circuitBreakerArmed"].clone())
+    };
+    let path = fixture.state.oms_db_path.as_ref().unwrap();
+    std::fs::write(
+        path,
+        "not a database, and long enough to look like one".repeat(40),
+    )
+    .unwrap();
+    assert_eq!(source().await, ("unreadable".into(), Value::Null));
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(source().await, ("metrics".into(), Value::Null));
+}
+
+#[tokio::test]
 async fn missing_risk_does_not_report_a_safe_or_flat_portfolio() {
     let fixture = TestFixture::auth_only();
     let (status, risk) = json_response(

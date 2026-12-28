@@ -130,6 +130,7 @@ const SNAPSHOT: RiskSnapshot = {
   haltReason: null,
   marketSession: '2026-03-27',
   dataStatus: 'available',
+  source: 'oms',
   since: null,
   startValue: null,
   lastValue: null,
@@ -1298,6 +1299,18 @@ test('risk distinguishes a stale halt from an unverified status', async ({ page 
   await page.reload();
   await expect(page.getByText('Halt status unknown')).toBeVisible();
   await expect(page.getByText('No halt recorded')).toHaveCount(0);
+});
+
+test('books that cannot be read are not shown as a program without a halt', async ({ page }) => {
+  const unreadable = {
+    ...SNAPSHOT,
+    circuitBreakerArmed: null,
+    marketSession: null,
+    dataStatus: 'unavailable',
+    source: 'unreadable',
+  };
+  await open(page, '/signals', { answers: { '/risk/snapshot': unreadable } });
+  await expect(page.getByText('the program’s books cannot be read')).toBeVisible();
 });
 
 test('a failed refresh never clears a reported halt', async ({ page }) => {

@@ -10,6 +10,14 @@ import { WarningIcon } from './WarningIcon';
 export function TradingStatus() {
   const { data, isPending, isError } = useQuery(riskSnapshotQuery);
   if (isPending) return <p className="muted">Checking automatic orders…</p>;
+  if (!isError && data.source === 'unreadable') {
+    return (
+      <p className="warning">
+        <WarningIcon /> Automatic orders: the program’s books cannot be read, so a halt would not
+        show here.
+      </p>
+    );
+  }
   if (!isError && data.dataStatus === 'unavailable' && data.circuitBreakerArmed === null) {
     return (
       <p className="muted">

@@ -96,9 +96,15 @@ pub async fn get_risk_snapshot(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<RiskSnapshotView>> {
     let view = tokio::task::spawn_blocking(move || {
-        let book = load_book(state.oms_db_path.as_deref()).ok();
+        let ledger = state.oms_db_path.as_deref();
+        let book = load_book(ledger);
         let prom = std::fs::read_to_string(&state.metrics_file).unwrap_or_default();
-        snapshot(book.as_ref(), &prom, Utc::now())
+        let mut view = snapshot(book.as_ref().ok(), &prom, Utc::now());
+        // Not the same as a program that never started: it can have halted.
+        if book.is_err() && ledger.is_some_and(|path| std::path::Path::new(path).exists()) {
+            view.source = "unreadable";
+        }
+        view
     })
     .await?;
     Ok(Json(view))
