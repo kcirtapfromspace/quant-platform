@@ -192,6 +192,26 @@ at GMX's live prices with its fees and the network fee. Nothing goes to a blockc
 | `CRYPTO_STRATEGY_START` | `5000` | Play money of each strategy. `0` turns them off. |
 | `CRYPTO_STRATEGY_LOSS_LIMIT` | `0.25` | The fall from the highest value that stops a strategy. |
 
+### A real wallet
+
+`quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_targets` in
+`coins.rs`. It is a program of its own because it holds the private key. Once a day it swaps between
+USDC, BTC and ETH on Uniswap. It cannot borrow, bet on a falling price, or send money to any other
+address: there is no code for it.
+
+- It only watches and logs what it would do, until it gets `--live`.
+- A swap has to pay at least 99.2% of Coinbase's price, or nothing is sent. When it sells everything,
+  98% are enough.
+- It sells everything and stops when the wallet is 25% below its highest value. Money that the owner
+  puts in or takes out does not count as a gain or a loss.
+- Buying is limited to $60 at once and $100 a day (`WALLET_MOST_PER_BUY`, `WALLET_MOST_PER_DAY`), so
+  a larger deposit is put to work over days. Selling has no limit.
+- The dashboard can tell it "to cash" and "trade again", and nothing else. `quant-api` needs
+  `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
+
+Run it where nobody else gets in, by the digest of its image, with the key, the address and the token
+as files (see `quant-wallet --help`).
+
 ## Monitoring Stack
 
 The Prometheus + Grafana observability stack lives in `monitoring/`.

@@ -17,6 +17,7 @@ pub mod error;
 pub mod gmx;
 pub mod live;
 pub mod routes;
+pub mod trader;
 pub mod wallet;
 pub mod ws;
 
@@ -159,6 +160,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto/positions", post(routes::crypto::open))
         .route("/crypto/positions/{id}/close", post(routes::crypto::close))
         .route("/crypto/cash", post(routes::crypto::everything_to_cash))
+        .route("/crypto/wallet/cash", post(routes::crypto::wallet_to_cash))
+        .route("/crypto/wallet/resume", post(routes::crypto::resume_wallet))
         .route(
             "/crypto/strategies/{key}/stop",
             post(routes::crypto::stop_strategy),

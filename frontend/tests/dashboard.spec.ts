@@ -8,6 +8,7 @@ import type {
   CryptoPosition,
   Preview,
   Wallet,
+  WalletReport,
 } from '../src/lib/crypto';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
@@ -245,6 +246,7 @@ const CRYPTO: Crypto = {
   strategies: COIN_STRATEGIES,
   loss_limit: 0.25,
   wallet: WALLET,
+  trader: null,
   active: true,
   updated_at: LAST_DAY,
   problem: null,
@@ -977,6 +979,82 @@ test.describe('crypto', () => {
       page.getByRole('heading', { name: 'Your paper account for crypto' }),
     ).toBeVisible();
     await expect(wallet).toHaveCount(0);
+  });
+
+  test('sells everything in the real wallet after a yes, and lets it trade again', async ({
+    page,
+  }) => {
+    const report: WalletReport = {
+      live: true,
+      updated_at: LAST_DAY,
+      problem: null,
+      start: 56,
+      started_at: LAST_DAY,
+      value: 57.5,
+      highest: 58,
+      drawdown: 0.0086,
+      loss_limit: 0.25,
+      buys_a_day: 100,
+      stopped: null,
+      decided: '2026-03-27',
+      targets: [
+        { symbol: 'BTC', share: 0.126 },
+        { symbol: 'ETH', share: 0 },
+      ],
+      held: [],
+      orders: [
+        {
+          at: LAST_DAY,
+          symbol: 'BTC',
+          bought: true,
+          value: 7.03,
+          price: 48_467,
+          fee: 0.01,
+          hash: '0xabc',
+        },
+      ],
+      fees: 0.02,
+      busy: false,
+      in_cash: false,
+    };
+    const trader = (more: Partial<WalletReport>, silence: string | null = null): Crypto => ({
+      ...CRYPTO,
+      trader: { silence, report: { ...report, ...more } },
+    });
+    const stopped = trader({ stopped: { at: LAST_DAY, by: 'person' }, in_cash: true, targets: [] });
+    const answers = {
+      '/crypto': trader({}),
+      '/crypto/wallet/cash': stopped,
+      '/crypto/wallet/resume': trader({}),
+    };
+    await open(page, '/crypto', { answers });
+    const wallet = page.locator('section', {
+      has: page.getByRole('heading', { name: 'Your wallet on Arbitrum', exact: true }),
+    });
+    await expect(wallet).toContainText('+$1.50');
+    await expect(wallet).toContainText('BTC target12.6%');
+    await expect(wallet).toContainText('Bought $7.03');
+    await expect(wallet.getByRole('link', { name: 'Arbiscan' })).toHaveAttribute(
+      'href',
+      'https://arbiscan.io/tx/0xabc',
+    );
+    await wallet.getByRole('button', { name: 'Wallet to cash' }).click();
+    await expect(page.getByRole('dialog')).toContainText('This is real money');
+    await page.getByRole('dialog').getByRole('button', { name: 'Keep it running' }).click();
+    await expect(wallet).toContainText('StateRuns');
+    await wallet.getByRole('button', { name: 'Wallet to cash' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Sell everything' }).click();
+    await expect(wallet).toContainText('Stopped by you, in cash');
+    await wallet.getByRole('button', { name: 'Trade again' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Trade again' }).click();
+    await expect(wallet).toContainText('StateRuns');
+
+    const silence = 'The program that trades the wallet does not answer';
+    const trouble = trader({ live: false, problem: 'the fee would be up to $0.90' }, silence);
+    await open(page, '/crypto', { answers: { '/crypto': trouble } });
+    await expect(wallet).toContainText(silence);
+    await expect(wallet).toContainText('It only watches for now');
+    await expect(wallet).toContainText('the fee would be up to $0.90.');
   });
 
   test('says when there is no account, no such coin, or no answer', async ({ page }) => {

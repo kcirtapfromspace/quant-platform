@@ -69,6 +69,10 @@ struct Cli {
     #[arg(long, env = "CRYPTO_WALLET", hide_env_values = true)]
     crypto_wallet: Option<String>,
 
+    /// Where the program that trades this wallet answers. It has the key, and this server has not.
+    #[arg(long, env = "WALLET_TRADER_URL")]
+    wallet_trader: Option<String>,
+
     /// Address of an Arbitrum node. The default is Arbitrum's public one.
     #[arg(long, env = "ARBITRUM_RPC_URL", hide_env_values = true)]
     arbitrum_rpc: Option<String>,
@@ -121,7 +125,11 @@ async fn main() -> anyhow::Result<()> {
             ),
         };
         let gmx = quant_api::gmx::Gmx::new(None, cli.arbitrum_rpc)?;
-        quant_api::crypto::start(state.clone(), gmx, &path, settings)?;
+        let trader = cli.wallet_trader.map(|address| {
+            let token = std::env::var("WALLET_TRADER_TOKEN").unwrap_or_default();
+            quant_api::trader::Trader::new(address, token)
+        });
+        quant_api::crypto::start(state.clone(), gmx, &path, settings, trader.transpose()?)?;
     }
 
     let api = quant_api::serve(state.clone(), cli.port);

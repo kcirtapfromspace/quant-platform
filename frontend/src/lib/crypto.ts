@@ -54,7 +54,7 @@ export interface CryptoTrade {
   closed_at: number;
 }
 
-/** A real wallet. The server knows its public address, and no key. */
+/** A real wallet. This server knows its public address, and no key. */
 export interface Wallet {
   address: string;
   updated_at: number | null;
@@ -72,6 +72,49 @@ export interface Wallet {
     value: number;
     gain: number;
   }[];
+}
+
+/** What the program that trades the real wallet reports. Shares are of the wallet's value. */
+export interface WalletReport {
+  /** Without this it only watches. */
+  live: boolean;
+  updated_at: number | null;
+  /** Why it cannot do what it should. */
+  problem: string | null;
+  /** The first value, with what was put in or taken out since. */
+  start: number;
+  started_at: number | null;
+  value: number;
+  highest: number;
+  drawdown: number;
+  loss_limit: number;
+  /** Dollars that may go into coins within 24 hours. */
+  buys_a_day: number;
+  stopped: { at: number; by: 'person' | 'loss' } | null;
+  /** The last finished day that it has decided with. */
+  decided: string | null;
+  targets: { symbol: string; share: number }[];
+  held: { symbol: string; share: number }[];
+  /** Newest first. */
+  orders: {
+    at: number;
+    symbol: string;
+    bought: boolean;
+    value: number;
+    price: number;
+    fee: number;
+    hash: string;
+  }[];
+  fees: number;
+  busy: boolean;
+  /** Stopped, and everything is sold. */
+  in_cash: boolean;
+}
+
+export interface Trader {
+  /** Why nothing new is known, if so. */
+  silence: string | null;
+  report: WalletReport | null;
 }
 
 interface Worth {
@@ -123,6 +166,8 @@ export interface Crypto {
   positions: CryptoPosition[];
   trades: CryptoTrade[];
   wallet: Wallet | null;
+  /** The program that trades this wallet, if there is one. */
+  trader: Trader | null;
   strategies: CoinStrategy[];
   /** A strategy stops when it is this far below its highest value. */
   loss_limit: number | null;
@@ -209,6 +254,10 @@ export const stopStrategy = (key: string) => strategy(key, 'stop');
 export const resumeStrategy = (key: string) => strategy(key, 'resume');
 /** Stops every strategy and closes every position of the paper accounts. */
 export const everythingToCash = () => apiPost<Crypto>('/crypto/cash', {});
+
+/** Sells every coin of the real wallet. */
+export const walletToCash = () => apiPost<Crypto>('/crypto/wallet/cash', {});
+export const resumeWallet = () => apiPost<Crypto>('/crypto/wallet/resume', {});
 
 /** Changes once a day. The server works it out again when a day is over. */
 export const coinResultsQuery = queryOptions({

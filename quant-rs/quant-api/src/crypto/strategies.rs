@@ -7,8 +7,8 @@
 use axum::body::Bytes;
 use chrono::{DateTime, Days, NaiveDate};
 use quant_strategy::coins::{
-    self, coin_rules, hold_coins, replay_coins, worth_a_trade, CoinBook, CoinRule, COINS,
-    COIN_COST, LONG_COST, SAVED,
+    self, coin_rules, hold_coins, replay_coins, replay_wallet, worth_a_trade, CoinBook, CoinRule,
+    COINS, COIN_COST, LONG_COST, SAVED,
 };
 use rusqlite::OptionalExtension;
 
@@ -784,12 +784,13 @@ impl Desk {
                 return Ok(answer.clone());
             }
         }
-        let answer = tokio::task::spawn_blocking(move || calculate(&closes)).await??;
+        let wallet = self.trader.is_some();
+        let answer = tokio::task::spawn_blocking(move || calculate(&closes, wallet)).await??;
         Ok(remembered.insert((last, answer.into())).1.clone())
     }
 }
 
-fn calculate(closes: &coins::Closes) -> Result<String> {
+fn calculate(closes: &coins::Closes, wallet: bool) -> Result<String> {
     let rules = coin_rules();
     let since = rules.first().context("there are no rules")?.since;
     let mut strategies = vec![Entry {
@@ -804,6 +805,14 @@ fn calculate(closes: &coins::Closes) -> Result<String> {
             name: rule.name,
             since: rule.since,
             book: replay_coins(&rule, closes)?,
+        });
+    }
+    if wallet {
+        strategies.push(Entry {
+            key: "wallet",
+            name: "Your wallet",
+            since,
+            book: replay_wallet(closes)?,
         });
     }
     for entry in &mut strategies {

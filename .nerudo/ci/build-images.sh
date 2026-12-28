@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Assemble the four quant images from files already built in this job, without Docker.
+# build-images.sh <binaries> <out> [wallet]
+#
+# Assemble the quant images from files already built in this job, without Docker.
 # Each result is an OCI layout in $OUT/<image>, ready for `crane push`. Needs no secrets.
 #
 # These replace the final stages of quant-rs/Dockerfile, quant-rs/quant-api/Dockerfile,
 # frontend/Dockerfile and demo/Dockerfile. Keep them in step, except that quant-api gets no
-# default QUANT_API_KEY here: a public placeholder is no key.
+# default QUANT_API_KEY here: a public placeholder is no key. quant-wallet has no Dockerfile.
 set -euo pipefail
 
-BIN=$1     # folder with the release binaries quant and quant-api
+BIN=$1     # folder with the release binaries
 OUT=$2     # where to write the images
+ONLY=${3:-}  # "wallet": only quant-wallet, which has a job of its own. Otherwise all the others.
 ROOT=$(git rev-parse --show-toplevel)
 WORK=$(mktemp -d "$ROOT/.cache/images.XXXXXX")
 REG=localhost:5005
@@ -55,11 +58,21 @@ echo 'quant:x:999:999::/nonexistent:/usr/sbin/nologin' >> "$WORK/user/etc/passwd
 echo 'quant:x:999:' >> "$WORK/user/etc/group"
 layer user
 
-for b in quant quant-api; do
-  install -D -m 0755 "$BIN/$b" "$WORK/$b/usr/local/bin/$b"
-  layer "$b"
-done
+# binary <name>: pack one of the release binaries as a layer.
+binary() {
+  install -D -m 0755 "$BIN/$1" "$WORK/$1/usr/local/bin/$1"
+  layer "$1"
+}
 
+if [ "$ONLY" = wallet ]; then
+  binary quant-wallet
+  image quant-wallet "$DEBIAN" "$WORK/debian.tar,$WORK/user.tar,$WORK/quant-wallet.tar" \
+    --user 999:999 --entrypoint /usr/local/bin/quant-wallet --exposed-ports 8081/tcp
+  exit
+fi
+
+binary quant
+binary quant-api
 image quant-rs "$DEBIAN" "$WORK/debian.tar,$WORK/user.tar,$WORK/quant.tar" \
   --user quant --entrypoint /usr/local/bin/quant --cmd=--help
 image quant-api "$DEBIAN" "$WORK/debian.tar,$WORK/quant-api.tar" \

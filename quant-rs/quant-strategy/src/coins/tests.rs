@@ -24,6 +24,57 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-9
 }
 
+fn costs(long: f64) -> Costs {
+    Costs {
+        trade: COIN_COST,
+        long,
+    }
+}
+
+#[test]
+fn the_wallet_never_looks_ahead_borrows_or_bets_on_a_fall() {
+    let known = from(FIRST_DAY, 2, 700, wave);
+    let other = from(FIRST_DAY, 2, 700, |coin, day| {
+        wave(coin, day) * if day > 600 { 0.1 } else { 1.0 }
+    });
+    let (a, b) = (wallet_targets(&known.closes), wallet_targets(&other.closes));
+    for coin in 0..2 {
+        assert_eq!(a[coin][..=600], b[coin][..=600]);
+        assert!(a[coin].iter().all(|share| *share >= 0.0));
+    }
+    assert!((0..700).all(|day| a[0][day] + a[1][day] <= 1.0 + 1e-12));
+
+    // Calm coins that only rise: every rule wants more than there is.
+    let calm = from(FIRST_DAY, 2, 700, |_, day| {
+        100.0 * 1.001f64.powi(day as i32) * if day.is_multiple_of(2) { 1.0 } else { 1.0001 }
+    });
+    let shares = wallet_targets(&calm.closes);
+    assert!(near(shares[0][699], 0.5) && near(shares[1][699], 0.5));
+}
+
+#[test]
+fn the_wallet_is_twice_the_mean_of_the_rules_that_only_buy() {
+    let history = from(FIRST_DAY, 2, 700, wave);
+    let of = |key: &str| {
+        let rules = coin_rules();
+        let rule = rules.iter().find(|rule| rule.key == key).unwrap();
+        targets(rule, &history.closes)
+    };
+    let (a, b, c) = (of("breakout"), of("momentum"), of("slow"));
+    let wallet = wallet_targets(&history.closes);
+    let sum = |day: usize| {
+        (0..2)
+            .map(|coin| 2.0 * (a[coin][day] + b[coin][day] + c[coin][day]) / 3.0)
+            .collect::<Vec<_>>()
+    };
+    for (day, (btc, eth)) in wallet[0].iter().zip(&wallet[1]).enumerate() {
+        let wanted = sum(day);
+        let all = wanted.iter().sum::<f64>().max(1.0);
+        assert!(near(*btc, wanted[0] / all) && near(*eth, wanted[1] / all));
+    }
+    assert!(replay_wallet(&history).unwrap().invested > 0.0);
+}
+
 #[test]
 fn no_rule_looks_ahead() {
     let known = from(FIRST_DAY, 2, 700, wave);
@@ -137,7 +188,7 @@ fn a_replay_pays_for_trades_and_for_holding() {
             }
         }
     };
-    let long = follow(first, &flat, 0.365, 0.0, always(0.5)).unwrap();
+    let long = follow(first, &flat, costs(0.365), 0.0, always(0.5)).unwrap();
     // Half of the account traded once, and then 0.1% of that half for each of 39 days.
     let bought = 1.0 - 0.5 * COIN_COST;
     assert!(near(long.values[0], bought));
@@ -156,7 +207,7 @@ fn a_replay_pays_for_trades_and_for_holding() {
             100.0
         }
     });
-    let short = follow(first, &falls, 0.365, 0.0, always(-0.5)).unwrap();
+    let short = follow(first, &falls, costs(0.365), 0.0, always(-0.5)).unwrap();
     assert!(near(short.values[1], bought * 1.05));
 }
 
@@ -171,7 +222,7 @@ fn a_part_of_new_gains_is_saved_once_a_month_and_stays_saved() {
     };
     let history = from(FIRST_DAY, 1, WARMUP + 80, price);
     assert_eq!(history.replayed()[0].to_string(), "2017-05-24");
-    let book = follow(FIRST_DAY, &history, 0.0, 0.25, |_, held| {
+    let book = follow(FIRST_DAY, &history, costs(0.0), 0.25, |_, held| {
         vec![if held[0] == 0.0 {
             1.0
         } else {

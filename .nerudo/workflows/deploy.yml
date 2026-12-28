@@ -70,6 +70,50 @@ jobs:
             crane tag "$image:sha-${GITHUB_SHA:0:7}" latest
           done
 
+  # The program that holds the wallet's private key. It has a machine of its own, so no code from
+  # npm runs near it. The cluster takes it by its digest, and only when a person says so.
+  wallet:
+    runs-on: nerudo-deploy-v1
+    timeout-minutes: 30
+    steps:
+      - name: Check out main
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          header="Authorization: Basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$header"
+          git init -q .
+          # Not --depth=1: main may already be past the commit this job publishes.
+          git fetch -q --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "+$GITHUB_REF:refs/remotes/origin/job"
+          git checkout -q --detach "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git log -1 --format='%H %s'
+
+      # As above, this step ends whatever the build left running.
+      - name: Build the image
+        run: |
+          (cd quant-rs && cargo build --release --locked --bin quant-wallet)
+          .nerudo/ci/build-images.sh "$CARGO_TARGET_DIR/release" /workspace/.cache/oci wallet
+          kill -9 -1 || true
+          for file in "${GITHUB_ENV:-}" "${GITHUB_PATH:-}"; do
+            [ -z "$file" ] || { rm -rf "$file"; : > "$file"; }
+          done
+
+      - name: Push the image
+        env:
+          REGISTRY: registry.tail16ecc2.ts.net
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          DOCKER_CONFIG=$(mktemp -d)
+          export DOCKER_CONFIG
+          printf '%s' "$REGISTRY_PASSWORD" | crane auth login "$REGISTRY" -u quant-push --password-stdin
+          for dir in /workspace/.cache/oci/*/; do
+            image="$REGISTRY/kcirtapfromspace/quant-platform/$(basename "$dir")"
+            crane push "$dir" "$image:sha-${GITHUB_SHA:0:7}"
+            crane tag "$image:sha-${GITHUB_SHA:0:7}" main
+            crane tag "$image:sha-${GITHUB_SHA:0:7}" latest
+          done
+
   # GitHub only receives copies: this sends it main after each landing. It has a machine of
   # its own, so no build code runs near the key and a failed build does not hold it back.
   # Never forced: if GitHub's main ever holds something else, this fails and changes nothing.

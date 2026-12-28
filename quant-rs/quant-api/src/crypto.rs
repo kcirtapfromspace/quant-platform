@@ -25,6 +25,7 @@ use tracing::{info, warn};
 use crate::{
     error::ApiError,
     gmx::{market, Candle, Fill, Gmx, Held, Market, Price, Prices, Rates, Rules, Wallet, MARKETS},
+    trader::{Trader, TraderView},
     wallet::{WalletView, Watcher},
     ws::WsEvent,
     AppState,
@@ -126,6 +127,8 @@ pub struct CryptoView {
     pub trades: Vec<Trade>,
     /// A real wallet to look at, if the server has the address of one.
     pub wallet: Option<WalletView>,
+    /// The program that trades this wallet, if there is one.
+    pub trader: Option<TraderView>,
     /// Strategies that trade on their own, each with its own play money.
     pub strategies: Vec<StrategyView>,
     pub loss_limit: Option<f64>,
@@ -622,6 +625,7 @@ pub struct Desk {
     book: Mutex<Book>,
     view: RwLock<CryptoView>,
     wallet: Option<Watcher>,
+    trader: Option<Trader>,
     runners: Vec<Runner>,
     results: strategies::Remembered,
 }
@@ -631,7 +635,13 @@ pub struct Desk {
 pub struct Crypto(OnceLock<Desk>);
 
 /// Opens the account and keeps it up to date in the background.
-pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) -> Result<()> {
+pub fn start(
+    state: Arc<AppState>,
+    gmx: Gmx,
+    path: &Path,
+    settings: Settings,
+    trader: Option<Trader>,
+) -> Result<()> {
     let runners = match &settings.strategies {
         Some(strategies) => strategies::open(path, strategies, settings.max_leverage)?,
         None => Vec::new(),
@@ -642,6 +652,7 @@ pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) ->
         results: Default::default(),
         feed: RwLock::default(),
         wallet: settings.wallet.clone().map(Watcher::new),
+        trader,
         book: Mutex::new(Book::open(path, settings.start)?),
         view: RwLock::new(CryptoView {
             active: true,
@@ -662,6 +673,14 @@ pub fn start(state: Arc<AppState>, gmx: Gmx, path: &Path, settings: Settings) ->
         if let Some(desk) = watched.crypto.0.get() {
             if let Some(wallet) = &desk.wallet {
                 wallet.watch(&desk.gmx).await;
+            }
+        }
+    });
+    let listening = state.clone();
+    tokio::spawn(async move {
+        if let Some(desk) = listening.crypto.0.get() {
+            if let Some(trader) = &desk.trader {
+                trader.listen().await;
             }
         }
     });
@@ -728,10 +747,16 @@ impl Desk {
         let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
         CryptoView {
             wallet: self.wallet.as_ref().map(Watcher::view),
+            trader: self.trader.as_ref().map(Trader::view),
             strategies: self.runners.iter().map(Runner::view).collect(),
             loss_limit: self.settings.strategies.as_ref().map(|s| s.loss_limit),
             ..view.clone()
         }
+    }
+
+    pub fn trader(&self) -> Result<&Trader, ApiError> {
+        let missing = || ApiError::NotFound("Nothing trades the wallet here".into());
+        self.trader.as_ref().ok_or_else(missing)
     }
 
     pub fn event(&self) -> WsEvent {
@@ -1220,6 +1245,7 @@ mod tests {
                 strategies: None,
             },
             wallet: None,
+            trader: None,
             runners: Vec::new(),
             results: Default::default(),
             feed: RwLock::default(),

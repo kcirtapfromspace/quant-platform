@@ -22,7 +22,9 @@ use quant_api::{
     build_router,
     crypto::{self, Settings, StrategySettings},
     gmx::Gmx,
-    live, AppState,
+    live,
+    trader::Trader,
+    AppState,
 };
 use serde_json::{json, Value};
 use tiny_keccak::{Hasher, Keccak};
@@ -274,7 +276,7 @@ fn new_state_with_strategies(folder: &tempfile::TempDir, address: &str) -> Arc<A
         loss_limit: 0.25,
         history: Some(address.into()),
     };
-    start(folder, address, None, Some(strategies))
+    start(folder, address, None, Some(strategies), None)
 }
 
 fn new_state_with(
@@ -282,7 +284,7 @@ fn new_state_with(
     address: &str,
     wallet: Option<&str>,
 ) -> Arc<AppState> {
-    start(folder, address, wallet, None)
+    start(folder, address, wallet, None, None)
 }
 
 fn start(
@@ -290,6 +292,7 @@ fn start(
     address: &str,
     wallet: Option<&str>,
     strategies: Option<StrategySettings>,
+    trader: Option<Trader>,
 ) -> Arc<AppState> {
     let state = AppState::new_with_key(":memory:", None, "", "", Some("secret".into()));
     let gmx = Gmx::new(Some(address.into()), Some(format!("{address}/chain"))).unwrap();
@@ -304,9 +307,39 @@ fn start(
         gmx,
         &folder.path().join("crypto.db"),
         settings,
+        trader,
     )
     .unwrap();
     state
+}
+
+/// A pretend trader of the wallet that notes what it is told.
+async fn pretend_trader() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hear = told.clone();
+    let app = Router::new().fallback(move |request: Request<Body>| {
+        let hear = hear.clone();
+        async move {
+            let token = request.headers().get("x-wallet-token");
+            if token.is_none_or(|token| token != "a token") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let path = request.uri().path().to_owned();
+            let mut told = hear.lock().unwrap();
+            if path != "/status" {
+                told.push(format!("{} {path}", request.method()));
+            }
+            // It still sells right after it was told to.
+            if path == "/resume" && told.len() == 2 {
+                return StatusCode::CONFLICT.into_response();
+            }
+            Json(json!({ "live": true, "value": 56.0, "told": told.len() })).into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, told)
 }
 
 async fn started() -> Fixture {
@@ -645,6 +678,47 @@ async fn shows_a_wallet_without_touching_the_paper_account() {
     near(&position["value"], 200.0);
     near(&view["wallet"]["value"], 1_209.0);
     assert!(view["positions"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn passes_two_wishes_on_to_the_trader_of_the_wallet_and_no_others() {
+    let fixture = started().await;
+    let (status, answer) = fixture.send("POST", "/wallet/cash", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+
+    let (address, told) = pretend_trader().await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let trader = Trader::new(address, "a token".into()).unwrap();
+    let state = start(&folder, &fixture.address, None, None, Some(trader));
+    let fixture = Fixture {
+        folder,
+        gmx: fixture.gmx.clone(),
+        address: fixture.address.clone(),
+        state,
+    };
+    let view = fixture
+        .until(|view| view["trader"]["report"].is_object())
+        .await;
+    assert_eq!(view["trader"]["silence"], Value::Null);
+    near(&view["trader"]["report"]["value"], 56.0);
+
+    let send = |wish: &str| {
+        let (path, fixture) = (format!("/wallet/{wish}"), &fixture);
+        let body = json!({ "amount": 1, "to": "0xabc" });
+        async move { fixture.send("POST", &path, body).await }
+    };
+    let (status, view) = send("cash").await;
+    assert_eq!(
+        (status, &view["trader"]["report"]["told"]),
+        (StatusCode::OK, &json!(1))
+    );
+    let (status, answer) = send("resume").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer["error"].as_str().unwrap().contains("still sells"));
+    assert_eq!(send("resume").await.0, StatusCode::OK);
+    assert_eq!(send("transfer").await.0, StatusCode::NOT_FOUND);
+    let wishes = ["POST /cash", "POST /resume", "POST /resume"];
+    assert_eq!(*told.lock().unwrap(), wishes);
 }
 
 #[tokio::test]

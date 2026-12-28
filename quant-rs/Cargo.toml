@@ -12,6 +12,7 @@ members = [
     "quant-bayes",
     "quant-api",
     "quant-strategy",
+    "quant-wallet",
 ]
 
 [profile.release]

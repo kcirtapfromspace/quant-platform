@@ -12,6 +12,7 @@ import { Gain } from '../components/Gain';
 import PriceChart from '../components/PriceChart';
 import { Running } from '../components/Running';
 import { Section } from '../components/Section';
+import { WalletTrader } from '../components/WalletTrader';
 import { WarningIcon } from '../components/WarningIcon';
 import {
   closePosition,
@@ -24,6 +25,7 @@ import {
   type CryptoPosition,
   type CryptoTrade,
   type Side,
+  type Trader,
   type Wallet,
   type Wish,
 } from '../lib/crypto';
@@ -75,6 +77,9 @@ export default function CryptoPage() {
         </article>
         <TradeForm key={coin.symbol} coin={coin} crypto={crypto} cash={account.cash} />
       </div>
+      {crypto.wallet && crypto.trader && (
+        <RealWallet wallet={crypto.wallet} trader={crypto.trader} />
+      )}
       {crypto.strategies.length > 0 && (
         <section>
           <h2>Strategies that trade on their own</h2>
@@ -101,7 +106,7 @@ export default function CryptoPage() {
           />
         </section>
       )}
-      {crypto.wallet && <RealWallet wallet={crypto.wallet} />}
+      {crypto.wallet && !crypto.trader && <RealWallet wallet={crypto.wallet} />}
     </>
   );
 }
@@ -449,14 +454,16 @@ function CloseButton({ position }: { position: CryptoPosition }) {
 
 const shortAddress = (address: string) => `${address.slice(0, 6)}…${address.slice(-4)}`;
 
-function RealWallet({ wallet }: { wallet: Wallet }) {
+function RealWallet({ wallet, trader }: { wallet: Wallet; trader?: Trader }) {
   const { address, updated_at, problem, holdings, positions } = wallet;
   return (
     <section>
-      <h2>Your wallet on Arbitrum, view only</h2>
+      <h2>{trader ? 'Your wallet on Arbitrum' : 'Your wallet on Arbitrum, view only'}</h2>
       <p className="muted">
-        Real money at <span title={address}>{shortAddress(address)}</span>. Only its public address
-        is known here, so nothing here can trade with it or move it.
+        Real money at <span title={address}>{shortAddress(address)}</span>.{' '}
+        {trader
+          ? 'Its key is with a separate program that can only swap coins and dollars within the wallet.'
+          : 'Only its public address is known here, so nothing here can trade with it or move it.'}
       </p>
       {problem && (
         <p className="warning">
@@ -484,7 +491,7 @@ function RealWallet({ wallet }: { wallet: Wallet }) {
             ))}
           </dl>
           {positions.length === 0 ? (
-            <p>No open positions on GMX.</p>
+            !trader && <p>No open positions on GMX.</p>
           ) : (
             <DataTable
               caption="Positions of the wallet on GMX"
@@ -498,6 +505,7 @@ function RealWallet({ wallet }: { wallet: Wallet }) {
       ) : (
         !problem && <p className="muted">Asking Arbitrum…</p>
       )}
+      {trader && <WalletTrader trader={trader} />}
     </section>
   );
 }

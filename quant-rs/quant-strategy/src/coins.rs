@@ -19,6 +19,9 @@ pub const COINS: [&str; 2] = ["BTC", "ETH"];
 /// The first day on which both coins have a price.
 pub const FIRST_DAY: NaiveDate = NaiveDate::from_ymd_opt(2016, 5, 18).expect("a valid day");
 
+/// When all of these rules were written.
+const RULES_SINCE: NaiveDate = NaiveDate::from_ymd_opt(2026, 12, 27).expect("a valid day");
+
 /// Fee, spread and effect on the market of a trade, as a fraction of its value.
 pub const COIN_COST: f64 = 0.001;
 /// What a position on a rising price costs in a year: about what GMX took in 2026. Bets on falling
@@ -54,7 +57,7 @@ pub struct CoinRule {
 }
 
 pub fn coin_rules() -> Vec<CoinRule> {
-    let since = NaiveDate::from_ymd_opt(2026, 12, 27).expect("a valid day");
+    let since = RULES_SINCE;
     vec![
         CoinRule {
             key: "breakout",
@@ -173,6 +176,52 @@ pub fn worth_a_trade(target: f64, held: f64) -> bool {
     off > BAND * target.abs() && off > 1e-9
 }
 
+// ── The real wallet ───────────────────────────────────────────────────────────
+
+/// How large the wallet's positions are, next to those of the rules. More than this did not earn
+/// more in the years since 2021, and fell further.
+const WALLET_SIZE: f64 = 2.0;
+/// The wallet buys plain coins: a fee of 0.05%, the distance to the market's price, and the network
+/// fee of a small trade. Holding coins costs nothing.
+pub const WALLET_COST: f64 = 0.0015;
+
+/// The share of the wallet for each coin, at each close: the mean of the rules that never bet on a
+/// falling price, at twice their size. Never more than all of the money, so never with a loan.
+pub fn wallet_targets(closes: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let rules: Vec<_> = (coin_rules().iter())
+        .filter(|rule| rule.key != "slow-short")
+        .map(|rule| targets(rule, closes))
+        .collect();
+    let mut mix: Vec<Vec<f64>> = (0..closes.len())
+        .map(|coin| {
+            let mean =
+                |day| rules.iter().map(|rule| rule[coin][day]).sum::<f64>() / rules.len() as f64;
+            (0..closes[coin].len())
+                .map(|day| WALLET_SIZE * mean(day))
+                .collect()
+        })
+        .collect();
+    for day in 0..closes.first().map_or(0, Vec::len) {
+        let all: f64 = mix.iter().map(|coin| coin[day]).sum();
+        for coin in &mut mix {
+            coin[day] /= all.max(1.0);
+        }
+    }
+    mix
+}
+
+/// Follows the wallet's mix through all days.
+pub fn replay_wallet(history: &Closes) -> anyhow::Result<CoinBook> {
+    let targets = wallet_targets(&history.closes);
+    let costs = Costs {
+        trade: WALLET_COST,
+        long: 0.0,
+    };
+    follow(RULES_SINCE, history, costs, 0.0, |day, held| {
+        towards(&targets, day, held)
+    })
+}
+
 /// What a rule would have done with one dollar.
 #[derive(Debug, Serialize)]
 pub struct CoinBook {
@@ -209,25 +258,38 @@ impl Closes {
 /// Follows a rule through all days. It trades at the close that it decides with.
 pub fn replay_coins(rule: &CoinRule, history: &Closes) -> anyhow::Result<CoinBook> {
     let targets = targets(rule, &history.closes);
-    follow(rule.since, history, LONG_COST, SAVED, |day, held| {
-        let wanted = targets.iter().map(|targets| targets[day]);
-        (wanted.zip(held))
-            .map(|(target, held)| {
-                if worth_a_trade(target, *held) {
-                    target
-                } else {
-                    *held
-                }
-            })
-            .collect()
+    let costs = Costs {
+        trade: COIN_COST,
+        long: LONG_COST,
+    };
+    follow(rule.since, history, costs, SAVED, |day, held| {
+        towards(&targets, day, held)
     })
+}
+
+/// The targets of a day, except where the way there is too short to pay for a trade.
+fn towards(targets: &[Vec<f64>], day: usize, held: &[f64]) -> Vec<f64> {
+    let wanted = targets.iter().map(|targets| targets[day]);
+    (wanted.zip(held))
+        .map(|(target, held)| {
+            if worth_a_trade(target, *held) {
+                target
+            } else {
+                *held
+            }
+        })
+        .collect()
 }
 
 /// Half of the money in each coin, evened out on the first of each month, without leverage and with
 /// nothing saved. What the rules are compared with.
 pub fn hold_coins(since: NaiveDate, history: &Closes) -> anyhow::Result<CoinBook> {
     let part = 1.0 / history.closes.len() as f64;
-    follow(since, history, 0.0, 0.0, |day, held| {
+    let costs = Costs {
+        trade: COIN_COST,
+        long: 0.0,
+    };
+    follow(since, history, costs, 0.0, |day, held| {
         if day == WARMUP || history.days[day].day() == 1 {
             vec![part; held.len()]
         } else {
@@ -236,10 +298,17 @@ pub fn hold_coins(since: NaiveDate, history: &Closes) -> anyhow::Result<CoinBook
     })
 }
 
+struct Costs {
+    /// Of a trade, as a fraction of its value.
+    trade: f64,
+    /// Of a position on a rising price in a year.
+    long: f64,
+}
+
 fn follow(
     since: NaiveDate,
     history: &Closes,
-    long_cost: f64,
+    costs: Costs,
     save: f64,
     decide: impl Fn(usize, &[f64]) -> Vec<f64>,
 ) -> anyhow::Result<CoinBook> {
@@ -258,7 +327,7 @@ fn follow(
             .map(|closes| closes[day] / closes[day - 1] - 1.0)
             .collect();
         let gain: f64 = (held.iter().zip(&rises))
-            .map(|(share, rise)| share * rise - share.max(0.0) * long_cost / YEAR)
+            .map(|(share, rise)| share * rise - share.max(0.0) * costs.long / YEAR)
             .sum();
         works *= 1.0 + gain;
         ensure!(works > 0.0, "the strategy lost everything");
@@ -284,7 +353,7 @@ fn follow(
             .filter(|(to, from)| to != from)
             .count() as f64;
         traded += moved;
-        works *= 1.0 - moved * COIN_COST;
+        works *= 1.0 - moved * costs.trade;
         invested += next.iter().map(|share| share.abs()).sum::<f64>();
         held = next;
         values.push(works + saved);

@@ -64,6 +64,21 @@ pub async fn everything_to_cash(State(state): State<Arc<AppState>>) -> ApiResult
     Ok(Json(view?))
 }
 
+/// Sells every coin of the real wallet. It stays in dollars until [`resume_wallet`].
+pub async fn wallet_to_cash(State(state): State<Arc<AppState>>) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    desk.trader()?.to_cash().await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
+pub async fn resume_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    desk.trader()?.resume().await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
 pub async fn stop_strategy(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
