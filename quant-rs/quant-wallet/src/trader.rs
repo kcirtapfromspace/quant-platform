@@ -5,7 +5,7 @@
 
 use std::{
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{ensure, Context, Result};
@@ -67,6 +67,8 @@ const DAY: i64 = 24 * 3_600_000;
 const LOSS_SEEN: u32 = 3;
 /// The pause between these looks, instead of [`LATER`].
 const LOOK_AGAIN: Duration = Duration::from_secs(10);
+/// Two looks at the prices are only two if they are this far apart.
+const APART: Duration = Duration::from_secs(5);
 const SHOWN_ORDERS: usize = 50;
 
 #[derive(Clone, Copy, Debug)]
@@ -180,6 +182,30 @@ impl Seen {
     }
 }
 
+/// The price of each coin, in dollars.
+type AllPrices = [f64; COINS.len()];
+
+/// What it has to remember from one look to the next, to believe no single price.
+#[derive(Default)]
+struct Doubt {
+    /// Looks in a row that saw too large a loss.
+    losses: u32,
+    last: Option<(Instant, AllPrices)>,
+}
+
+impl Doubt {
+    /// The prices of the look before this one. Without them, this one proves nothing.
+    fn before(&mut self, prices: AllPrices) -> Option<AllPrices> {
+        match self.last {
+            Some((at, _)) if at.elapsed() < APART => None,
+            last => {
+                self.last = Some((Instant::now(), prices));
+                last.map(|(_, before)| before)
+            }
+        }
+    }
+}
+
 /// The next transaction, and why.
 struct Step {
     why: String,
@@ -286,9 +312,9 @@ impl Trader {
     // ── The loop ──────────────────────────────────────────────────────────────
 
     pub async fn run(&self) {
-        let mut losses = 0;
+        let mut doubt = Doubt::default();
         loop {
-            let step = self.step(&mut losses).await;
+            let step = self.step(&mut doubt).await;
             let shown = self.show_book();
             let pause = match step.and_then(|pause| shown.map(|()| pause)) {
                 Ok(pause) => {
@@ -304,13 +330,16 @@ impl Trader {
                     LATER
                 }
             };
-            let doubt = (1..LOSS_SEEN).contains(&losses);
-            let pause = if doubt { pause.min(LOOK_AGAIN) } else { pause };
+            let pause = if (1..LOSS_SEEN).contains(&doubt.losses) {
+                pause.min(LOOK_AGAIN)
+            } else {
+                pause
+            };
             let _ = timeout(pause, self.hurry.notified()).await;
         }
     }
 
-    async fn step(&self, losses: &mut u32) -> Result<Duration> {
+    async fn step(&self, doubt: &mut Doubt) -> Result<Duration> {
         let waiting = self.book().waiting()?;
         if let Some(sent) = waiting {
             self.settle(&sent).await?;
@@ -323,7 +352,8 @@ impl Trader {
             return Ok(SOON);
         }
         let seen = self.look(block).await?;
-        self.account_for(&seen, losses)?;
+        let before = doubt.before(seen.prices);
+        self.account_for(&seen, before, &mut doubt.losses)?;
 
         let stopped = self.book().stopped()?.is_some();
         let ways = if stopped {
@@ -405,8 +435,8 @@ impl Trader {
         Ok(Seen { has, prices })
     }
 
-    /// Follows the value, and stops when too much is lost.
-    fn account_for(&self, seen: &Seen, losses: &mut u32) -> Result<()> {
+    /// Follows the value, and stops when too much is lost. `before` are the prices of the last look.
+    fn account_for(&self, seen: &Seen, before: Option<AllPrices>, losses: &mut u32) -> Result<()> {
         let (mut book, value) = (self.book(), seen.value());
         let mut start: f64 = book.fact("start")?.unwrap_or(value);
         let mut highest: f64 = book.fact("highest")?.unwrap_or(value);
@@ -428,7 +458,11 @@ impl Trader {
                 highest * value / before
             };
         }
-        highest = highest.max(value);
+        // A single wrong price must not become the highest value, or any later one would be a loss.
+        if let Some(before) = before {
+            let prices = std::array::from_fn(|coin| before[coin].min(seen.prices[coin]));
+            highest = highest.max(Seen { prices, ..*seen }.value());
+        }
         book.note_together(&[
             ("balances", seen.has.write()),
             ("start", start.to_string()),
@@ -447,6 +481,7 @@ impl Trader {
             done: true,
         });
         let held = held.collect();
+        let highest = highest.max(value);
         self.change_view(|view| {
             (view.start, view.value, view.highest) = (start, value, highest);
             view.drawdown = 1.0 - value / highest.max(f64::MIN_POSITIVE);
@@ -879,7 +914,7 @@ mod tests {
     }
 
     fn look(trader: &Trader, seen: Seen, losses: &mut u32) -> Option<StopReason> {
-        trader.account_for(&seen, losses).unwrap();
+        trader.account_for(&seen, None, losses).unwrap();
         trader.book().stopped().unwrap().map(|stop| stop.by)
     }
 
@@ -893,6 +928,30 @@ mod tests {
         assert_eq!([1_600.0, 1_040.0, 1_040.0].map(&mut at), [None; 3]);
         assert_eq!(at(1_040.0), Some(StopReason::Loss));
         assert!((trader.view().drawdown - 0.28).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_wrong_high_price_does_not_make_the_right_one_a_loss() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let (trader, mut losses, mut doubt) = (trader(&folder), 0, Doubt::default());
+        let mut look = |price: f64| {
+            let seen = seen(price, 10_000_000);
+            if let Some((at, _)) = &mut doubt.last {
+                *at = at.checked_sub(APART).unwrap();
+            }
+            let before = doubt.before(seen.prices);
+            trader.account_for(&seen, before, &mut losses).unwrap();
+            let highest: f64 = trader.book().fact("highest").unwrap().unwrap();
+            assert_eq!(trader.book().stopped().unwrap(), None);
+            highest.round()
+        };
+        let prices = [1_600.0, 9_600.0, 1_600.0, 1_600.0, 1_600.0, 1_600.0];
+        assert_eq!(prices.map(&mut look), [50.0; 6]);
+        // What was seen twice is true.
+        assert_eq!(
+            [2_000.0, 1_800.0, 1_600.0].map(&mut look),
+            [50.0, 55.0, 55.0]
+        );
     }
 
     #[test]
