@@ -2,13 +2,19 @@
 
 The Rust API and wallet use `quant-crypto-egress` for public crypto requests.
 The only proxy is `http://crypto-egress.quant-egress.svc.cluster.local:3128`.
-It accepts HTTP/1.1 CONNECT for three exact TLS destinations.
+It accepts HTTP/1.1 CONNECT for five exact TLS destinations.
 
 | Destination | Used for |
 | --- | --- |
 | `arbitrum-api.gmxinfra.io:443` | GMX market data and funding |
 | `arb1.arbitrum.io:443` | Arbitrum reads and, only in a separately authorized wallet process, submission |
 | `api.exchange.coinbase.com:443` | Quotes and historical candles |
+| `ethereum-rpc.publicnode.com:443` | Balances of the connected wallets on Ethereum, read only |
+| `base-rpc.publicnode.com:443` | Balances of the connected wallets on Base, read only |
+
+PublicNode is a public service without an account. It sees the addresses of the wallets that are
+connected on the dashboard, and the gateway's exit address. `quant-api` asks it only when
+`CRYPTO_NETWORKS` names the network.
 
 The gateway sees CONNECT authorities and encrypted byte streams. Clients verify
 the destination certificates. Crypto clients ignore the machine's proxy settings,

@@ -16,9 +16,11 @@ import (
 // Only CONNECT to these exact TLS authorities. Neither credentials nor
 // requests inside TLS are visible to the gateway.
 var destinations = map[string]string{
-	"arb1.arbitrum.io:443":          "arbitrum",
-	"api.exchange.coinbase.com:443": "coinbase",
-	"arbitrum-api.gmxinfra.io:443":  "gmx",
+	"arb1.arbitrum.io:443":            "arbitrum",
+	"api.exchange.coinbase.com:443":   "coinbase",
+	"arbitrum-api.gmxinfra.io:443":    "gmx",
+	"ethereum-rpc.publicnode.com:443": "ethereum",
+	"base-rpc.publicnode.com:443":     "base",
 }
 
 const freshness = 90 * time.Second
@@ -86,6 +88,7 @@ type proxy struct {
 	check                   func(context.Context, exit) bool
 	opened, denied, failed  atomic.Uint64
 	arbitrum, coinbase, gmx atomic.Uint64
+	ethereum, base          atomic.Uint64
 }
 
 func (p *proxy) health(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +128,7 @@ func (p *proxy) metrics(w http.ResponseWriter) {
 		n     uint64
 	}{
 		{"arbitrum", p.arbitrum.Load()}, {"coinbase", p.coinbase.Load()}, {"gmx", p.gmx.Load()},
+		{"ethereum", p.ethereum.Load()}, {"base", p.base.Load()},
 	} {
 		fmt.Fprintf(w, "quant_crypto_egress_tunnels_total{venue=%q} %d\n", item.venue, item.n)
 	}
@@ -194,6 +198,10 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.coinbase.Add(1)
 	case "gmx":
 		p.gmx.Add(1)
+	case "ethereum":
+		p.ethereum.Add(1)
+	case "base":
+		p.base.Add(1)
 	}
 	done := make(chan struct{}, 2)
 	go func() { io.Copy(toVenue, rw.Reader); done <- struct{}{} }()

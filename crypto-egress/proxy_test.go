@@ -115,7 +115,7 @@ func TestOnlyExactConnectTargets(t *testing.T) {
 	p.lease.grant(zurich)
 	defer p.lease.revoke("done")
 	p.check = func(context.Context, exit) bool { t.Fatal("invalid request reached network"); return false }
-	for _, target := range []string{"arb1.arbitrum.io", "arb1.arbitrum.io:80", "arb1.arbitrum.io:0443", "arb1.arbitrum.io.:443", "arb1.arbitrum.io.other:443", "127.0.0.1:443", "169.254.169.254:443", "[::1]:443", "am.i.mullvad.net:443", "wallet-trader.quant-wallet:8081", "evil@arb1.arbitrum.io:443"} {
+	for _, target := range []string{"arb1.arbitrum.io", "arb1.arbitrum.io:80", "arb1.arbitrum.io:0443", "arb1.arbitrum.io.:443", "arb1.arbitrum.io.other:443", "127.0.0.1:443", "169.254.169.254:443", "[::1]:443", "am.i.mullvad.net:443", "publicnode.com:443", "ethereum-sepolia-rpc.publicnode.com:443", "base-rpc.publicnode.com:8545", "wallet-trader.quant-wallet:8081", "evil@arb1.arbitrum.io:443"} {
 		req := &http.Request{Method: "CONNECT", ProtoMajor: 1, Host: target, RequestURI: target}
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, req)
