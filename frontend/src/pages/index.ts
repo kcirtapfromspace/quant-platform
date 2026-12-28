@@ -1,7 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query';
 import { accountQuery } from '../lib/account';
-import { coinHistoryQuery, coinResultsQuery, cryptoQuery } from '../lib/crypto';
-import { dydxHoursQuery, dydxQuery } from '../lib/dydx';
+import { DYDX, PLAY, usualAccount } from '../lib/accounts';
+import { balancesQuery, FIRST_RANGE, stopsQuery } from '../lib/balances';
+import { coinResultsQuery, cryptoQuery, strategyTradesQuery } from '../lib/crypto';
+import { dydxQuery } from '../lib/dydx';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
 import { strategiesQuery } from '../lib/strategies';
@@ -18,21 +20,26 @@ const MARKETS = '/markets';
 const CRYPTO = '/crypto';
 const STRATEGIES = '/strategies';
 export const stockPath = (symbol: string) => `${MARKETS}/${encodeURIComponent(symbol)}`;
-export const coinPath = (symbol: string) => `${CRYPTO}/${encodeURIComponent(symbol)}`;
+/** The one page for crypto, with one account or all of a kind chosen, and with a coin or without. */
+export const cryptoPath = (account: string, symbol?: string) =>
+  [CRYPTO, account, symbol].filter(Boolean).join('/');
+/** Its chart, with what an account has of the coin. */
+export const coinPath = (symbol: string, account = PLAY) => `${cryptoPath(account, symbol)}#chart`;
 export const strategyPath = (key: string) => `${STRATEGIES}/${encodeURIComponent(key)}`;
-/** Below the page for GMX: the one for dYdX. */
-export const DYDX = `${CRYPTO}/dydx`;
-export const dydxPath = (symbol: string) => `${DYDX}/${encodeURIComponent(symbol)}`;
 /** Below the strategies for stocks: those for coins. */
 export const COIN_STRATEGIES = `${STRATEGIES}/crypto`;
 export const coinStrategyPath = (key: string) => `${COIN_STRATEGIES}/${encodeURIComponent(key)}`;
 /** The stock in an address, or an empty text. */
 export const stockAt = (path: string) => partAfter(MARKETS, path);
-/** The coin in an address, or an empty text. */
-export const coinAt = (path: string) => partAfter(CRYPTO, path);
-export const isDydx = (path: string) => path === DYDX || path.startsWith(`${DYDX}/`);
-/** The coin in an address of the page for dYdX, or an empty text. */
-export const dydxCoinAt = (path: string) => partAfter(DYDX, path);
+/** The account and the coin in an address of the page for crypto. */
+export function cryptoPlace(path: string): { account?: string; symbol?: string } {
+  const parts = partAfter(CRYPTO, path).split('/').filter(Boolean);
+  // The names of accounts have small letters, and those of coins large ones.
+  const symbol = parts.find((part) => part === part.toUpperCase());
+  const account = parts.find((part) => part !== symbol);
+  // An address with only a coin is from before the accounts had one, when it was for play money.
+  return { account: account ?? (symbol && PLAY), symbol };
+}
 export const isCoinStrategies = (path: string) =>
   path === COIN_STRATEGIES || path.startsWith(`${COIN_STRATEGIES}/`);
 /** The strategy for coins in an address, or an empty text. */
@@ -79,17 +86,18 @@ export const pages: Page[] = [
     label: 'Crypto',
     code: code(() => import('./Crypto')),
     fetchData: async (client, path) => {
-      if (isDydx(path)) {
-        const { markets } = await client.fetchQuery(dydxQuery);
-        const symbol = dydxCoinAt(path) || markets[0]?.symbol;
-        const known = markets.some((market) => market.symbol === symbol);
-        if (symbol && known) await client.prefetchQuery(dydxHoursQuery(symbol));
-        return;
-      }
-      const crypto = await client.fetchQuery(cryptoQuery);
-      const symbol = coinAt(path) || crypto.coins[0]?.symbol;
-      const known = crypto.coins.some((coin) => coin.symbol === symbol);
-      if (symbol && known) await client.prefetchQuery(coinHistoryQuery(symbol));
+      const { account } = cryptoPlace(path);
+      void client.prefetchQuery(stopsQuery);
+      void client.prefetchQuery(strategyTradesQuery);
+      const balances = (of: string) => client.prefetchQuery(balancesQuery(of, FIRST_RANGE));
+      const dydx = client.prefetchQuery(dydxQuery);
+      const crypto = client.fetchQuery(cryptoQuery);
+      await Promise.all([
+        account ? balances(account) : crypto.then((crypto) => balances(usualAccount(crypto))),
+        crypto,
+        // Every other account can be shown without it.
+        account === DYDX && dydx,
+      ]);
     },
   },
   {
@@ -123,7 +131,7 @@ export const pageAt = (path: string) =>
     ({ href }) =>
       href === path ||
       (href === MARKETS && stockAt(path)) ||
-      (href === CRYPTO && coinAt(path)) ||
+      (href === CRYPTO && partAfter(CRYPTO, path)) ||
       (href === STRATEGIES && strategyAt(path)),
   );
 

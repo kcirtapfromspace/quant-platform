@@ -30,7 +30,10 @@ use tracing::{info, warn};
 
 use crate::{
     balances::{Exposure, Past},
-    crypto::{CryptoAccount, Side},
+    crypto::{
+        guards::{self, MOST_RISK},
+        Aim, AimWish, CryptoAccount, Side,
+    },
     error::ApiError,
     ws::WsEvent,
     AppState,
@@ -66,11 +69,6 @@ const WEEK: i64 = 7 * 24;
 const NORMAL_FROM: usize = 20 * 24;
 const NORMAL_HALF: f64 = 5.0 * 24.0;
 
-/// The most that a position may lose at its stop, as a part of the account.
-const MOST_RISK: f64 = 0.05;
-/// The market's price and the oracle's are often 0.2% apart, so a stop that is closer than this
-/// would be hit by chance.
-const CLOSEST_STOP: f64 = 0.003;
 /// A new position is not opened from a book that is this far from the oracle's price.
 const FARTHEST_BOOK: f64 = 0.02;
 const SMALLEST_PAYMENT: f64 = 10.0;
@@ -105,6 +103,7 @@ pub struct Wish {
     pub risk: f64,
     /// How many times larger than what is put in the position is.
     pub leverage: f64,
+    pub target: Option<AimWish>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -231,6 +230,7 @@ pub struct PositionView {
     /// How much less it is worth there than now.
     pub lost_at_stop: f64,
     pub trailing: bool,
+    pub target: Option<Aim>,
     /// The stop is reached, and the book has too few orders to close the position.
     pub stuck: bool,
     pub liquidation_price: Option<f64>,
@@ -629,6 +629,7 @@ impl Desk {
 
     /// Closes what reached its stop or has too little left, and moves the stops that follow.
     fn mind_positions(&self, account: &mut Account) -> Result<()> {
+        let aims = account.aims()?;
         for mut position in account.positions.clone() {
             let Ok(known) = self.known(&position.symbol) else {
                 continue;
@@ -644,7 +645,13 @@ impl Desk {
                     position.stop.follow(data.oracle);
                 }
                 if position.stop != before {
-                    account.keep(position)?;
+                    account.keep(position.clone())?;
+                }
+                let aim = aims.get(&position.id);
+                let aim = aim.filter(|aim| aim.reached_at.is_none());
+                if aim.is_some_and(|aim| aim.is_reached(position.side, data.oracle)) {
+                    let part = aim.map_or(0.0, |aim| aim.then.part());
+                    self.close_at_target(account, &position, part, &data, &book)?;
                 }
                 continue;
             }
@@ -669,7 +676,42 @@ impl Desk {
         Ok(())
     }
 
-    fn position_view(&self, position: &Position) -> Result<PositionView> {
+    /// Closes the part that the person chose. If the book is too thin for it, this is tried again.
+    fn close_at_target(
+        &self,
+        account: &mut Account,
+        position: &Position,
+        part: f64,
+        data: &MarketData,
+        book: &OrderBook,
+    ) -> Result<()> {
+        if part == 0.0 {
+            return account.note_reached(&position.id, now());
+        }
+        // An order is in whole steps. Half of a single step is all of it.
+        let steps = (position.coins * part / data.step + 1e-9).floor();
+        let part = match steps * data.step / position.coins {
+            part if part > 0.0 => part.min(1.0),
+            _ => 1.0,
+        };
+        let price = book.fill(!is_long(position.side), position.coins * part);
+        let Some(price) = price else {
+            warn!("a position is at its target, and the order book is too thin for it");
+            return Ok(());
+        };
+        let (by, fee) = (ClosedBy::Target, self.fee(data));
+        info!("closed a position at dYdX's prices by {by:?}");
+        if part > 1.0 - 1e-9 {
+            let (trade, payout) = position.close(price, fee, by, now());
+            return account.settle(&trade, payout);
+        }
+        let mut closed = position.part(part);
+        closed.id = format!("{}-{}", position.id, now());
+        let (trade, payout) = closed.close(price, fee, by, now());
+        account.settle_part(position.part(1.0 - part), &trade, payout)
+    }
+
+    fn position_view(&self, position: &Position, target: Option<Aim>) -> Result<PositionView> {
         let Known { data, book, .. } = self.known(&position.symbol)?;
         let exit = book.fill(!is_long(position.side), position.coins);
         let fee = self.fee(&data);
@@ -690,6 +732,7 @@ impl Desk {
             stop: position.stop.price,
             lost_at_stop: (value - at_stop).max(0.0),
             trailing: position.trailing,
+            target,
             stuck: exit.is_none() && position.stop.is_hit(data.oracle),
             liquidation_price: position.liquidation_price(data.maintenance),
             value,
@@ -707,7 +750,9 @@ impl Desk {
 
     /// The positions, and what they are worth together with the cash.
     fn valued(&self, account: &Account) -> Result<(Vec<PositionView>, f64)> {
-        let positions = account.positions.iter().map(|p| self.position_view(p));
+        let aims = account.aims()?;
+        let positions =
+            (account.positions.iter()).map(|p| self.position_view(p, aims.get(&p.id).copied()));
         let positions = positions.collect::<Result<Vec<_>>>()?;
         let value = account.cash + positions.iter().map(|p| p.value).sum::<f64>();
         Ok((positions, value))
@@ -830,29 +875,9 @@ impl Desk {
         }
         let long = is_long(wish.side);
         let best = if long { &book.asks } else { &book.bids }[0].price;
-        let is_behind = |price: f64| {
-            if long {
-                wish.stop < price
-            } else {
-                wish.stop > price
-            }
-        };
-        if !is_behind(data.oracle) || !is_behind(best) {
-            let (side, place) = if long {
-                ("long", "below")
-            } else {
-                ("short", "above")
-            };
-            return Err(refused(format!(
-                "The stop of a {side} has to be {place} the price of {}",
-                dollars(data.oracle)
-            )));
-        }
-        if (wish.stop / data.oracle - 1.0).abs() < CLOSEST_STOP {
-            let closest = CLOSEST_STOP * 100.0;
-            return Err(refused(format!(
-                "A stop closer than {closest}% would be hit by chance"
-            )));
+        guards::check_stop(wish.side, wish.stop, [data.oracle, best])?;
+        if let Some(target) = wish.target {
+            Aim::new(target, wish.side, data.oracle)?;
         }
         if (book.middle() / data.oracle - 1.0).abs() > FARTHEST_BOOK {
             return Err(refused(
@@ -943,7 +968,7 @@ impl Desk {
             )));
         }
         let (_, value) = self.valued(&account).map_err(silent)?;
-        let (position, _) = self.plan(id, &wish, value).await?;
+        let (position, Known { data, .. }) = self.plan(id, &wish, value).await?;
         if position.payment > account.cash {
             return Err(refused(format!(
                 "You would put in {} and have {} in cash. Use more leverage or risk less",
@@ -951,7 +976,8 @@ impl Desk {
                 dollars(account.cash)
             )));
         }
-        account.add(position)?;
+        let aim = (wish.target).map(|target| Aim::new(target, wish.side, data.oracle));
+        account.add(position, aim.transpose()?)?;
         self.show(&mut account)?;
         Ok(self.view())
     }
@@ -959,6 +985,22 @@ impl Desk {
     pub async fn close(&self, id: &str) -> Result<DydxView, ApiError> {
         let mut account = self.account.lock().await;
         self.close_one(&mut account, id).await?;
+        self.show(&mut account)?;
+        Ok(self.view())
+    }
+
+    /// Sets the prices at which a person wants to get out with a gain, or forgets them.
+    pub async fn set_target(&self, id: &str, wish: Option<AimWish>) -> Result<DydxView, ApiError> {
+        let mut account = self.account.lock().await;
+        let position = account.positions.iter().find(|p| p.id == id);
+        let position = position.ok_or_else(|| {
+            ApiError::NotFound("There is no such position. It may be closed already".into())
+        })?;
+        let (side, market) = (position.side, market(&position.symbol));
+        let market = market.context("a position in an unknown market")?;
+        let price = self.fresh(market).await?.data.oracle;
+        let aim = wish.map(|wish| Aim::new(wish, side, price));
+        account.set_aim(id, aim.transpose()?)?;
         self.show(&mut account)?;
         Ok(self.view())
     }

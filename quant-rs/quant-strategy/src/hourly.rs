@@ -125,6 +125,13 @@ fn normal_days(logs: &[f64]) -> Vec<Option<f64>> {
         .collect()
 }
 
+/// How far the price goes on a normal day now, as a fraction. Missing without enough hours.
+pub fn normal_day(hours: &[Hour]) -> Option<f64> {
+    normal_days(&logs(hours.iter().map(|hour| hour.close)))
+        .pop()
+        .flatten()
+}
+
 fn logs(closes: impl Iterator<Item = f64>) -> Vec<f64> {
     closes.map(f64::ln).collect()
 }

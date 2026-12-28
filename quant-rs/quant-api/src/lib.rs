@@ -19,6 +19,8 @@ pub mod dydx;
 pub mod error;
 pub mod gmx;
 pub mod live;
+pub mod networks;
+pub mod node;
 pub mod routes;
 pub mod trader;
 pub mod wallet;
@@ -170,6 +172,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/crypto/balances/{account}",
             get(routes::crypto::get_balances),
         )
+        .route("/crypto/wallets", post(routes::wallets::connect))
+        .route("/crypto/wallets/order", post(routes::wallets::arrange))
+        .route("/crypto/wallets/{id}/name", post(routes::wallets::rename))
+        .route("/crypto/wallets/{id}/remove", post(routes::wallets::remove))
         .route("/crypto/stops", get(routes::crypto::get_stops))
         .route(
             "/crypto/moments/{id}/take",
@@ -186,9 +192,21 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto/preview", post(routes::crypto::preview))
         .route("/crypto/positions", post(routes::crypto::open))
         .route("/crypto/positions/{id}/close", post(routes::crypto::close))
+        .route(
+            "/crypto/positions/{id}/stop",
+            post(routes::crypto::set_stop),
+        )
+        .route(
+            "/crypto/positions/{id}/target",
+            post(routes::crypto::set_target),
+        )
         .route("/crypto/cash", post(routes::crypto::everything_to_cash))
         .route("/crypto/wallet/cash", post(routes::crypto::wallet_to_cash))
         .route("/crypto/wallet/resume", post(routes::crypto::resume_wallet))
+        .route(
+            "/crypto/wallet/positions/{key}",
+            post(routes::crypto::change_wallet_position),
+        )
         .route(
             "/crypto/strategies/{key}/stop",
             post(routes::crypto::stop_strategy),
@@ -201,12 +219,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/crypto/strategies/results",
             get(routes::crypto::get_results),
         )
+        .route(
+            "/crypto/strategies/trades",
+            get(routes::crypto::get_records),
+        )
         .route("/dydx", get(routes::dydx::get_dydx))
         .route("/dydx/days/{symbol}", get(routes::dydx::get_days))
         .route("/dydx/hours/{symbol}", get(routes::dydx::get_hours))
         .route("/dydx/preview", post(routes::dydx::preview))
         .route("/dydx/positions", post(routes::dydx::open))
         .route("/dydx/positions/{id}/close", post(routes::dydx::close))
+        .route(
+            "/dydx/positions/{id}/target",
+            post(routes::dydx::set_target),
+        )
         .route("/dydx/cash", post(routes::dydx::everything_to_cash))
         .route_layer(middleware::from_fn(auth::require_json_for_changes))
         .route_layer(auth_layer.clone());

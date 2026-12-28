@@ -5,6 +5,39 @@ import type { Period } from './strategies';
 
 export type Side = 'long' | 'short';
 
+/** What an account has in the market, and what of it can be lost. All in dollars. */
+export interface Exposure {
+  long: number;
+  short: number;
+  /** How much less it is worth if the price goes to every stop. */
+  at_stops: number;
+  /** In coins and positions without a stop. Nothing says how much of it can be lost. */
+  without_stop: number;
+}
+
+/** What happens when the price reaches a target. */
+export type Then = 'show' | 'half' | 'all';
+
+/** The prices between which a person wants to get out with a gain. */
+export interface AimWish {
+  from: number;
+  to: number;
+  then: Then;
+}
+
+export interface Aim extends AimWish {
+  /** `from` is the edge that the price reaches first. It acts there, and only once. */
+  reached_at: number | null;
+}
+
+/** Where the rule of a strategy gets out at its next decision. */
+export interface WayOut {
+  price: number;
+  /** Whether it gets out below this price, and not above it. */
+  below: boolean;
+  at: number;
+}
+
 export interface Coin {
   symbol: string;
   price: number;
@@ -34,6 +67,16 @@ export interface CryptoPosition {
   gain: number;
   /** Funding and borrowing so far. Negative: it earned. */
   costs: number;
+  /** What its coins cost now. */
+  in_market: number;
+  stop: number | null;
+  lost_at_stop: number | null;
+  /** Whether the stop follows the price. */
+  trailing: boolean;
+  /** Only a person sets one. */
+  target: Aim | null;
+  /** Only for strategies, where it can be worked out exactly. */
+  way_out: WayOut | null;
   opened_at: number;
 }
 
@@ -48,22 +91,27 @@ export interface CryptoTrade {
   gain: number;
   fees: number;
   costs: number;
-  /** Closed by GMX's rules, not by you. */
-  liquidated: boolean;
+  closed_by: 'person' | 'stop' | 'target' | 'rule' | 'gmx';
   opened_at: number;
   closed_at: number;
 }
 
 /** A real wallet. This server knows its public address, and no key. */
 export interface Wallet {
+  /** `wallet` for the one that the trading program uses. */
+  id: string;
+  name: string;
+  /** Where it is in the order that the person chose. */
+  place: number;
   address: string;
   updated_at: number | null;
   /** Why the values are old, if they are. */
   problem: string | null;
   value: number;
-  holdings: { symbol: string; amount: number; value: number }[];
+  holdings: Holding[];
   /** On GMX, without funding, borrowing and the fee of closing. */
   positions: {
+    id: string;
     symbol: string;
     side: Side;
     size: number;
@@ -71,7 +119,33 @@ export interface Wallet {
     price: number;
     value: number;
     gain: number;
+    /** When it was opened, or added to for the last time. */
+    opened_at: number;
+    /** The orders that wait at GMX to close it, or a part of it. */
+    exits: { kind: 'stop' | 'target'; price: number; share: number }[];
   }[];
+  networks: Network[];
+  /** Dollars that GMX keeps for orders that are not carried out yet. */
+  waiting: number;
+  /** Null while nobody knows which coins have a stop. */
+  exposure: Exposure | null;
+}
+
+export interface Holding {
+  symbol: string;
+  /** The key of its network. */
+  network: string;
+  amount: number;
+  price: number;
+  /** Over 24 hours, as a fraction. */
+  day_change: number | null;
+  value: number;
+}
+
+export interface Network {
+  key: string;
+  name: string;
+  state: 'counted' | 'silent' | 'off';
 }
 
 /** What the program that trades the real wallet reports. Shares are of the wallet's value. */
@@ -113,6 +187,85 @@ export interface WalletReport {
   moments?: WalletMoment[];
   /** In dollars: what a moment may lose at its stop, and how much it can buy for. */
   moment_limits?: { risk: number; most: number; least: number };
+  /**
+   * The owner's own positions on GMX in the coins that the program knows. Null until it has looked.
+   * All of this is missing when the program is of a version that cannot change them.
+   */
+  positions?: WalletPosition[] | null;
+  /** How many more there are, in other coins or markets. */
+  other_positions?: number;
+  /** Why it cannot see or change them. */
+  positions_problem?: string | null;
+  /** In dollars: what an order puts aside for GMX's keepers. */
+  order_fee?: number | null;
+  /** Newest first. */
+  changes?: WalletChange[];
+}
+
+/** A position that the owner has opened by hand on GMX. All in dollars. */
+export interface WalletPosition {
+  /** GMX's name for it. */
+  key: string;
+  symbol: string;
+  long: boolean;
+  size: number;
+  /**
+   * When it was opened, or added to for the last time: GMX keeps no other. In milliseconds. The
+   * entry is the mean of all that was added.
+   */
+  entered_at: number;
+  entry: number;
+  price: number;
+  /** After all costs, also those of closing it. */
+  gain: number;
+  costs: number;
+  /** What it pays when all of it is closed now. */
+  brings: number;
+  /** Coins that it stands for, and how much more it pays when the price is a dollar higher. */
+  tokens: number;
+  per_dollar: number;
+  /** GMX closes it here. */
+  liquidation: number | null;
+  orders: WalletOrder[];
+  /** How far the price goes on a normal day, as a fraction, and the stop that follows from it. */
+  normal_day: number | null;
+  sensible_stop: number | null;
+}
+
+/** An order that waits at GMX. */
+export interface WalletOrder {
+  kind: 'stop' | 'take_profit' | 'close';
+  price: number;
+  /** The part of the position that it closes. */
+  share: number;
+  /** GMX tried it, and could not. */
+  frozen: boolean;
+  /** The price that GMX gives it within seconds. */
+  becomes: number | null;
+  /** GMX removes it within seconds. */
+  leaves: boolean;
+}
+
+export type PositionChange =
+  'stop' | 'take_profit' | 'close' | 'remove_stop' | 'remove_take_profit';
+
+/** What the owner wanted of a position on GMX. */
+export interface WalletChange {
+  id: number;
+  position: string;
+  symbol: string;
+  long: boolean;
+  change: PositionChange;
+  /** The price, or the part to close. */
+  amount: number | null;
+  at: number;
+  state: 'asked' | 'placed' | 'done' | 'ended' | 'failed';
+  why: string | null;
+  /** Dollars that GMX paid for it. */
+  paid: number | null;
+  ended_at: number | null;
+  /** GMX does not have its order any more, and it is not known yet what became of it. */
+  gone?: boolean;
 }
 
 /** A breakout that the real wallet was told to buy. */
@@ -149,6 +302,7 @@ export interface Worth {
   cash: number;
   highest: number;
   drawdown: number;
+  exposure: Exposure;
 }
 
 /** A strategy that trades on its own, with its own play money. */
@@ -165,15 +319,7 @@ export interface CoinStrategy {
   saved: number;
   network_fees: number;
   positions: CryptoPosition[];
-  /** Newest first. A sale has a negative size. */
-  orders: {
-    at: number;
-    symbol: string;
-    size: number;
-    price: number;
-    fee: number;
-    network_fee: number;
-  }[];
+  orders: CoinOrder[];
   /** Share of its money that it wants in each coin. Negative: a bet on a falling price. */
   targets: { symbol: string; share: number }[];
   /** The last finished day that it has decided with, or the end of the last hour. */
@@ -183,6 +329,16 @@ export interface CoinStrategy {
   problem: string | null;
   /** Only for the strategy that asks before it opens a position. */
   moments?: Moments;
+}
+
+/** Orders are newest first. A sale has a negative size. */
+export interface CoinOrder {
+  at: number;
+  symbol: string;
+  size: number;
+  price: number;
+  fee: number;
+  network_fee: number;
 }
 
 /** A price left its range, and a person can take part or not. Results are multiples of the risk. */
@@ -241,6 +397,8 @@ export interface Crypto {
   positions: CryptoPosition[];
   trades: CryptoTrade[];
   wallet: Wallet | null;
+  /** Wallets that a person connected, only to look at them. */
+  wallets: Wallet[];
   /** The program that trades this wallet, if there is one. */
   trader: Trader | null;
   strategies: CoinStrategy[];
@@ -276,6 +434,9 @@ export interface Wish {
   side: Side;
   payment: number;
   leverage: number;
+  stop?: number;
+  trailing?: boolean;
+  target?: AimWish;
 }
 
 export interface Preview {
@@ -285,6 +446,8 @@ export interface Preview {
   fee: number;
   cost_per_day: number;
   liquidation_price: number | null;
+  /** With both fees. */
+  loss_at_stop: number | null;
 }
 
 export const cryptoQuery = queryOptions({
@@ -331,6 +494,35 @@ export const openPosition = (id: string, wish: Wish) =>
 export const closePosition = (id: string) =>
   apiPost<Crypto>(`/crypto/positions/${encodeURIComponent(id)}/close`, {});
 
+/** A stop can only move closer to the price. */
+export const setStop = (id: string, stop: number, trailing: boolean) =>
+  apiPost<Crypto>(`/crypto/positions/${encodeURIComponent(id)}/stop`, { stop, trailing });
+
+/** Null removes the target. */
+export const setTarget = (id: string, target: AimWish | null) =>
+  apiPost<Crypto>(`/crypto/positions/${encodeURIComponent(id)}/target`, target);
+
+/** What the strategies have traded, by their key. */
+export const strategyTradesQuery = queryOptions({
+  queryKey: ['crypto-strategy-trades'],
+  queryFn: () =>
+    apiGet<Record<string, { orders: CoinOrder[]; trades: CryptoTrade[] }>>(
+      '/crypto/strategies/trades',
+    ),
+  refetchInterval: 60_000,
+});
+
+/** Adds a wallet to look at. */
+export const connectWallet = (address: string, name: string) =>
+  apiPost<Crypto>('/crypto/wallets', { address, name });
+export const renameWallet = (id: string, name: string) =>
+  apiPost<Crypto>(`/crypto/wallets/${encodeURIComponent(id)}/name`, { name });
+/** `ids` has every wallet. */
+export const arrangeWallets = (ids: string[]) =>
+  apiPost<Crypto>('/crypto/wallets/order', { ids });
+export const removeWallet = (id: string, keep_history: boolean) =>
+  apiPost<Crypto>(`/crypto/wallets/${encodeURIComponent(id)}/remove`, { keep_history });
+
 const strategy = (key: string, act: 'stop' | 'resume') =>
   apiPost<Crypto>(`/crypto/strategies/${encodeURIComponent(key)}/${act}`, {});
 export const stopStrategy = (key: string) => strategy(key, 'stop');
@@ -347,6 +539,9 @@ export const everythingToCash = () => apiPost<Crypto>('/crypto/cash', {});
 
 /** Sells every coin of the real wallet. */
 export const walletToCash = () => apiPost<Crypto>('/crypto/wallet/cash', {});
+/** `amount` is a price in dollars, or the part to close. The wallet's program checks all of it. */
+export const changeWalletPosition = (key: string, change: PositionChange, amount?: number) =>
+  apiPost<Crypto>(`/crypto/wallet/positions/${encodeURIComponent(key)}`, { change, amount });
 export const resumeWallet = () => apiPost<Crypto>('/crypto/wallet/resume', {});
 
 /** Changes once a day. The server works it out again when a day is over. */

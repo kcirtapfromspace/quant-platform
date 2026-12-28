@@ -1,8 +1,9 @@
 //! The line to `quant-wallet`, the program that trades the real wallet and has its key.
 //!
-//! This server only repeats what the trader reports, and passes on three wishes: everything to cash,
-//! trade again, and buy a breakout, of which it says only the coin and the hour. The trader finds
-//! that breakout itself. It could not send an amount or an address if it wanted to.
+//! This server only repeats what the trader reports, and passes on four wishes: everything to cash,
+//! trade again, buy a breakout, and make a position on GMX smaller or safer. Of a breakout it says
+//! only the coin and the hour, and of a position only its key, the kind of change, and a price or a
+//! part. The trader checks all of it itself. This server could not send an address if it wanted to.
 
 use std::{
     sync::{PoisonError, RwLock},
@@ -22,7 +23,8 @@ use crate::error::ApiError;
 const PAUSE: Duration = Duration::from_secs(5);
 /// In milliseconds. After this long without an answer the dashboard says so.
 const PATIENCE: i64 = 60_000;
-/// The trader fetches the prices of some months before it answers whether it buys a breakout.
+/// The trader fetches the prices of some months before it answers whether it buys a breakout, and
+/// looks at GMX before it answers whether it changes a position.
 const TIME_TO_LOOK: Duration = Duration::from_secs(45);
 
 /// What the dashboard gets.
@@ -117,6 +119,18 @@ impl Trader {
     pub async fn buy_moment(&self, symbol: &str, hour: i64) -> Result<(), ApiError> {
         let wish = json!({ "symbol": symbol, "hour": hour });
         let request = self.http.post(self.page("moment")).json(&wish);
+        self.ask(request.timeout(TIME_TO_LOOK)).await
+    }
+
+    /// `amount` is a price in dollars, or the part of the position to close.
+    pub async fn change_position(
+        &self,
+        key: &str,
+        change: &str,
+        amount: Option<f64>,
+    ) -> Result<(), ApiError> {
+        let wish = json!({ "position": key, "change": change, "amount": amount });
+        let request = self.http.post(self.page("position")).json(&wish);
         self.ask(request.timeout(TIME_TO_LOOK)).await
     }
 

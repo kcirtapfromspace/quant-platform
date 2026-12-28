@@ -545,6 +545,7 @@ mod tests {
                 value: 16.0,
             }),
             moment: Some(id),
+            change: None,
             nonce: 7,
             hash: String::new(),
             raw: String::new(),

@@ -8,7 +8,11 @@ use rusqlite::{params, Connection, Row};
 use serde::Serialize;
 
 use super::indexer::{Funding, OrderBook};
-use crate::{balances::Past, crypto::Side};
+use crate::{
+    balances::Past,
+    crypto::{guards, Aim, Side},
+};
+use std::collections::HashMap;
 
 /// The most that dYdX takes from a position that it has to close, as a part of its size.
 const PENALTY: f64 = 0.015;
@@ -72,14 +76,16 @@ pub(super) fn size(
 pub enum ClosedBy {
     Person,
     Stop,
+    Target,
     /// It had too little left for dYdX's rules.
     Dydx,
 }
 
 impl ClosedBy {
+    /// For the table of the trades. It has no word for a target, so that is written down next to it.
     fn name(self) -> &'static str {
         match self {
-            Self::Person => "person",
+            Self::Person | Self::Target => "person",
             Self::Stop => "stop",
             Self::Dydx => "dydx",
         }
@@ -89,6 +95,7 @@ impl ClosedBy {
         match name {
             "person" => Self::Person,
             "stop" => Self::Stop,
+            "target" => Self::Target,
             _ => Self::Dydx,
         }
     }
@@ -155,6 +162,18 @@ impl Position {
             funding: 0.0,
             funded_until: now,
             opened_at: now,
+        }
+    }
+
+    /// A part of the position, with the same part of everything that belongs to it.
+    pub fn part(&self, part: f64) -> Self {
+        Self {
+            coins: self.coins * part,
+            payment: self.payment * part,
+            fee: self.fee * part,
+            risk: self.risk * part,
+            funding: self.funding * part,
+            ..self.clone()
         }
     }
 
@@ -327,6 +346,7 @@ impl Account {
         let file = Connection::open(path)
             .with_context(|| format!("cannot open the dYdX account {}", path.display()))?;
         file.execute_batch(TABLES)?;
+        file.execute_batch(guards::TABLES)?;
         let new = "INSERT OR IGNORE INTO account VALUES (1, ?1, ?1, ?1)";
         file.execute(new, [start])?;
         let (start, cash, highest) =
@@ -348,10 +368,13 @@ impl Account {
 
     /// Newest first.
     pub fn trades(&self) -> Result<Vec<Trade>> {
-        let mut query = self
-            .file
-            .prepare("SELECT * FROM trades ORDER BY closed_at DESC LIMIT ?1")?;
+        let mut query = self.file.prepare(
+            "SELECT trades.*, reason FROM trades LEFT JOIN exits ON trade = id
+             ORDER BY closed_at DESC LIMIT ?1",
+        )?;
         let trades = query.query_map([SHOWN_TRADES as i64], |row| {
+            let reason: Option<String> = row.get("reason")?;
+            let reason = reason.map_or_else(|| row.get("closed_by"), Ok)?;
             Ok(Trade {
                 id: row.get("id")?,
                 symbol: row.get("symbol")?,
@@ -364,7 +387,7 @@ impl Account {
                 fees: row.get("fees")?,
                 funding: row.get("funding")?,
                 risk: row.get("risk")?,
-                closed_by: ClosedBy::read(&row.get::<_, String>("closed_by")?),
+                closed_by: ClosedBy::read(&reason),
                 opened_at: row.get("opened_at")?,
                 closed_at: row.get("closed_at")?,
             })
@@ -386,9 +409,22 @@ impl Account {
         )?)
     }
 
+    /// By position.
+    pub fn aims(&self) -> Result<HashMap<String, Aim>> {
+        Ok(guards::aims(&self.file)?)
+    }
+
+    pub fn set_aim(&self, position: &str, aim: Option<Aim>) -> Result<()> {
+        Ok(guards::write_aim(&self.file, position, aim)?)
+    }
+
+    pub fn note_reached(&self, position: &str, at: i64) -> Result<()> {
+        Ok(guards::note_reached(&self.file, position, at)?)
+    }
+
     // In each of these the file changes first. If that fails, the account in memory is as before.
 
-    pub fn add(&mut self, position: Position) -> Result<()> {
+    pub fn add(&mut self, position: Position, aim: Option<Aim>) -> Result<()> {
         let cash = self.cash - position.payment;
         let Stop {
             breakout,
@@ -417,6 +453,7 @@ impl Account {
                 position.opened_at
             ],
         )?;
+        guards::write_aim(&file, &position.id, aim)?;
         file.execute("UPDATE account SET cash = ?1", [cash])?;
         file.commit()?;
         self.cash = cash;
@@ -425,9 +462,49 @@ impl Account {
     }
 
     pub fn settle(&mut self, trade: &Trade, payout: f64) -> Result<()> {
+        self.close(&trade.id, None, trade, payout)
+    }
+
+    /// Books the part that was closed at the target, and keeps the rest.
+    pub fn settle_part(&mut self, rest: Position, trade: &Trade, payout: f64) -> Result<()> {
+        let id = rest.id.clone();
+        self.close(&id, Some(rest), trade, payout)
+    }
+
+    fn close(
+        &mut self,
+        id: &str,
+        rest: Option<Position>,
+        trade: &Trade,
+        payout: f64,
+    ) -> Result<()> {
         let cash = self.cash + payout;
         let file = self.file.transaction()?;
-        file.execute("DELETE FROM positions WHERE id = ?1", [&trade.id])?;
+        match &rest {
+            Some(rest) => {
+                file.execute(
+                    "UPDATE positions SET coins = ?2, payment = ?3, fee = ?4, risk = ?5,
+                         funding = ?6
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        rest.coins,
+                        rest.payment,
+                        rest.fee,
+                        rest.risk,
+                        rest.funding
+                    ],
+                )?;
+                guards::note_reached(&file, id, trade.closed_at)?;
+            }
+            None => {
+                file.execute("DELETE FROM positions WHERE id = ?1", [id])?;
+                guards::write_aim(&file, id, None)?;
+            }
+        }
+        if trade.closed_by == ClosedBy::Target {
+            guards::write_exit(&file, &trade.id, "target")?;
+        }
         file.execute(
             "INSERT INTO trades VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
@@ -450,7 +527,8 @@ impl Account {
         file.execute("UPDATE account SET cash = ?1", [cash])?;
         file.commit()?;
         self.cash = cash;
-        self.positions.retain(|position| position.id != trade.id);
+        self.positions.retain(|position| position.id != id);
+        self.positions.extend(rest);
         Ok(())
     }
 
@@ -646,7 +724,7 @@ mod tests {
         let path = folder.path().join("dydx.db");
         let mut account = Account::open(&path, 5_000.0).unwrap();
         let mut position = opened(Side::Short, true);
-        account.add(position.clone()).unwrap();
+        account.add(position.clone(), None).unwrap();
         position.stop.follow(70.0);
         (position.funding, position.funded_until) = (1.5, 99);
         account.keep(position.clone()).unwrap();

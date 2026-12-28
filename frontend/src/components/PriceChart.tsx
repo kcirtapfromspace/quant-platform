@@ -156,7 +156,7 @@ interface PriceTableProps {
   volume: boolean;
 }
 
-function PriceTable({ symbol, bars, volume }: PriceTableProps) {
+export function PriceTable({ symbol, bars, volume }: PriceTableProps) {
   return (
     <div className="table" role="region" aria-label={`Prices of ${symbol}`} tabIndex={0}>
       <table>

@@ -27,6 +27,7 @@ use tracing::{info, warn};
 
 use crate::{
     crypto::{CryptoAccount, Side},
+    wallet::PROGRAMS,
     AppState,
 };
 use file::{File, Known, Steps};
@@ -47,8 +48,6 @@ const SHOWN: i64 = 400;
 /// All wallets with real money together, and all accounts with play money together.
 const REAL: &str = "real";
 const PLAY: &str = "play";
-/// The wallet that the trading program uses. The names of all other wallets start like it.
-pub const WALLET: &str = "wallet";
 pub const GMX: &str = "gmx";
 pub const DYDX: &str = "dydx";
 
@@ -274,6 +273,10 @@ async fn note_one(state: &AppState, reading: Reading) -> Result<()> {
     let Some(mut file) = state.balances.file() else {
         return Ok(());
     };
+    // Somebody can have removed it in the meantime, and then nothing of it must come back.
+    if is_real(&account) && !state.crypto.has_wallet(&account) {
+        return Ok(());
+    }
     let mut moved = None;
     if let Some(seen) = &reading.seen {
         let before = file.seen(&account)?;
@@ -314,7 +317,7 @@ fn told(error: crate::error::ApiError) -> anyhow::Error {
 }
 
 fn is_real(account: &str) -> bool {
-    account.starts_with(WALLET)
+    account.starts_with(PROGRAMS)
 }
 
 /// Every account whose value is known.
@@ -343,9 +346,13 @@ fn readings(state: &AppState) -> Vec<Reading> {
         let stops = dydx.positions.iter().map(|p| (p.id.clone(), p.stop));
         readings.push(play(DYDX, account, stops.collect()));
     }
-    if let Some((wallet, seen)) = crypto.wallet.and_then(|w| w.seen.clone().map(|s| (w, s))) {
+    for wallet in crypto.wallet.into_iter().chain(crypto.wallets) {
+        // Without all of its networks its value would be too small.
+        let Some(seen) = wallet.seen.clone() else {
+            continue;
+        };
         readings.push(Reading {
-            account: WALLET.into(),
+            account: wallet.id.clone(),
             at: wallet.priced_at,
             value: wallet.value,
             exposure: wallet.exposure,
@@ -451,6 +458,12 @@ impl Balances {
         Ok(together(&known, &lines, moves, now()))
     }
 
+    /// A wallet was removed. Its history is kept for the day on which it comes back, or forgotten.
+    pub fn end(&self, account: &str, keep: bool) -> Result<()> {
+        self.file()
+            .map_or(Ok(()), |mut file| file.end(account, keep))
+    }
+
     /// Where the stops of positions were, by account and position, for those of the last 60 days.
     pub fn stops(&self) -> Result<Steps> {
         self.file()
@@ -487,7 +500,7 @@ fn together(known: &[Known], lines: &[Vec<Line>], mut moves: Vec<Move>, now: i64
         }
     }
     // An account without a line for a day is no longer there. Before that it is only late.
-    let is_gone = |one: &Known| now - one.last > DAY;
+    let is_gone = |one: &Known| one.ended || now - one.last > DAY;
     let mut sums: Vec<Line> = Vec::new();
     for (at, found) in slots {
         let is_there = |one: &Known| slot(one.first) <= at && (!is_gone(one) || one.last >= at);
@@ -611,6 +624,7 @@ mod tests {
             first: lines[0].at,
             last: lines[lines.len() - 1].at,
             recorded: Some(lines[0].at),
+            ended: false,
         }
     }
 

@@ -416,7 +416,8 @@ impl Runner {
             let price = desk.known(&moment.symbol)?.1.to_close(stop.breakout.long);
             if stop.is_hit(price) {
                 // Trouble with one of them is no reason to leave the others alone.
-                let sale = self.sell(desk, account, prices, &moment.symbol, 1.0, None);
+                let (symbol, by) = (&moment.symbol, ClosedBy::Stop);
+                let sale = self.sell(desk, account, prices, symbol, 1.0, by, None);
                 trouble = sale.await.and(trouble);
                 continue;
             }
@@ -624,7 +625,10 @@ fn known(account: &Account, id: &str) -> Result<Moment, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::strategies::{self, StopReason};
+    use crate::{
+        crypto::strategies::{self, StopReason},
+        wallet::Wallets,
+    };
     use quant_strategy::hourly::{Hour, HOURS_NEEDED};
 
     const LENGTH: usize = HOURS_NEEDED;
@@ -692,9 +696,10 @@ mod tests {
                 start: 1_000.0,
                 max_leverage: 3.0,
                 wallet: None,
+                networks: Vec::new(),
                 strategies: Some(strategies),
             },
-            wallet: None,
+            wallets: Wallets::open(&path.with_file_name("wallets.db"), None, &[]).unwrap(),
             trader: None,
             results: Default::default(),
             feed: RwLock::default(),
@@ -840,7 +845,7 @@ mod tests {
             balancing: false,
         };
         let position = Position::open("one".into(), &wish, price, fill, &rules, now());
-        one.account().book.add(position).unwrap();
+        one.account().book.add(position, None, None).unwrap();
         assert!(one.hear(hours(&bitcoin, LENGTH)).is_empty());
     }
 

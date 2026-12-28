@@ -5,6 +5,7 @@ import {
   type Trader,
   type WalletMoment,
 } from '../lib/crypto';
+import { WALLET } from '../lib/accounts';
 import { moment, money, price, score } from '../lib/format';
 import { coinPath } from '../pages';
 import { ConfirmButton } from './ConfirmButton';
@@ -121,7 +122,7 @@ const columns: Column<WalletMoment>[] = [
     label: 'Coin',
     value: (m) => m.symbol,
     show: (m) => (
-      <a className="ticker" href={coinPath(m.symbol)}>
+      <a className="ticker" href={coinPath(m.symbol, WALLET)}>
         {m.symbol}
       </a>
     ),

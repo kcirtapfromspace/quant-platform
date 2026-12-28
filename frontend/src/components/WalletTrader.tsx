@@ -5,18 +5,17 @@ import {
   type Trader,
   type WalletReport,
 } from '../lib/crypto';
-import { moment, money, price, share, soon } from '../lib/format';
-import { coinPath, coinStrategyPath } from '../pages';
+import { moment, money, share, soon } from '../lib/format';
+import { coinStrategyPath } from '../pages';
 import { ConfirmButton } from './ConfirmButton';
-import { DataTable, type Column } from './DataTable';
 import { Gain } from './Gain';
-import { WalletMoments } from './WalletMoments';
+import { StaysOpen } from './WalletPositions';
 import { WarningIcon } from './WarningIcon';
 
 const DAY = 86_400_000;
 const nextMidnight = () => (Math.floor(Date.now() / DAY) + 1) * DAY;
 
-/** What the program that trades the real wallet does, and the two things to tell it. */
+/** What the program that trades the real wallet does. */
 export function WalletTrader({ trader: { silence, report } }: { trader: Trader }) {
   return (
     <>
@@ -51,10 +50,9 @@ export function WalletTrader({ trader: { silence, report } }: { trader: Trader }
 }
 
 function Report({ report }: { report: WalletReport }) {
-  const { start, started_at, value, drawdown, fees, targets, stopped, orders } = report;
+  const { start, started_at, value, drawdown, fees, targets, stopped } = report;
   return (
-    <>
-      <dl className="facts">
+    <dl className="facts">
         <div>
           <dt>State</dt>
           <dd>
@@ -82,20 +80,14 @@ function Report({ report }: { report: WalletReport }) {
               <dd>{target.share === 0 ? 'None' : share(target.share)}</dd>
             </div>
           ))}
-      </dl>
-      <div>{stopped ? <Resume /> : <ToCash />}</div>
-      <WalletMoments moments={report.moments ?? []} />
-      {orders.length > 0 && (
-        <DataTable
-          caption="Orders of the wallet"
-          rows={orders}
-          columns={columns}
-          rowKey={({ hash }) => hash}
-          sortedBy={{ label: 'Traded', descending: true }}
-        />
-      )}
-    </>
+    </dl>
   );
+}
+
+/** The two things to tell it: sell everything, and trade again. */
+export function WalletSwitch({ trader: { report } }: { trader: Trader }) {
+  if (!report?.updated_at) return null;
+  return report.stopped ? <Resume /> : <ToCash report={report} />;
 }
 
 function State({ report: { stopped, in_cash, decided, live } }: { report: WalletReport }) {
@@ -109,7 +101,7 @@ function State({ report: { stopped, in_cash, decided, live } }: { report: Wallet
   );
 }
 
-function ToCash() {
+function ToCash({ report }: { report: WalletReport }) {
   return (
     <ConfirmButton
       label="Wallet to cash"
@@ -125,6 +117,7 @@ function ToCash() {
         way, it is shown here and tried again.
       </p>
       <p>It then buys nothing until you let it trade again.</p>
+      <StaysOpen report={report} />
     </ConfirmButton>
   );
 }
@@ -146,31 +139,3 @@ function Resume() {
     </ConfirmButton>
   );
 }
-
-const columns: Column<WalletReport['orders'][number]>[] = [
-  { label: 'Traded', value: (o) => o.at, show: (o) => moment(o.at) },
-  {
-    label: 'Coin',
-    value: (o) => o.symbol,
-    show: (o) => (
-      <a className="ticker" href={coinPath(o.symbol)}>
-        {o.symbol}
-      </a>
-    ),
-  },
-  {
-    label: 'Order',
-    value: (o) => (o.bought ? o.value : -o.value),
-    show: (o) => `${o.bought ? 'Bought' : 'Sold'} ${money(o.value)}`,
-  },
-  { label: 'Price', numeric: true, value: (o) => o.price, show: (o) => price(o.price) },
-  { label: 'Network fee', numeric: true, value: (o) => o.fee, show: (o) => money(o.fee) },
-  {
-    label: 'Proof',
-    show: (o) => (
-      <a href={`https://arbiscan.io/tx/${o.hash}`} target="_blank" rel="noreferrer">
-        Arbiscan
-      </a>
-    ),
-  },
-];

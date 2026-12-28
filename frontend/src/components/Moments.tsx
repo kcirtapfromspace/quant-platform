@@ -1,4 +1,5 @@
-import { useSuspenseQuery } from '@tanstack/react-query';
+import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
+import { stopsQuery } from '../lib/balances';
 import {
   coinHoursQuery,
   cryptoQuery,
@@ -7,25 +8,27 @@ import {
   type Coin,
   type CoinStrategy,
   type Crypto,
+  type CryptoPosition,
   type Moment,
   type MomentGroup,
   type Moments as AllMoments,
   type Trader,
 } from '../lib/crypto';
 import { change, moment, money, price, score, sentence, share, soon } from '../lib/format';
-import { withRoom } from '../lib/plot';
+import type { Mark } from '../lib/marks';
 import type { Bar } from '../lib/queries';
 import { coinPath, coinStrategyPath } from '../pages';
 import { ConfirmButton } from './ConfirmButton';
 import { DataTable, type Column } from './DataTable';
 import { Gain } from './Gain';
-import { Candles } from './PriceChart';
-import { crisp, Plot, type Pane } from './Plot';
+import { MarkChart } from './MarkChart';
 import { Section } from './Section';
 import { WalletAnswer } from './WalletMoments';
 
 const HOUR = 3600;
 const HOURS_SHOWN = 7 * 24;
+/** The key of the strategy that asks. */
+const MOMENTS = 'moments';
 
 const nameOf = ({ symbol, side }: Moment) => `${symbol} ${side}`;
 
@@ -73,12 +76,15 @@ export function Moments({ strategy, moments, coins, trader }: Props) {
           <WalletAnswer of={m} trader={trader} now={now(m.symbol)} />
         </Card>
       ))}
-      {open.map((m) => (
-        <Card key={m.id} of={m} now={now(m.symbol)}>
-          <Position of={m} strategy={strategy} />
-          <WalletAnswer of={m} trader={trader} now={now(m.symbol)} />
-        </Card>
-      ))}
+      {open.map((m) => {
+        const position = strategy.positions.find((p) => p.symbol === m.symbol);
+        return (
+          <Card key={m.id} of={m} now={now(m.symbol)} position={position}>
+            <Position of={m} position={position} />
+            <WalletAnswer of={m} trader={trader} now={now(m.symbol)} />
+          </Card>
+        );
+      })}
       {past.length > 0 && <Score moments={moments} />}
     </>
   );
@@ -87,15 +93,17 @@ export function Moments({ strategy, moments, coins, trader }: Props) {
 interface CardProps {
   of: Moment;
   now?: number;
+  /** What came of it, while it is open. */
+  position?: CryptoPosition;
   children: React.ReactNode;
 }
 
-function Card({ of: m, now, children }: CardProps) {
+function Card({ of: m, now, position, children }: CardProps) {
   return (
     <div className="desk" role="group" aria-label={`Moment of ${nameOf(m)}`}>
       <article>
         <Section subject={m.id} loading={`Loading ${m.symbol}…`}>
-          <HourChart of={m} now={now} />
+          <HourChart of={m} now={now} position={position} />
         </Section>
       </article>
       <aside className="holdings">{children}</aside>
@@ -158,9 +166,8 @@ function Offer({ of: m }: { of: Moment }) {
   );
 }
 
-function Position({ of: m, strategy }: { of: Moment; strategy: CoinStrategy }) {
-  const { taken, symbol } = m;
-  const position = strategy.positions.find((p) => p.symbol === symbol);
+function Position({ of: m, position }: Pick<CardProps, 'of' | 'position'>) {
+  const { taken } = m;
   if (!taken) return null;
   return (
     <>
@@ -194,72 +201,34 @@ function Line({ label, children }: { label: string; children: React.ReactNode })
 
 // ── The chart ─────────────────────────────────────────────────────────────────
 
-/** The hours of a coin, with the entry and the stop as lines. */
-function HourChart({ of: m, now }: { of: Moment; now?: number }) {
+/** The hours of a coin, with the entry and the stop. */
+function HourChart({ of: m, now, position }: Omit<CardProps, 'children'>) {
   const { data: hours } = useSuspenseQuery(coinHoursQuery(m.symbol));
+  const { data: steps } = useQuery(stopsQuery);
   const last = hours.at(-1);
   if (!last) return <p>There are no hourly prices yet.</p>;
   const bars = now === undefined ? hours : [...hours, hourSoFar(last, now)];
-  const newest = bars.at(-1)!;
-  const entry = m.taken?.entry;
   const stop = m.taken?.stop ?? m.offer?.stop;
-  const lines = [entry, stop].filter((value) => value !== undefined);
-  const prices: Pane = {
-    share: 1,
-    range: (first, last) =>
-      withRoom([...bars.slice(first, last + 1).flatMap(({ low, high }) => [low, high]), ...lines]),
-    format: price,
-    draw: (scale) => {
-      const across = (value: number) =>
-        `M0 ${crisp(scale.y(value))}H${crisp(scale.x(scale.last) + scale.step)}`;
-      return (
-        <>
-          <Candles bars={bars} scale={scale} />
-          {entry !== undefined && <path className="chosen" d={across(entry)} />}
-          {stop !== undefined && <path className="other" d={across(stop)} />}
-        </>
-      );
-    },
-    tags: [
-      { value: newest.close, className: newest.close >= newest.open ? 'up' : 'down' },
-      ...(entry === undefined ? [] : [{ value: entry, className: 'chosen' }]),
-      ...(stop === undefined ? [] : [{ value: stop, className: 'other' }]),
-    ],
-    pointed: (i) => bars[i]!.close,
+  const known = position && steps?.[MOMENTS]?.[position.id];
+  const mark: Mark = {
+    key: m.id,
+    who: '',
+    side: m.side,
+    at: position?.opened_at ?? last.time * 1000,
+    entry: position?.entry_price ?? null,
+    stops: stop === undefined ? [] : [{ price: stop, share: 1, steps: known ?? [] }],
+    targets: [],
   };
-  const began = (i: number) => moment(bars[i]!.time * 1000);
   return (
-    <figure className="chart">
-      <Plot
-        label={`Hourly prices of ${m.symbol} on Coinbase, with the stop. The numbers next to it say the same.`}
-        name={m.id}
-        times={bars.map(({ time }) => onTheClock(time))}
-        pointer={{ name: began, width: 128 }}
-        from={Math.max(bars.length - HOURS_SHOWN, 0)}
-        panes={[prices]}
-        movable
-        controls={
-          <p className="reading">
-            {entry !== undefined && <span className="key">Entry</span>}
-            {stop !== undefined && <span className="key other">Stop</span>}
-          </p>
-        }
-        reading={(i) => {
-          const bar = bars[i]!;
-          return (
-            <>
-              <span>{began(i)}</span>
-              <span>Open {price(bar.open)}</span>
-              <span>High {price(bar.high)}</span>
-              <span>Low {price(bar.low)}</span>
-              <span>
-                {bar.volume === null ? 'Now' : 'Close'} {price(bar.close)}
-              </span>
-            </>
-          );
-        }}
-      />
-    </figure>
+    <MarkChart
+      label={`Hourly prices of ${m.symbol} on Coinbase, with the stop. The numbers next to it say the same.`}
+      name={m.id}
+      bars={bars}
+      hourly
+      shown={HOURS_SHOWN}
+      marks={[mark]}
+      chosen={mark}
+    />
   );
 }
 
@@ -271,9 +240,6 @@ const hourSoFar = ({ time, close: open }: Bar, close: number): Bar => ({
   close,
   volume: null,
 });
-
-/** The labels under a chart are for days in UTC. This moves them to where the day starts here. */
-const onTheClock = (time: number) => time - new Date(time * 1000).getTimezoneOffset() * 60;
 
 // ── How the answers turned out ────────────────────────────────────────────────
 
@@ -335,7 +301,7 @@ const pastColumns: Column<Moment>[] = [
     label: 'Coin',
     value: (m) => m.symbol,
     show: (m) => (
-      <a className="ticker" href={coinPath(m.symbol)}>
+      <a className="ticker" href={coinPath(m.symbol, MOMENTS)}>
         {m.symbol}
       </a>
     ),

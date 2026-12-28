@@ -78,6 +78,11 @@ struct Cli {
     #[arg(long, env = "CRYPTO_WALLET", hide_env_values = true)]
     crypto_wallet: Option<String>,
 
+    /// Networks on which wallets are looked at next to Arbitrum: "ethereum", "base", or both with a
+    /// comma. The gateway for crypto traffic has to let the public nodes of `networks.rs` through.
+    #[arg(long, env = "CRYPTO_NETWORKS", value_delimiter = ',')]
+    crypto_networks: Vec<String>,
+
     /// Where the program that trades this wallet answers. It has the key, and this server has not.
     #[arg(long, env = "WALLET_TRADER_URL")]
     wallet_trader: Option<String>,
@@ -153,6 +158,10 @@ async fn main() -> anyhow::Result<()> {
             start: cli.crypto_start,
             max_leverage: cli.crypto_max_leverage,
             wallet,
+            networks: (cli.crypto_networks.iter())
+                .filter(|key| !key.is_empty())
+                .map(|key| quant_api::networks::On::read(key.trim()))
+                .collect::<anyhow::Result<_>>()?,
             strategies: (cli.crypto_strategy_start != 0.0).then_some(
                 quant_api::crypto::StrategySettings {
                     start: cli.crypto_strategy_start,

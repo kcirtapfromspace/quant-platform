@@ -87,7 +87,8 @@ const soonAt = (time: number) => {
   return text.includes(' ') ? `on ${text}` : `at ${text}`;
 };
 
-function CashButton({ crypto }: { crypto: Crypto }) {
+/** Stops the strategies, and closes everything at GMX's prices that is play money. */
+export function CashButton({ crypto }: { crypto: Crypto }) {
   const own = crypto.positions.length;
   const theirs = crypto.strategies.reduce((sum, { positions }) => sum + positions.length, 0);
   return (

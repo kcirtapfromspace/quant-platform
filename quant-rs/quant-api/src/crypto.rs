@@ -5,6 +5,7 @@
 //! between an order and its execution are left out, and so is the network fee of the orders that a
 //! person makes. The [`strategies`] pay it.
 
+pub(crate) mod guards;
 mod history;
 mod hours;
 mod moments;
@@ -27,18 +28,24 @@ use tracing::{info, warn};
 use crate::{
     balances::{self, Exposure, Past},
     error::ApiError,
-    gmx::{market, Candle, Fill, Gmx, Held, Market, Price, Prices, Rates, Rules, Wallet, MARKETS},
+    gmx::{market, Candle, Fill, Gmx, Held, Market, Price, Prices, Rates, Rules, MARKETS},
+    networks,
+    node::Wallet,
     trader::{Trader, TraderView},
-    wallet::{WalletView, Watcher},
+    wallet::{WalletView, Wallets},
     ws::WsEvent,
     AppState,
 };
+pub use guards::{Aim, AimWish, Then};
+use guards::{Guard, StopWish};
 use history::Earlier;
 pub use hours::HourBar;
 use hours::Hours;
 pub use moments::{Group, MomentView, MomentsView, Offer, State, Taken};
 use strategies::Runner;
-pub use strategies::{Every, Order, Stop, StopReason, StrategyView, Target, Until};
+pub use strategies::{
+    Every, Order, Records, Stop, StopReason, StrategyView, Target, Until, WayOut,
+};
 
 const PAUSE: Duration = Duration::from_secs(5);
 // In milliseconds, like all times here.
@@ -59,8 +66,10 @@ pub struct Settings {
     /// Dollars in a new account.
     pub start: f64,
     pub max_leverage: f64,
-    /// A real wallet to show next to the paper account.
+    /// The real wallet that the trading program uses. It is shown next to the paper account.
     pub wallet: Option<Wallet>,
+    /// Where wallets are looked at, next to Arbitrum.
+    pub networks: Vec<networks::On>,
     /// Missing when no strategy should trade.
     pub strategies: Option<StrategySettings>,
 }
@@ -95,12 +104,25 @@ pub struct Wish {
     pub leverage: f64,
 }
 
+/// A trade together with what a person sets for it. Neither a stop nor a target is needed.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Plan {
+    #[serde(flatten)]
+    pub wish: Wish,
+    /// The price that closes the position.
+    pub stop: Option<f64>,
+    /// Whether the stop follows the price.
+    #[serde(default)]
+    pub trailing: bool,
+    pub target: Option<AimWish>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct OpenRequest {
     /// Chosen by the sender. Sending a request twice opens one position.
     pub id: String,
     #[serde(flatten)]
-    pub wish: Wish,
+    pub plan: Plan,
 }
 
 /// What a trade would get now. Amounts are in dollars.
@@ -115,6 +137,8 @@ pub struct Preview {
     pub cost_per_day: f64,
     /// GMX closes the position at this price.
     pub liquidation_price: Option<f64>,
+    /// With both fees.
+    pub loss_at_stop: Option<f64>,
 }
 
 /// Answer of `/api/v1/crypto`. Times are in milliseconds.
@@ -131,8 +155,10 @@ pub struct CryptoView {
     pub positions: Vec<PositionView>,
     /// Closed positions, newest first.
     pub trades: Vec<Trade>,
-    /// A real wallet to look at, if the server has the address of one.
+    /// The real wallet that the trading program uses, if the server has the address of one.
     pub wallet: Option<WalletView>,
+    /// Real wallets that a person connected, only to look at them.
+    pub wallets: Vec<WalletView>,
     /// The program that trades this wallet, if there is one.
     pub trader: Option<TraderView>,
     /// Strategies that trade on their own, each with its own play money.
@@ -190,7 +216,22 @@ pub struct PositionView {
     pub stop: Option<f64>,
     /// How much less it is worth there than now.
     pub lost_at_stop: Option<f64>,
+    /// Whether the stop follows the price.
+    pub trailing: bool,
+    /// Only a person sets one.
+    pub target: Option<Aim>,
+    /// Where the rule of a strategy gets out.
+    pub way_out: Option<WayOut>,
     pub opened_at: i64,
+}
+
+/// What is known about the ways out of a position, apart from the position itself.
+#[derive(Clone, Copy, Debug, Default)]
+struct Exits {
+    stop: Option<f64>,
+    trailing: bool,
+    target: Option<Aim>,
+    way_out: Option<WayOut>,
 }
 
 /// A closed position.
@@ -206,10 +247,44 @@ pub struct Trade {
     pub gain: f64,
     pub fees: f64,
     pub costs: f64,
-    /// Closed by the rules of GMX, not by the owner.
-    pub liquidated: bool,
+    pub closed_by: ClosedBy,
     pub opened_at: i64,
     pub closed_at: i64,
+}
+
+/// Why a position, or a part of it, was closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClosedBy {
+    Person,
+    Stop,
+    Target,
+    /// The rule of a strategy.
+    Rule,
+    /// It had too little left for GMX's rules.
+    Gmx,
+}
+
+impl ClosedBy {
+    /// Those that the table of the trades has no place for.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Person => Some("person"),
+            Self::Stop => Some("stop"),
+            Self::Target => Some("target"),
+            Self::Rule => Some("rule"),
+            Self::Gmx => None,
+        }
+    }
+
+    fn read(name: &str) -> Self {
+        match name {
+            "stop" => Self::Stop,
+            "target" => Self::Target,
+            "rule" => Self::Rule,
+            _ => Self::Person,
+        }
+    }
 }
 
 // ── A position and GMX's rules for it ─────────────────────────────────────────
@@ -341,11 +416,11 @@ impl Position {
         price: Price,
         fill: Fill,
         rules: &Rules,
-        forced: bool,
+        by: ClosedBy,
         now: i64,
     ) -> (Trade, f64) {
         let mut fee = self.size * rules.fee(fill.balancing);
-        if forced {
+        if by == ClosedBy::Gmx {
             fee += self.size * rules.liquidation_fee;
         }
         let left = self.collateral + self.price_gain(price) + fill.impact - self.costs - fee;
@@ -362,7 +437,7 @@ impl Position {
             gain: payout - self.payment,
             fees: self.payment - self.collateral + fee,
             costs: self.costs,
-            liquidated: forced,
+            closed_by: by,
             opened_at: self.opened_at,
             closed_at: now,
         };
@@ -397,15 +472,24 @@ impl Position {
         }
     }
 
-    fn view(&self, price: Price, rules: &Rules, stop: Option<f64>) -> PositionView {
-        let value = self.value(price, rules);
-        let at_stop = |stop| {
-            let there = Price {
-                min: stop,
-                max: stop,
-            };
-            (value - self.value(there, rules)).max(0.0)
+    /// What closing would bring if everybody traded at this price.
+    fn value_at(&self, price: f64, rules: &Rules) -> f64 {
+        let there = Price {
+            min: price,
+            max: price,
         };
+        self.value(there, rules)
+    }
+
+    fn view(&self, price: Price, rules: &Rules, exits: Exits) -> PositionView {
+        let value = self.value(price, rules);
+        let lost_at = |stop| (value - self.value_at(stop, rules)).max(0.0);
+        let Exits {
+            stop,
+            trailing,
+            target,
+            way_out,
+        } = exits;
         PositionView {
             id: self.id.clone(),
             symbol: self.symbol.clone(),
@@ -421,7 +505,10 @@ impl Position {
             gain: value - self.payment,
             costs: self.costs,
             stop,
-            lost_at_stop: stop.map(at_stop),
+            lost_at_stop: stop.map(lost_at),
+            trailing,
+            target,
+            way_out,
             opened_at: self.opened_at,
         }
     }
@@ -468,6 +555,8 @@ impl Book {
         let file = Connection::open(path)
             .with_context(|| format!("cannot open the crypto account {}", path.display()))?;
         file.execute_batch(TABLES)?;
+        file.execute_batch(guards::TABLES)?;
+        file.execute_batch(guards::STOPS)?;
         file.execute(
             "INSERT OR IGNORE INTO account VALUES (1, ?1, ?1, ?1)",
             [start],
@@ -504,11 +593,15 @@ impl Book {
         })
     }
 
-    fn trades(&self) -> Result<Vec<Trade>> {
-        let mut query = self
-            .file
-            .prepare("SELECT * FROM trades ORDER BY closed_at DESC LIMIT ?1")?;
-        let trades = query.query_map([SHOWN_TRADES as i64], |row| {
+    /// Newest first. `usual` is why they were closed when nothing else is written down.
+    fn trades(&self, most: usize, usual: ClosedBy) -> Result<Vec<Trade>> {
+        let mut query = self.file.prepare(
+            "SELECT trades.*, reason FROM trades LEFT JOIN exits ON trade = id
+             ORDER BY closed_at DESC LIMIT ?1",
+        )?;
+        let trades = query.query_map([most as i64], |row| {
+            let forced: bool = row.get(10)?;
+            let reason: Option<String> = row.get(13)?;
             Ok(Trade {
                 id: row.get(0)?,
                 symbol: row.get(1)?,
@@ -520,12 +613,23 @@ impl Book {
                 gain: row.get(7)?,
                 fees: row.get(8)?,
                 costs: row.get(9)?,
-                liquidated: row.get(10)?,
+                closed_by: match reason {
+                    _ if forced => ClosedBy::Gmx,
+                    Some(reason) => ClosedBy::read(&reason),
+                    None => usual,
+                },
                 opened_at: row.get(11)?,
                 closed_at: row.get(12)?,
             })
         })?;
         Ok(trades.collect::<Result<_, _>>()?)
+    }
+
+    fn held(&self, id: &str) -> Result<Position, ApiError> {
+        let position = self.positions.iter().find(|p| p.id == id).cloned();
+        position.ok_or_else(|| {
+            ApiError::NotFound("There is no such position. It may be closed already".into())
+        })
     }
 
     /// Whether a position with this name is or was open.
@@ -538,9 +642,14 @@ impl Book {
         )?)
     }
 
-    fn add(&mut self, position: Position) -> Result<()> {
+    fn add(&mut self, position: Position, guard: Option<Guard>, target: Option<Aim>) -> Result<()> {
         let (id, payment) = (position.id.clone(), position.payment);
-        self.change(&id, Some(position), None, -payment, |_| Ok(()))
+        self.change(&id, Some(position), None, -payment, |file| {
+            if let Some(guard) = guard {
+                guards::write_stop(file, &id, guard)?;
+            }
+            guards::write_aim(file, &id, target)
+        })
     }
 
     fn settle(&mut self, trade: &Trade, payout: f64) -> Result<()> {
@@ -561,6 +670,10 @@ impl Book {
         let cash = self.cash + paid;
         let file = self.file.transaction()?;
         file.execute("DELETE FROM positions WHERE id = ?1", [id])?;
+        if after.is_none() {
+            file.execute("DELETE FROM stops WHERE position = ?1", [id])?;
+            file.execute("DELETE FROM aims WHERE position = ?1", [id])?;
+        }
         if let Some(position) = &after {
             file.execute(
                 "INSERT INTO positions VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -594,11 +707,14 @@ impl Book {
                     trade.gain,
                     trade.fees,
                     trade.costs,
-                    trade.liquidated,
+                    trade.closed_by == ClosedBy::Gmx,
                     trade.opened_at,
                     trade.closed_at
                 ],
             )?;
+            if let Some(reason) = trade.closed_by.name() {
+                guards::write_exit(&file, &trade.id, reason)?;
+            }
         }
         file.execute("UPDATE account SET cash = ?1", [cash])?;
         more(&file)?;
@@ -653,7 +769,7 @@ pub struct Desk {
     /// Held while a trade is priced and booked, so two trades cannot spend the same money.
     book: Mutex<Book>,
     view: RwLock<CryptoView>,
-    wallet: Option<Watcher>,
+    pub wallets: Wallets,
     trader: Option<Trader>,
     runners: Vec<Runner>,
     results: strategies::Remembered,
@@ -680,7 +796,11 @@ pub fn start(
         runners,
         results: Default::default(),
         feed: RwLock::default(),
-        wallet: settings.wallet.clone().map(Watcher::new),
+        wallets: Wallets::open(
+            &path.with_file_name("wallets.db"),
+            settings.wallet.clone(),
+            &settings.networks,
+        )?,
         trader,
         book: Mutex::new(Book::open(path, settings.start)?),
         view: RwLock::new(CryptoView {
@@ -700,9 +820,7 @@ pub fn start(
     let watched = state.clone();
     tokio::spawn(async move {
         if let Some(desk) = watched.crypto.0.get() {
-            if let Some(wallet) = &desk.wallet {
-                wallet.watch(&desk.gmx).await;
-            }
+            desk.wallets.watch(&desk.gmx).await;
         }
     });
     let listening = state.clone();
@@ -775,6 +893,11 @@ impl Crypto {
         self.0.get().map(Desk::view).unwrap_or_default()
     }
 
+    /// Whether a wallet with this id is on the list.
+    pub fn has_wallet(&self, id: &str) -> bool {
+        self.0.get().is_some_and(|desk| desk.wallets.has(id))
+    }
+
     pub fn desk(&self) -> Result<&Desk, ApiError> {
         self.0
             .get()
@@ -786,9 +909,10 @@ impl Desk {
     pub fn view(&self) -> CryptoView {
         let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
         let trader = self.trader.as_ref().map(Trader::view);
-        let wallet = self.wallet.as_ref().map(Watcher::view);
+        let (wallet, wallets) = self.wallets.views();
         CryptoView {
             wallet: wallet.map(|wallet| wallet.with_risk(trader.as_ref())),
+            wallets: wallets.into_iter().map(|w| w.with_risk(None)).collect(),
             trader,
             strategies: self.runners.iter().map(Runner::view).collect(),
             loss_limit: self.settings.strategies.as_ref().map(|s| s.loss_limit),
@@ -860,6 +984,7 @@ impl Desk {
 
         let mut book = self.book.lock().await;
         self.close_what_must(&mut book, &prices).await?;
+        let minded = self.mind_exits(&mut book, &prices).await;
         self.show(&mut book)?;
         if new_rates {
             book.save_progress()?;
@@ -869,7 +994,7 @@ impl Desk {
             // Trouble with one of them is no reason to leave the others alone.
             runner.keep_going(self, &prices, new_rates).await;
         }
-        Ok(())
+        minded
     }
 
     async fn new_prices(&self) -> Result<Prices> {
@@ -898,7 +1023,7 @@ impl Desk {
                     .gmx
                     .close(market, prices, long, held, held.size)
                     .await?;
-                let (trade, payout) = position.close(price, fill, &rules, true, now());
+                let (trade, payout) = position.close(price, fill, &rules, ClosedBy::Gmx, now());
                 book.settle(&trade, payout)?;
                 warn!("closed a crypto position that ran out of collateral");
             } else if let Some(kept) = book.positions.iter_mut().find(|p| p.id == position.id) {
@@ -906,6 +1031,81 @@ impl Desk {
             }
         }
         Ok(())
+    }
+
+    /// Closes what a person wanted closed at this price, and moves the stops that follow.
+    async fn mind_exits(&self, book: &mut Book, prices: &Prices) -> Result<()> {
+        let (stops, aims) = (guards::stops(book)?, guards::aims(&book.file)?);
+        let mut trouble = Ok(());
+        for position in book.positions.clone() {
+            let (market, price, ..) = self.known(&position.symbol)?;
+            if now() - prices.time(market)? * 1000 > OLDEST_PRICE {
+                continue;
+            }
+            let (id, side) = (&position.id, position.side);
+            let price = price.to_close(position.long());
+            if let Some(mut guard) = stops.get(id).copied() {
+                if guard.stop.is_hit(price) {
+                    // Trouble with one of them is no reason to leave the others alone.
+                    let closed = self.close_part(book, prices, &position, 1.0, ClosedBy::Stop);
+                    trouble = closed.await.and(trouble);
+                    continue;
+                }
+                let before = guard;
+                if guard.trailing {
+                    guard.stop.follow(price);
+                }
+                if guard != before {
+                    guards::write_stop(&book.file, id, guard)?;
+                }
+            }
+            let aim = aims.get(id).filter(|aim| aim.reached_at.is_none());
+            if let Some(aim) = aim.filter(|aim| aim.is_reached(side, price)) {
+                let part = aim.then.part();
+                let closed = match part > 0.0 {
+                    true => {
+                        let closed =
+                            self.close_part(book, prices, &position, part, ClosedBy::Target);
+                        closed.await
+                    }
+                    false => guards::note_reached(&book.file, id, now()).map_err(Into::into),
+                };
+                trouble = closed.and(trouble);
+            }
+        }
+        trouble
+    }
+
+    /// Closes a part of one of the person's positions. 1 is all of it.
+    async fn close_part(
+        &self,
+        book: &mut Book,
+        prices: &Prices,
+        held: &Position,
+        part: f64,
+        by: ClosedBy,
+    ) -> Result<()> {
+        let (market, price, _, rules) = self.known(&held.symbol)?;
+        let (all, at) = (part >= 1.0, now());
+        let closed = match all {
+            true => held.clone(),
+            // A position can be closed in two parts, and each is a trade of its own.
+            false => Position {
+                id: format!("{}-{at}", held.id),
+                ..held.part(part)
+            },
+        };
+        let (long, size) = (held.long(), closed.size);
+        let fill = self
+            .gmx
+            .close(market, prices, long, held.held(), size)
+            .await?;
+        let (trade, payout) = closed.close(price, fill, &rules, by, at);
+        let rest = (!all).then(|| held.part(1.0 - part));
+        book.change(&held.id, rest, Some(&trade), payout, |file| match by {
+            ClosedBy::Target => guards::note_reached(file, &held.id, at),
+            _ => Ok(()),
+        })
     }
 
     fn known(&self, symbol: &str) -> Result<(&'static Market, Price, Rates, Rules)> {
@@ -923,19 +1123,18 @@ impl Desk {
 
     /// The positions, and what they are worth together with the cash.
     fn valued(&self, book: &Book) -> Result<(Vec<PositionView>, f64)> {
-        self.valued_with(book, |_| None)
+        self.valued_with(book, |_| Exits::default())
     }
 
-    /// `stop` tells the price that closes a position, by its id.
     fn valued_with(
         &self,
         book: &Book,
-        stop: impl Fn(&str) -> Option<f64>,
+        exits: impl Fn(&Position) -> Exits,
     ) -> Result<(Vec<PositionView>, f64)> {
         let mut positions = Vec::new();
         for position in &book.positions {
             let (_, price, _, rules) = self.known(&position.symbol)?;
-            positions.push(position.view(price, &rules, stop(&position.id)));
+            positions.push(position.view(price, &rules, exits(position)));
         }
         let value = book.cash + positions.iter().map(|position| position.value).sum::<f64>();
         Ok((positions, value))
@@ -972,7 +1171,16 @@ impl Desk {
 
     /// Makes the account and prices as they are now visible.
     fn show(&self, book: &mut Book) -> Result<()> {
-        let (positions, value) = self.valued(book)?;
+        let (stops, aims) = (guards::stops(book)?, guards::aims(&book.file)?);
+        let (positions, value) = self.valued_with(book, |position| {
+            let guard = stops.get(&position.id);
+            Exits {
+                stop: guard.map(|guard| guard.stop.price),
+                trailing: guard.is_some_and(|guard| guard.trailing),
+                target: aims.get(&position.id).copied(),
+                way_out: None,
+            }
+        })?;
         book.highest = book.highest.max(value);
         let mut coins = Vec::new();
         for market in &MARKETS {
@@ -996,7 +1204,7 @@ impl Desk {
             coins,
             account: Some(self.account_view(book, &positions, value)),
             positions,
-            trades: book.trades()?,
+            trades: book.trades(SHOWN_TRADES, ClosedBy::Person)?,
             ..CryptoView::default()
         };
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = view;
@@ -1012,10 +1220,14 @@ impl Desk {
     }
 
     /// What a trade would get now. Changes nothing.
-    pub async fn preview(&self, wish: &Wish) -> Result<Preview, ApiError> {
+    pub async fn preview(&self, plan: &Plan) -> Result<Preview, ApiError> {
+        let wish = &plan.wish;
         let market = self.check(wish)?;
         let (price, fill, rates, rules) = self.price(market, wish).await?;
         let position = Position::open(String::new(), wish, price, fill, &rules, now());
+        let value = self.view().account.map_or(0.0, |account| account.value);
+        check_plan(plan, &position, price, &rules, value)?;
+        let lost_at = |stop| position.payment - position.value_at(stop, &rules);
         Ok(Preview {
             size: position.size,
             price: fill.price,
@@ -1023,16 +1235,18 @@ impl Desk {
             fee: wish.payment - position.collateral,
             cost_per_day: position.size * rates.cost(position.long()) / 365.0,
             liquidation_price: position.liquidation_price(&rules),
+            loss_at_stop: plan.stop.map(lost_at),
         })
     }
 
     pub async fn open(&self, request: OpenRequest) -> Result<CryptoView, ApiError> {
-        let OpenRequest { id, wish } = request;
+        let OpenRequest { id, plan } = request;
+        let wish = &plan.wish;
         let proper = |c: char| c.is_ascii_alphanumeric() || c == '-';
         if !(8..=64).contains(&id.len()) || !id.chars().all(proper) {
             return Err(refused("The request has no proper id"));
         }
-        let market = self.check(&wish)?;
+        let market = self.check(wish)?;
         let mut book = self.book.lock().await;
         if book.knows(&id)? {
             return Ok(self.view());
@@ -1046,12 +1260,14 @@ impl Desk {
                 "You already have a position in this direction. Close it first",
             ));
         }
-        let (price, fill, _, rules) = self.price(market, &wish).await?;
-        let position = Position::open(id, &wish, price, fill, &rules, now());
+        let (price, fill, _, rules) = self.price(market, wish).await?;
+        let position = Position::open(id, wish, price, fill, &rules, now());
         if position.must_close(price, &rules) {
             return Err(refused("GMX would close this position at once"));
         }
-        book.add(position)?;
+        let (_, value) = self.valued(&book)?;
+        let (guard, target) = check_plan(&plan, &position, price, &rules, value)?;
+        book.add(position, guard, target)?;
         self.show(&mut book)?;
         Ok(self.view())
     }
@@ -1067,16 +1283,67 @@ impl Desk {
             };
         };
         let prices = self.new_prices().await.map_err(silent)?;
-        let (market, price, rates, rules) = self.known(&position.symbol).map_err(silent)?;
+        let (market, _, rates, _) = self.known(&position.symbol).map_err(silent)?;
         self.check_age(market, &prices)?;
         position.count_costs(rates, now());
-        let (held, long) = (position.held(), position.long());
-        let fill = self.gmx.close(market, &prices, long, held, held.size).await;
-        let fill = fill.map_err(silent)?;
-        let (trade, payout) = position.close(price, fill, &rules, false, now());
-        book.settle(&trade, payout)?;
+        let closed = self.close_part(&mut book, &prices, &position, 1.0, ClosedBy::Person);
+        closed.await.map_err(silent)?;
         self.show(&mut book)?;
         Ok(self.view())
+    }
+
+    /// Gives an open position a stop, or moves its stop closer. It is never moved away or taken off,
+    /// because that is how a small loss becomes a large one.
+    pub async fn set_stop(&self, id: &str, wish: StopWish) -> Result<CryptoView, ApiError> {
+        let mut book = self.book.lock().await;
+        let position = book.held(id)?;
+        let (price, rules) = self.price_of(&position).await?;
+        let before = guards::stops(&book)?.get(id).copied();
+        let mut guard = Guard::new(wish, position.side, price.to_close(position.long()));
+        if let Some(before) = before {
+            let closer = match position.side {
+                Side::Long => wish.stop - before.stop.price,
+                Side::Short => before.stop.price - wish.stop,
+            };
+            if closer < 0.0 {
+                return Err(refused(format!(
+                    "A stop can only be moved closer. Now it is at ${:.2}",
+                    before.stop.price
+                )));
+            }
+            if closer == 0.0 {
+                // Only whether it follows is new.
+                guard.stop = before.stop;
+            }
+        }
+        check_guard(&position, wish.stop, price, &rules)?;
+        guards::write_stop(&book.file, id, guard)?;
+        self.show(&mut book)?;
+        Ok(self.view())
+    }
+
+    /// Sets the prices at which a person wants to get out with a gain, or forgets them.
+    pub async fn set_target(
+        &self,
+        id: &str,
+        wish: Option<AimWish>,
+    ) -> Result<CryptoView, ApiError> {
+        let mut book = self.book.lock().await;
+        let position = book.held(id)?;
+        let (price, _) = self.price_of(&position).await?;
+        let price = price.to_close(position.long());
+        let aim = wish.map(|wish| Aim::new(wish, position.side, price));
+        guards::write_aim(&book.file, id, aim.transpose()?)?;
+        self.show(&mut book)?;
+        Ok(self.view())
+    }
+
+    /// Asked for just now.
+    async fn price_of(&self, position: &Position) -> Result<(Price, Rules), ApiError> {
+        let prices = self.new_prices().await.map_err(silent)?;
+        let (market, price, _, rules) = self.known(&position.symbol).map_err(silent)?;
+        self.check_age(market, &prices)?;
+        Ok((price, rules))
     }
 
     fn check(&self, wish: &Wish) -> Result<&'static Market, ApiError> {
@@ -1115,6 +1382,61 @@ impl Desk {
         let fill = self.gmx.open(market, &prices, long, size).await;
         Ok((price, fill.map_err(silent)?, rates, rules))
     }
+}
+
+/// The rules for a stop: those of the account at dYdX's prices.
+fn check_guard(
+    position: &Position,
+    stop: f64,
+    price: Price,
+    rules: &Rules,
+) -> Result<(), ApiError> {
+    let (long, side) = (position.long(), position.side);
+    guards::check_stop(side, stop, [price.to_close(long), price.to_open(long)])?;
+    let forced = position.liquidation_price(rules).unwrap_or(match side {
+        Side::Long => 0.0,
+        Side::Short => f64::INFINITY,
+    });
+    let is_first = match side {
+        Side::Long => stop > forced,
+        Side::Short => stop < forced,
+    };
+    if !is_first {
+        return Err(refused(format!(
+            "GMX would close this position at ${forced:.2}, before your stop. Use less leverage or a closer stop"
+        )));
+    }
+    Ok(())
+}
+
+/// The stop and the target of a new position in an account that is worth `value`.
+fn check_plan(
+    plan: &Plan,
+    position: &Position,
+    price: Price,
+    rules: &Rules,
+    value: f64,
+) -> Result<(Option<Guard>, Option<Aim>), ApiError> {
+    let now = price.to_close(position.long());
+    let guard = match plan.stop {
+        None => None,
+        Some(stop) => {
+            check_guard(position, stop, price, rules)?;
+            let loss = position.payment - position.value_at(stop, rules);
+            if loss > guards::MOST_RISK * value {
+                return Err(refused(format!(
+                    "At this stop you would lose ${loss:.2}. The most is {}% of the account, ${:.2}. Put in less or use a closer stop",
+                    guards::MOST_RISK * 100.0,
+                    guards::MOST_RISK * value
+                )));
+            }
+            let trailing = plan.trailing;
+            let wish = StopWish { stop, trailing };
+            Some(Guard::new(wish, position.side, position.entry_price))
+        }
+    };
+    let aim = (plan.target).map(|wish| Aim::new(wish, position.side, now));
+    Ok((guard, aim.transpose()?))
 }
 
 #[cfg(test)]
@@ -1171,7 +1493,7 @@ mod tests {
     fn a_rise_pays_a_long_and_costs_a_short() {
         for (side, gain) in [(Side::Long, 300.0), (Side::Short, -300.0)] {
             let (trade, payout) =
-                opened(side, 0.0).close(at(110.0), fill(110.0, 0.0), &RULES, false, 9);
+                opened(side, 0.0).close(at(110.0), fill(110.0, 0.0), &RULES, ClosedBy::Person, 9);
             // Both fees are 0.06% of $3,000.
             near(trade.fees, 3.6);
             near(trade.gain, gain - 3.6);
@@ -1186,7 +1508,7 @@ mod tests {
         near(position.collateral, 1_000.0 - 1.8);
         near(position.value(at(100.0), &RULES), 1_000.0 - 3.6 - 30.0);
         // The contract's answer for a close holds the part from the opening, here with 5 more.
-        let (trade, _) = position.close(at(100.0), fill(100.0, -35.0), &RULES, false, 9);
+        let (trade, _) = position.close(at(100.0), fill(100.0, -35.0), &RULES, ClosedBy::Person, 9);
         near(trade.gain, -3.6 - 35.0);
     }
 
@@ -1196,8 +1518,9 @@ mod tests {
         whole.costs = 7.0;
         let rest = whole.part(0.75);
         let closed = whole.part(0.25);
-        let at_90 =
-            |position: &Position| position.close(at(90.0), fill(90.0, 0.0), &RULES, false, 9);
+        let at_90 = |position: &Position| {
+            position.close(at(90.0), fill(90.0, 0.0), &RULES, ClosedBy::Person, 9)
+        };
         let (one, two, all) = (at_90(&closed), at_90(&rest), at_90(&whole));
         near(one.1 + two.1, all.1);
         near(one.0.gain + two.0.gain, all.0.gain);
@@ -1264,9 +1587,9 @@ mod tests {
     #[test]
     fn a_position_loses_at_most_what_was_put_in() {
         let (trade, payout) =
-            opened(Side::Long, 0.0).close(at(20.0), fill(20.0, 0.0), &RULES, true, 9);
+            opened(Side::Long, 0.0).close(at(20.0), fill(20.0, 0.0), &RULES, ClosedBy::Gmx, 9);
         assert_eq!((payout, trade.gain), (0.0, -1_000.0));
-        assert!(trade.liquidated);
+        assert_eq!(trade.closed_by, ClosedBy::Gmx);
     }
 
     #[test]
@@ -1287,7 +1610,7 @@ mod tests {
         let path = folder.path().join("crypto.db");
         let mut book = Book::open(&path, 25_000.0).unwrap();
         let mut position = opened(Side::Short, -3.0);
-        book.add(position.clone()).unwrap();
+        book.add(position.clone(), None, None).unwrap();
         position.costs = 7.5;
         position.costs_at = 1_234;
         book.positions[0] = position.clone();
@@ -1303,7 +1626,8 @@ mod tests {
         );
         assert_eq!(book.positions, [position.clone()]);
 
-        let (trade, payout) = position.close(at(90.0), fill(90.0, 0.0), &RULES, false, 9);
+        let (trade, payout) =
+            position.close(at(90.0), fill(90.0, 0.0), &RULES, ClosedBy::Person, 9);
         book.settle(&trade, payout).unwrap();
         // The same position cannot be paid out twice.
         assert!(book.settle(&trade, payout).is_err());
@@ -1312,7 +1636,7 @@ mod tests {
         let book = Book::open(&path, 25_000.0).unwrap();
         near(book.cash, 25_000.0 + trade.gain);
         assert!(book.positions.is_empty());
-        assert_eq!(book.trades().unwrap(), [trade]);
+        assert_eq!(book.trades(9, ClosedBy::Person).unwrap(), [trade]);
         assert!(book.knows("one").unwrap() && !book.knows("two").unwrap());
     }
 
@@ -1325,9 +1649,10 @@ mod tests {
                 start: 1_000.0,
                 max_leverage: 3.0,
                 wallet: None,
+                networks: Vec::new(),
                 strategies: None,
             },
-            wallet: None,
+            wallets: Wallets::open(&folder.path().join("wallets.db"), None, &[]).unwrap(),
             trader: None,
             runners: Vec::new(),
             results: Default::default(),

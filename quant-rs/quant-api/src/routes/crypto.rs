@@ -5,11 +5,11 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     balances::{History, Range},
-    crypto::{CryptoView, HourBar, OpenRequest, Preview, Wish},
+    crypto::{guards::StopWish, AimWish, CryptoView, HourBar, OpenRequest, Plan, Preview, Records},
     error::{ApiError, ApiResult},
     gmx::Candle,
     AppState,
@@ -67,9 +67,9 @@ pub async fn get_stops(State(state): State<Arc<AppState>>) -> ApiResult<impl Int
 /// What a trade would get now. Changes nothing.
 pub async fn preview(
     State(state): State<Arc<AppState>>,
-    Json(wish): Json<Wish>,
+    Json(plan): Json<Plan>,
 ) -> ApiResult<Json<Preview>> {
-    Ok(Json(state.crypto.desk()?.preview(&wish).await?))
+    Ok(Json(state.crypto.desk()?.preview(&plan).await?))
 }
 
 pub async fn open(
@@ -88,6 +88,29 @@ pub async fn close(
 ) -> ApiResult<Json<CryptoView>> {
     let desk = state.crypto.desk()?;
     let view = desk.close(&id).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view))
+}
+
+pub async fn set_stop(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(wish): Json<StopWish>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.set_stop(&id, wish).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view))
+}
+
+/// Sets the target of a position. `null` takes it away.
+pub async fn set_target(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(wish): Json<Option<AimWish>>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let view = desk.set_target(&id, wish).await?;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(view))
 }
@@ -111,6 +134,30 @@ pub async fn wallet_to_cash(State(state): State<Arc<AppState>>) -> ApiResult<Jso
 pub async fn resume_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Json<CryptoView>> {
     let desk = state.crypto.desk()?;
     desk.trader()?.resume().await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
+/// A change of a position that the owner has opened on GMX with the real wallet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionChange {
+    change: String,
+    amount: Option<f64>,
+}
+
+/// Sets, moves or removes a stop or a take-profit, or closes a part or all of it. The wallet's
+/// program knows no other change, and checks this one.
+pub async fn change_wallet_position(
+    State(state): State<Arc<AppState>>,
+    Path(key): Path<String>,
+    Json(wish): Json<PositionChange>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    let trader = desk.trader()?;
+    trader
+        .change_position(&key, &wish.change, wish.amount)
+        .await?;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(desk.view()))
 }
@@ -167,6 +214,13 @@ pub async fn buy_moment_with_wallet(
     desk.trader()?.buy_moment(&symbol, hour).await?;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(desk.view()))
+}
+
+/// The orders and closed positions of every strategy.
+pub async fn get_records(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<HashMap<&'static str, Records>>> {
+    Ok(Json(state.crypto.desk()?.records().await?))
 }
 
 /// What the strategies would have done since 2017.

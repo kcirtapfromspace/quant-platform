@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import type { Account, Order, Position } from '../src/lib/account';
+import type { Balances } from '../src/lib/balances';
 import type {
   CoinResults,
   CoinStrategy,
@@ -12,9 +13,14 @@ import type {
   Preview,
   Trader,
   Wallet,
+  WalletChange,
   WalletMoment,
+  WalletOrder,
+  WalletPosition,
   WalletReport,
+  Worth,
 } from '../src/lib/crypto';
+import type { Dydx } from '../src/lib/dydx';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
 
@@ -184,17 +190,39 @@ const LONG: CryptoPosition = {
   value: 1016.4,
   gain: 16.4,
   costs: 0.21,
+  in_market: 3018,
+  stop: null,
+  lost_at_stop: null,
+  trailing: false,
+  target: null,
+  way_out: null,
   opened_at: LAST_DAY,
 };
 
 const WALLET: Wallet = {
+  id: 'wallet',
+  name: 'Trading wallet',
+  place: 0,
+  networks: [{ key: 'arbitrum', name: 'Arbitrum', state: 'counted' }],
+  waiting: 0,
+  exposure: null,
   address: '0x1111111111111111111111111111111111112222',
   updated_at: LAST_DAY,
   problem: null,
   value: 209.01,
-  holdings: [{ symbol: 'USDC.e', amount: 9.01, value: 9.01 }],
+  holdings: [
+    {
+      symbol: 'USDC.e',
+      network: 'arbitrum',
+      amount: 9.01,
+      price: 1,
+      day_change: 0.0001,
+      value: 9.01,
+    },
+  ],
   positions: [
     {
+      id: 'sol-short',
       symbol: 'SOL',
       side: 'short',
       size: 300,
@@ -202,9 +230,16 @@ const WALLET: Wallet = {
       price: 100,
       value: 200,
       gain: 100,
+      opened_at: LAST_DAY - DAY,
+      exits: [],
     },
   ],
 };
+
+const worth = (account: Omit<Worth, 'exposure'>): Worth => ({
+  ...account,
+  exposure: { long: 3018, short: 0, at_stops: 0, without_stop: 3018 },
+});
 
 const coinStrategy = (
   key: string,
@@ -217,7 +252,7 @@ const coinStrategy = (
   tested: null,
   since: '2026-03-20',
   every: 'day',
-  account: { start: 5000, value: 5100, cash: 4000, highest: 5200, drawdown: 0.0192 },
+  account: worth({ start: 5000, value: 5100, cash: 4000, highest: 5200, drawdown: 0.0192 }),
   saved: 20,
   network_fees: 1.3,
   positions: [{ ...LONG, id: `${key}-BTC`, size: 1000, entry_price: 50_300, price: 50_300 }],
@@ -238,7 +273,7 @@ const coinStrategy = (
 const COIN_STRATEGIES = [
   coinStrategy('breakout', 'Breakout'),
   coinStrategy('slow-short', 'Slow trend, both ways', {
-    account: { start: 5000, value: 4900, cash: 4900, highest: 5000, drawdown: 0.02 },
+    account: worth({ start: 5000, value: 4900, cash: 4900, highest: 5000, drawdown: 0.02 }),
     positions: [
       { ...LONG, id: 'short', side: 'short', size: 980, entry_price: 50_300, price: 50_300 },
     ],
@@ -313,12 +348,57 @@ const BOUGHT: WalletMoment = {
   result: null,
   closed_at: null,
 };
+/** Opened by hand on GMX, and without a stop. */
+const ON_GMX: WalletPosition = {
+  key: '0xaa',
+  symbol: 'ETH',
+  long: true,
+  size: 20,
+  entered_at: LAST_DAY,
+  entry: 1_600,
+  price: 1_590,
+  gain: -0.145,
+  costs: 0.02,
+  brings: 9.855,
+  tokens: 0.0125,
+  per_dollar: 0.0125,
+  liquidation: 905,
+  orders: [],
+  normal_day: 0.034,
+  sensible_stop: 1_545.6,
+};
+const STOP: WalletOrder = {
+  kind: 'stop',
+  price: 1_545.6,
+  share: 1,
+  frozen: false,
+  becomes: null,
+  leaves: false,
+};
+const CHANGED: WalletChange = {
+  id: 1,
+  position: ON_GMX.key,
+  symbol: 'ETH',
+  long: true,
+  change: 'stop',
+  amount: 1_545.6,
+  at: LAST_DAY,
+  state: 'placed',
+  why: null,
+  paid: null,
+  ended_at: null,
+};
 /** The newer version, with a breakout in every state. */
 const WALLET_TRADER: Trader = {
   silence: null,
   report: {
     ...WALLET_REPORT,
     moment_limits: { risk: 0.575, most: 40, least: 5 },
+    order_fee: 0.48,
+    other_positions: 1,
+    positions_problem: null,
+    positions: [ON_GMX, { ...ON_GMX, key: '0xbb', symbol: 'BTC', orders: [STOP] }],
+    changes: [CHANGED, { ...CHANGED, id: 2, state: 'failed', why: 'The price is past it' }],
     moments: [
       BOUGHT,
       { ...BOUGHT, hour: LAST_DAY - HOUR, hit_at: LAST_DAY, gain: -0.6 },
@@ -405,6 +485,7 @@ const CRYPTO: Crypto = {
   strategies: COIN_STRATEGIES,
   loss_limit: 0.25,
   wallet: WALLET,
+  wallets: [],
   trader: null,
   active: true,
   updated_at: LAST_DAY,
@@ -430,7 +511,13 @@ const CRYPTO: Crypto = {
       room_short: 3e7,
     },
   ],
-  account: { start: 25_000, value: 25_016.4, cash: 24_000, highest: 25_100, drawdown: 0.0033 },
+  account: worth({
+    start: 25_000,
+    value: 25_016.4,
+    cash: 24_000,
+    highest: 25_100,
+    drawdown: 0.0033,
+  }),
   positions: [LONG],
   trades: [
     {
@@ -444,7 +531,7 @@ const CRYPTO: Crypto = {
       gain: -2000,
       fees: 12.8,
       costs: -3.1,
-      liquidated: true,
+      closed_by: 'gmx',
       opened_at: LAST_DAY - 5 * DAY,
       closed_at: LAST_DAY - DAY,
     },
@@ -458,6 +545,7 @@ const PREVIEW: Preview = {
   fee: 1.8,
   cost_per_day: -1.4,
   liquidation_price: 1071.2,
+  loss_at_stop: null,
 };
 
 const STRATEGY_DAYS = Array.from({ length: 300 }, (_, i) =>
@@ -539,11 +627,36 @@ const COIN_RESULTS: CoinResults = {
   ],
 };
 
+const NO_DYDX: Dydx = {
+  active: false,
+  updated_at: null,
+  problem: null,
+  blocked: false,
+  most_risk: 0.05,
+  fees_known: false,
+  markets: [],
+  account: null,
+  positions: [],
+  trades: [],
+};
+
+const NO_BALANCES: Balances = {
+  since: null,
+  step: 300_000,
+  points: [],
+  highest: null,
+  lowest: null,
+  moves: [],
+};
+
 const ANSWERS: Record<string, unknown> = {
   '/crypto/strategies/results': COIN_RESULTS,
   '/strategies/results': STRATEGIES,
   '/crypto': CRYPTO,
   '/crypto/preview': PREVIEW,
+  '/crypto/stops': {},
+  '/crypto/strategies/trades': {},
+  '/dydx': NO_DYDX,
   '/strategies': [],
   '/market/quotes': QUOTES,
   '/signals': SIGNALS,
@@ -572,6 +685,7 @@ async function mockApi(page: Page, { acceptedKey = () => API_KEY, answers = {} }
     const answer = { ...ANSWERS, ...answers }[path];
     if (answer !== undefined) return route.fulfill({ json: answer });
     if (path.startsWith('/crypto/hours/')) return route.fulfill({ json: HOURS });
+    if (path.startsWith('/crypto/balances/')) return route.fulfill({ json: NO_BALANCES });
     if (path.startsWith('/history/') || path.startsWith('/crypto/history/'))
       return route.fulfill({ json: HISTORY });
     return route.fulfill({ status: 404, json: { error: `no answer for ${path}` } });
@@ -1044,13 +1158,15 @@ test.describe('crypto', () => {
   }
 
   test('shows the coin, the position and why an old one was closed', async ({ page }) => {
-    const { feeds } = await open(page, '/crypto');
-    await expect(page.getByRole('heading', { level: 1 })).toHaveText('BTC');
+    const { feeds } = await open(page, '/crypto/gmx');
+    await expect(headline(page)).toHaveText('By hand, GMX’s prices');
+    await expect(page.getByRole('heading', { level: 2, name: 'BTC' })).toBeVisible();
     await expect(page.locator('.last')).toHaveText('$50,300.00 +1.25%');
-    const row = page.getByRole('region', { name: 'Open crypto positions' }).locator('tbody tr');
+    const row = page.getByRole('region', { name: 'Open positions' }).locator('tbody tr');
     await expect(row).toContainText('Long, 2.9×');
-    await expect(row).toContainText('33,600.00 (−33.20%)');
+    await expect(row).toContainText('33,600.00−33.20%');
     await expect(row).toContainText('+$16.40');
+    await page.getByRole('tab', { name: 'History' }).click();
     await expect(page.getByRole('region', { name: 'Closed positions' })).toContainText(
       'GMX, too little left',
     );
@@ -1113,7 +1229,9 @@ test.describe('crypto', () => {
 
   test('closes a position', async ({ page }) => {
     const closed = { ...CRYPTO, positions: [] };
-    await open(page, '/crypto', { answers: { '/crypto/positions/pos-btc-long/close': closed } });
+    await open(page, '/crypto/gmx', {
+      answers: { '/crypto/positions/pos-btc-long/close': closed },
+    });
     await page.getByRole('button', { name: 'Close BTC long' }).click();
     await expect(page.getByText('No open positions.')).toBeVisible();
   });
@@ -1122,23 +1240,26 @@ test.describe('crypto', () => {
     page,
   }) => {
     await open(page, '/crypto');
-    const wallet = page.locator('section', { hasText: 'Your wallet on Arbitrum, view only' });
+    const wallet = page.locator('.account');
+    await expect(headline(page)).toHaveText('Trading wallet');
+    await expect(wallet.getByText('Real money', { exact: true })).toBeVisible();
     await expect(wallet).toContainText('0x1111…2222');
-    await expect(wallet).toContainText('9.01 ($9.01)');
     const row = wallet.locator('tbody tr');
     await expect(row).toContainText('+$100.00');
     await expect(row.getByRole('button')).toHaveCount(0);
+    await expect(page.getByRole('form')).toHaveCount(0);
+    await page.getByRole('tab', { name: 'Tokens' }).click();
+    await expect(row).toHaveText('USDC.eArbitrum$1.00+0.01%9.01$9.01');
 
     const problem = 'The Arbitrum node or GMX does not answer';
     const answers = { '/crypto': { ...CRYPTO, wallet: { ...WALLET, problem, positions: [] } } };
     await open(page, '/crypto', { answers });
     await expect(wallet).toContainText('The Arbitrum node or GMX does not answer.');
-    await expect(wallet).toContainText('No open positions on GMX.');
+    await expect(wallet).toContainText('No open positions.');
     await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, wallet: null } } });
-    await expect(
-      page.getByRole('heading', { name: 'Your paper account for crypto' }),
-    ).toBeVisible();
-    await expect(wallet).toHaveCount(0);
+    // Without a wallet there is only play money.
+    await expect(headline(page)).toHaveText('All play money');
+    await expect(wallet.getByText('Play money', { exact: true })).toBeVisible();
   });
 
   test('sells everything in the real wallet after a yes, and lets it trade again', async ({
@@ -1156,11 +1277,10 @@ test.describe('crypto', () => {
       '/crypto/wallet/resume': trader({}),
     };
     await open(page, '/crypto', { answers });
-    const wallet = page.locator('section', {
-      has: page.getByRole('heading', { name: 'Your wallet on Arbitrum', exact: true }),
-    });
+    const wallet = page.locator('.account');
     await expect(wallet).toContainText('+$1.50');
     await expect(wallet).toContainText('BTC target12.6%');
+    await page.getByRole('tab', { name: 'History' }).click();
     await expect(wallet).toContainText('Bought $7.03');
     await expect(wallet.getByRole('link', { name: 'Arbiscan' })).toHaveAttribute(
       'href',
@@ -1185,13 +1305,214 @@ test.describe('crypto', () => {
     await expect(wallet).toContainText('the fee would be up to $0.90.');
   });
 
+  test.describe('a position that was opened by hand on GMX', () => {
+    const PATH = '/crypto/wallet/positions/0xaa';
+    const held = (position: Partial<WalletPosition>, more: Partial<WalletReport> = {}): Crypto => ({
+      ...CRYPTO,
+      trader: {
+        silence: null,
+        report: {
+          ...WALLET_REPORT,
+          positions: [{ ...ON_GMX, ...position }],
+          other_positions: 0,
+          positions_problem: null,
+          order_fee: 0.48,
+          changes: [],
+          ...more,
+        },
+      },
+    });
+    const card = (page: Page) => page.getByRole('group', { name: 'ETH long on GMX' });
+    const dialog = (page: Page) => page.getByRole('dialog');
+    /** The changes that the page asks for. */
+    const wishes = (page: Page) => {
+      const sent: unknown[] = [];
+      page.on('request', (request) => {
+        if (request.url().endsWith(PATH)) sent.push(request.postDataJSON());
+      });
+      return sent;
+    };
+
+    test('gets a stop after a yes, with what it would lose', async ({ page }) => {
+      const answers = { '/crypto': held({}), [PATH]: held({ orders: [STOP] }) };
+      await open(page, '/crypto', { answers });
+      const sent = wishes(page);
+      await expect(card(page)).toContainText('It has no stop. You can lose all of the $9.86');
+      await expect(card(page)).toContainText('GMX closes it at905.00');
+      const set = card(page).getByRole('button', { name: 'Set a stop of ETH long' });
+      await set.click();
+      const price = dialog(page).getByLabel('Stop at, in dollars');
+      await expect(price).toHaveValue('1545.60');
+      await expect(dialog(page)).toContainText('one normal day’s move, 3.4%, from the entry');
+      await expect(dialog(page)).toContainText('This is real money. At 1,545.60 GMX closes all');
+      await expect(dialog(page)).toContainText('pays about $9.30. That is −$0.70');
+      await expect(dialog(page)).toContainText('also works when this server is down');
+      await expect(dialog(page)).toContainText('GMX does not promise that a stop works');
+      await expect(dialog(page)).toContainText('puts $0.48 of the wallet’s ether aside');
+
+      const yes = dialog(page).getByRole('button', { name: 'Set the stop' });
+      for (const [wrong, why] of [
+        ['1590', 'Type a price below 1,590.00'],
+        ['', 'Type a price below 1,590.00'],
+        ['900', 'GMX closes the position at about 905.00, so a stop there comes too late.'],
+      ] as const) {
+        await price.fill(wrong);
+        await expect(dialog(page)).toContainText(why);
+        await expect(yes).toBeDisabled();
+      }
+      await price.fill('1560');
+      await price.press('Enter');
+      await page.keyboard.press('Escape');
+      expect(sent).toEqual([]);
+      // What was typed before is forgotten.
+      await set.click();
+      await expect(price).toHaveValue('1545.60');
+      await price.fill('1560.5');
+      await yes.click();
+      await expect(dialog(page)).toHaveCount(0);
+      expect(sent).toEqual([{ change: 'stop', amount: 1560.5 }]);
+      await expect(card(page)).toContainText('Stop1,545.60 (−$0.70)');
+      await expect(card(page)).not.toContainText('It has no stop');
+    });
+
+    test('keeps its old stop until GMX has moved it', async ({ page }) => {
+      const change: WalletChange = { ...CHANGED, change: 'remove_stop', amount: null };
+      const { feeds } = await open(page, '/crypto', {
+        answers: {
+          '/crypto': held({ orders: [STOP] }),
+          [PATH]: held({ orders: [{ ...STOP, becomes: 1_560 }] }),
+        },
+      });
+      const sent = wishes(page);
+      await card(page)
+        .getByRole('button', { name: 'Move the stop of ETH long', exact: true })
+        .click();
+      await expect(dialog(page)).toContainText('Until then the old price counts');
+      await dialog(page).getByLabel('Stop at, in dollars').fill('1560');
+      await dialog(page).getByRole('button', { name: 'Move the stop', exact: true }).click();
+      await expect(card(page)).toContainText('Stop1,545.60, soon 1,560.00');
+
+      await card(page).getByRole('button', { name: 'Remove the stop of ETH long' }).click();
+      await expect(dialog(page)).toContainText('Without a stop you can lose all of the $9.86');
+      await dialog(page).getByRole('button', { name: 'Remove the stop' }).click();
+      await expect(dialog(page)).toHaveCount(0);
+      expect(sent).toEqual([{ change: 'stop', amount: 1560 }, { change: 'remove_stop' }]);
+
+      const show = (data: Crypto) => feeds[0]!.send(JSON.stringify({ type: 'crypto', data }));
+      show(held({ orders: [{ ...STOP, leaves: true }] }, { changes: [change] }));
+      await expect(card(page)).toContainText('Stop1,545.60, is being removed');
+      await expect(card(page).getByRole('status')).toHaveText('Remove the stop: this happens now.');
+      await expect(card(page).getByRole('button')).toHaveCount(0);
+      show(held({ orders: [{ ...STOP, share: 0.5 }] }));
+      await expect(card(page)).toContainText('Stop1,545.60 for 50% of it');
+      show(held({ orders: [{ ...STOP, frozen: true }] }));
+      await expect(card(page)).toContainText('GMX could not carry out an order of it');
+    });
+
+    test('takes a profit, and is closed in part or whole', async ({ page }) => {
+      await open(page, '/crypto', { answers: { '/crypto': held({}), [PATH]: held({}) } });
+      const sent = wishes(page);
+      await card(page).getByRole('button', { name: 'Set a take-profit of ETH long' }).click();
+      const yes = dialog(page).getByRole('button', { name: 'Set the take-profit' });
+      await expect(dialog(page)).toContainText('Type a price above 1,590.00');
+      await expect(yes).toBeDisabled();
+      await dialog(page).getByLabel('Take the profit at').fill('1700');
+      await expect(dialog(page)).toContainText('pays about $11.23. That is +$1.23');
+      await yes.click();
+      await card(page).getByRole('button', { name: 'Close half ETH long' }).click();
+      await expect(dialog(page)).toContainText('It closes $10.00 of the $20.00 at about 1,590.00');
+      await expect(dialog(page)).toContainText('so its leverage falls');
+      await dialog(page).getByRole('button', { name: 'Close 50% of it' }).click();
+      await card(page).getByRole('button', { name: 'Close all ETH long' }).click();
+      await expect(dialog(page)).toContainText('GMX pays about $9.86 to the wallet at 1,590.00');
+      await expect(dialog(page)).toContainText('That is −$0.15 for this position');
+      await page.keyboard.press('Enter');
+      await expect(dialog(page)).toHaveCount(0);
+      expect(sent).toEqual([
+        { change: 'take_profit', amount: 1700 },
+        { change: 'close', amount: 0.5 },
+      ]);
+
+      const error = 'The wallet has $0.40 of ether for fees, and this needs $1.30';
+      await page.route(`**/api/v1${PATH}`, (route) =>
+        route.fulfill({ status: 422, json: { error } }),
+      );
+      await card(page).getByRole('button', { name: 'Close all ETH long' }).click();
+      await dialog(page).getByRole('button', { name: 'Close all of it' }).click();
+      await expect(dialog(page).getByRole('alert')).toHaveText(error);
+    });
+
+    test('stays open when the wallet goes to cash, which the page says', async ({ page }) => {
+      await open(page, '/crypto', { answers: { '/crypto': held({}) } });
+      await page.getByRole('button', { name: 'Wallet to cash' }).click();
+      await expect(dialog(page)).toContainText('does not close what you have on GMX: ETH long.');
+      await page.keyboard.press('Escape');
+      await card(page).getByRole('button', { name: 'Close all ETH long' }).click();
+      await expect(dialog(page)).toContainText('Close all of ETH long on GMX?');
+    });
+
+    test('says what became of every change', async ({ page }) => {
+      const why = 'GMX did not do it. The price moved too far';
+      const changes: WalletChange[] = [
+        { ...CHANGED, id: 5, at: LAST_DAY + 5, state: 'asked', change: 'close', amount: 0.5 },
+        { ...CHANGED, id: 4, at: LAST_DAY + 4 },
+        { ...CHANGED, id: 6, at: LAST_DAY + 3.5, change: 'close', amount: 1, gone: true },
+        { ...CHANGED, id: 3, at: LAST_DAY + 3, state: 'ended', why: 'You changed it' },
+        { ...CHANGED, id: 2, at: LAST_DAY + 2, state: 'failed', change: 'close', amount: 1, why },
+        { ...CHANGED, id: 1, at: LAST_DAY + 1, state: 'done', paid: 9.12 },
+      ];
+      await open(page, '/crypto', { answers: { '/crypto': held({}, { changes }) } });
+      const table = page.getByRole('region', { name: 'What you changed on GMX' });
+      await expect(table.locator('tbody tr')).toHaveText([
+        /ETH longClose 50%Is being sent–$/,
+        /ETH longStop at 1,545\.60Waits at GMX–$/,
+        /ETH longClose allNot at GMX any more\. Looking up why–$/,
+        /ETH longStop at 1,545\.60Over\. You changed it–$/,
+        /ETH longClose all\s?Not done\. GMX did not do it\. The price moved too far–$/,
+        /ETH longStop at 1,545\.60Done\$9\.12$/,
+      ]);
+    });
+
+    test('has no buttons when the program cannot act', async ({ page }) => {
+      const silent = held({});
+      silent.trader!.silence = 'The program that trades the wallet does not answer';
+      const { feeds } = await open(page, '/crypto', { answers: { '/crypto': held({}) } });
+      const show = (data: Crypto) => feeds[0]!.send(JSON.stringify({ type: 'crypto', data }));
+      const buttons = page.getByRole('button', {
+        name: /stop of ETH|take-profit of ETH|^Close .*ETH/,
+      });
+      await expect(buttons).toHaveCount(4);
+      show(held({}, { live: false }));
+      await expect(buttons).toHaveCount(0);
+      await expect(card(page)).toBeVisible();
+      show(held({}));
+      await expect(buttons).toHaveCount(4);
+      show(silent);
+      await expect(buttons).toHaveCount(0);
+      const problem = 'GMX has replaced a contract';
+      show(held({}, { positions_problem: problem, other_positions: 1 }));
+      await expect(
+        page.getByText(`has trouble with your positions on GMX: ${problem}.`),
+      ).toBeVisible();
+      await expect(page.getByText('One more position on GMX can only be changed')).toBeVisible();
+      // An older program knows nothing of it, so the page shows what it can see on its own.
+      show(held({}, { positions: undefined, changes: undefined, other_positions: undefined }));
+      await expect(card(page)).toHaveCount(0);
+      await expect(page.getByRole('region', { name: 'Open positions' })).toBeVisible();
+      await expect(page.getByText('It has no stop')).toHaveCount(0);
+    });
+  });
+
   test('says when there is no account, no such coin, or no answer', async ({ page }) => {
     await open(page, '/crypto/DOGE');
-    await expect(page.getByRole('heading', { level: 1 })).toHaveText('DOGE cannot be traded here');
-    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, active: false } } });
+    await expect(page.getByRole('heading', { name: 'DOGE cannot be traded here' })).toBeVisible();
+    await open(page, '/crypto/nobody');
+    await expect(headline(page)).toHaveText('There is no account at this address');
+    const nothing = { ...CRYPTO, active: false, wallet: null, strategies: [] };
+    await open(page, '/crypto', { answers: { '/crypto': nothing } });
     await expect(page.getByText('This server has no paper account for crypto.')).toBeVisible();
     const problem = 'GMX does not answer';
-    await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, problem } } });
+    await open(page, '/crypto/play', { answers: { '/crypto': { ...CRYPTO, problem } } });
     await expect(page.getByText('can be wrong now. GMX does not answer.')).toBeVisible();
   });
 });
@@ -1324,7 +1645,7 @@ test.describe('crypto strategies', () => {
   }
 
   test('shows what they are worth and hold, and follows the live feed', async ({ page }) => {
-    const { feeds } = await open(page, '/crypto');
+    const { feeds } = await open(page, '/strategies/crypto');
     await expect(running(page)).toHaveText([
       /^Breakout\$5,100\.00\+\$100\.00BTC 19\.6%1\.9%RunsStop/,
       /^Slow trend, both ways\$4,900\.00−\$100\.00BTC −20%2%RunsStop/,
@@ -1391,7 +1712,7 @@ test.describe('crypto strategies', () => {
   });
 
   test('everything goes to cash only after a yes', async ({ page }) => {
-    await open(page, '/crypto', { answers: { '/crypto/cash': stopped('person') } });
+    await open(page, '/strategies/crypto', { answers: { '/crypto/cash': stopped('person') } });
     const sent = changes(page);
     const button = page.getByRole('button', { name: 'Everything to cash' });
     await button.click();
@@ -1404,7 +1725,6 @@ test.describe('crypto strategies', () => {
     await button.click();
     await dialog(page).getByRole('button', { name: 'Everything to cash' }).click();
     await expect(running(page).first()).toContainText('Stopped by you');
-    await expect(page.getByText('No open positions.')).toBeVisible();
     expect(sent.filter((path) => path.endsWith('/cash'))).toEqual(['/api/v1/crypto/cash']);
   });
 
@@ -1414,13 +1734,13 @@ test.describe('crypto strategies', () => {
       '/crypto/strategies/breakout/stop': one,
       '/crypto/strategies/breakout/resume': CRYPTO,
     };
-    await open(page, '/crypto', { answers });
+    await open(page, '/strategies/crypto', { answers });
     const sent = changes(page);
-    await page.getByRole('button', { name: 'Stop Breakout' }).click();
+    await running(page).getByRole('button', { name: 'Stop Breakout' }).click();
     await dialog(page).getByRole('button', { name: 'Stop and sell' }).click();
     await expect(running(page).first()).toContainText('Stopped by you');
     await expect(running(page).last()).toContainText('Runs');
-    await page.getByRole('button', { name: 'Resume Breakout' }).click();
+    await running(page).getByRole('button', { name: 'Resume Breakout' }).click();
     await dialog(page).getByRole('button', { name: 'Resume' }).click();
     await expect(running(page).first()).toContainText('Runs');
     expect(sent.filter((path) => path.includes('strategies'))).toEqual([
@@ -1430,12 +1750,12 @@ test.describe('crypto strategies', () => {
   });
 
   test('says when a stop has not sold everything yet, and shows how it is', async ({ page }) => {
-    await open(page, '/crypto');
+    await open(page, '/strategies/crypto');
     const error = 'Breakout is stopped, but GMX does not answer.';
     await page.route('**/api/v1/crypto/strategies/breakout/stop', (route) =>
       route.fulfill({ status: 503, json: { error } }),
     );
-    await page.getByRole('button', { name: 'Stop Breakout' }).click();
+    await running(page).getByRole('button', { name: 'Stop Breakout' }).click();
     const held = { ...COIN_STRATEGIES[0]!, stopped: { at: LAST_DAY, by: 'person' } };
     await page.route('**/api/v1/crypto', (route) =>
       route.fulfill({ json: { ...CRYPTO, strategies: [held, COIN_STRATEGIES[1]] } }),
@@ -1454,9 +1774,9 @@ test.describe('crypto strategies', () => {
   test('the hourly ones have a page of their own, without results by day', async ({ page }) => {
     // Also while the results of the daily ones cannot be read.
     const answers = { '/crypto': withMoments(), '/crypto/strategies/results': undefined };
-    await open(page, '/crypto', { answers });
+    await open(page, '/crypto/wave', { answers });
+    await page.getByRole('link', { name: 'Its rule and its results' }).click();
     await expect(page.getByText('Wave decides every hour.')).toBeVisible();
-    await page.getByRole('link', { name: 'Wave' }).click();
     await expect(page).toHaveTitle('Wave – Quant');
     await expect(page.getByText('It grew in past prices.')).toBeVisible();
     await expect(
@@ -1616,6 +1936,7 @@ test.describe('crypto strategies', () => {
   test('the wallet shows the breakouts that it bought and what they brought', async ({ page }) => {
     await open(page, '/crypto', { answers: { '/crypto': { ...CRYPTO, trader: WALLET_TRADER } } });
     await expect(page.getByText('It also buys the breakouts that you tell it to')).toBeVisible();
+    await page.getByRole('tab', { name: 'History' }).click();
     const table = page.getByRole('region', { name: 'Breakouts that you told the wallet to buy' });
     await expect(table.locator('tbody tr')).toHaveText([
       /ETHOpen\$17\.251,600\.001,552\.00\+\$0\.31–$/,
@@ -1643,13 +1964,15 @@ test.describe('crypto strategies', () => {
     await expect(moment(page)).toHaveCount(0);
   });
 
-  test('without strategies the page is as before', async ({ page }) => {
+  test('without strategies there are only the accounts by hand', async ({ page }) => {
     const answers = { '/crypto': { ...CRYPTO, strategies: [], loss_limit: null } };
-    await open(page, '/crypto', { answers });
-    await expect(
-      page.getByRole('heading', { name: 'Your paper account for crypto' }),
-    ).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Everything to cash' })).toHaveCount(0);
+    await open(page, '/crypto/play', { answers });
+    await expect(page.getByRole('navigation', { name: 'Accounts' }).getByRole('link')).toHaveText([
+      /^Trading wallet/,
+      /^All play money/,
+      /^By hand, GMX’s prices/,
+      /^By hand, dYdX’s prices–Off$/,
+    ]);
   });
 });
 
@@ -1934,6 +2257,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         '/markets',
         '/markets/NVDA',
         '/crypto',
+        '/crypto/play/ETH',
+        '/crypto/breakout',
         '/strategies',
         '/strategies/crypto',
         '/strategies/crypto/wave',
@@ -1955,6 +2280,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
         ['/', /^Close/],
         ['/', 'Stop trading'],
         ['/strategies/crypto/moments', /^Buy with the wallet/],
+        ['/crypto', /^Set a stop/],
+        ['/crypto', 'Close half ETH long'],
       ] as const) {
         await page.goto(path);
         await page.getByRole('button', { name }).click();

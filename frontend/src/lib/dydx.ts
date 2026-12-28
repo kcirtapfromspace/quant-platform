@@ -1,6 +1,6 @@
 import { queryOptions } from '@tanstack/react-query';
 import { apiGet, apiPost } from './apiClient';
-import type { Side, Worth } from './crypto';
+import type { Aim, AimWish, Side, Worth } from './crypto';
 import { LIVE, type Bar } from './queries';
 
 export interface DydxMarket {
@@ -73,6 +73,7 @@ export interface DydxPosition {
   funding: number;
   /** Dollars that are lost at the first stop. */
   risk: number;
+  target: Aim | null;
   opened_at: number;
 }
 
@@ -88,7 +89,7 @@ export interface DydxTrade {
   fees: number;
   funding: number;
   risk: number;
-  closed_by: 'person' | 'stop' | 'dydx';
+  closed_by: 'person' | 'stop' | 'target' | 'dydx';
   opened_at: number;
   closed_at: number;
 }
@@ -117,6 +118,7 @@ export interface DydxWish {
   /** What may be lost at the stop, as a part of the account. */
   risk: number;
   leverage: number;
+  target?: AimWish;
 }
 
 export interface DydxPreview {
@@ -171,11 +173,19 @@ export const openDydx = (id: string, wish: DydxWish) =>
 export const closeDydx = (id: string) =>
   apiPost<Dydx>(`/dydx/positions/${encodeURIComponent(id)}/close`, {});
 
+/** Null removes the target. */
+export const setDydxTarget = (id: string, target: AimWish | null) =>
+  apiPost<Dydx>(`/dydx/positions/${encodeURIComponent(id)}/target`, target);
+
 export const dydxToCash = () => apiPost<Dydx>('/dydx/cash', {});
 
 /** A stop that is a normal day's move away, at a round price. */
-export function suggestedStop({ price, normal_day }: DydxMarket, side: Side): number | null {
-  if (normal_day === null) return null;
+export function suggestedStop(
+  price: number,
+  normal_day: number | null | undefined,
+  side: Side,
+): number | null {
+  if (normal_day == null) return null;
   const step = 10 ** Math.floor(Math.log10(price)) / 200;
   const exact = price * (1 + (side === 'long' ? -normal_day : normal_day));
   return Number((Math.round(exact / step) * step).toFixed(4));

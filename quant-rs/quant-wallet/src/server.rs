@@ -1,6 +1,10 @@
 //! How the dashboard's server talks to the trader: it can look, ask for cash, let it trade again,
 //! and ask for a breakout by its coin and its hour. The trader finds out itself whether there was
-//! one. Nothing that is sent here can name an amount, a price or an address.
+//! one.
+//!
+//! For a position that the wallet has on GMX it can also name the price of a stop or of a
+//! take-profit, or the part to close. The trader checks all of them, and can only make a position
+//! smaller with them. Nothing that is sent here can name an address or an amount of money.
 
 use std::sync::Arc;
 
@@ -18,6 +22,7 @@ use tracing::error;
 use crate::{
     book::{State as Is, StopReason},
     chain::keccak,
+    gmx::{Change, Kind},
     trader::{moments::No, Trader, View},
 };
 
@@ -40,6 +45,7 @@ pub fn app(trader: Arc<Trader>, token: &str) -> Router {
         .route("/cash", post(cash))
         .route("/resume", post(resume))
         .route("/moment", post(moment))
+        .route("/position", post(position))
         .layer(from_fn_with_state(app.clone(), known))
         .with_state(app)
 }
@@ -81,7 +87,31 @@ struct Breakout {
 }
 
 async fn moment(State(app): State<App>, Json(wish): Json<Breakout>) -> Response {
-    match app.trader.buy_moment(&wish.symbol, wish.hour).await {
+    let done = app.trader.buy_moment(&wish.symbol, wish.hour).await;
+    answer(&app, done)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfPosition {
+    /// GMX's key of the position.
+    position: String,
+    change: String,
+    /// The price in dollars, or the part to close. Missing when something is removed.
+    amount: Option<f64>,
+}
+
+async fn position(State(app): State<App>, Json(wish): Json<OfPosition>) -> Response {
+    let Some(change) = Change::named(&wish.change, wish.amount) else {
+        let why = "The wallet's program knows no such change";
+        return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+    };
+    let done = app.trader.change_position(&wish.position, change).await;
+    answer(&app, done)
+}
+
+fn answer(app: &App, done: Result<(), No>) -> Response {
+    match done {
         Ok(()) => Json(app.trader.view()).into_response(),
         Err(No::Refused(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why).into_response(),
         Err(No::Broken(error)) => broken(&error),
@@ -126,6 +156,17 @@ fn figures(view: &View) -> String {
         ("moments_open", open().count() as f64),
         ("moment_past_its_stop_seconds", late as f64 / 1000.0),
     ];
+    // Before the first look there would be a false zero, and an alert would end too early.
+    if let Some(positions) = &view.positions {
+        let bare = (positions.iter()).filter(|position| {
+            let mut orders = position.orders.iter();
+            !orders.any(|order| order.kind == Kind::Stop && !order.leaves)
+        });
+        figures.push(("positions_open", positions.len() as f64));
+        figures.push(("positions_without_a_stop", bare.count() as f64));
+    }
+    let problem = view.positions_problem.is_some();
+    figures.push(("positions_problem", f64::from(problem)));
     // Before the first look the value would be a false zero.
     if let Some(at) = view.updated_at {
         figures.push(("value_dollars", view.value));

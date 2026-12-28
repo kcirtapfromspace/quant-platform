@@ -22,7 +22,8 @@ use quant_api::{
     balances, build_router,
     crypto::{self, Settings, StrategySettings},
     gmx::Gmx,
-    live,
+    live, networks,
+    node::{Block, Node},
     trader::Trader,
     AppState,
 };
@@ -44,6 +45,8 @@ struct Pretend {
     wallet_position: AtomicBool,
     /// Millionths of a dollar in the wallet.
     dollars: AtomicU64,
+    /// Whether the node of Ethereum answers.
+    ethereum_down: AtomicBool,
     /// Whether the price history from before GMX can be read.
     history_down: AtomicBool,
     /// Whether BTC rises on Coinbase, and has just left its range. Otherwise no price moves there.
@@ -51,6 +54,8 @@ struct Pretend {
 }
 
 const OWNER: &str = "1111111111111111111111111111111111111111";
+/// The wallet of another person, with letters that tell a mistake.
+const FRIEND: &str = "5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed";
 const SOL_MARKET: &str = "2222222222222222222222222222222222222222";
 const SOL: &str = "3333333333333333333333333333333333333333";
 /// The one that GMX really has.
@@ -240,13 +245,59 @@ async fn tokens() -> Json<Value> {
     ]}))
 }
 
+async fn day_changes() -> Json<Value> {
+    Json(json!([{ "tokenSymbol": "ETH", "open": 1_600.0, "close": 2_000.0 }]))
+}
+
+/// Answers a question that holds many: how much a wallet has of each token. The token without an
+/// address is ETH.
+fn count_tokens(data: &str, amount: impl Fn(&str, &str) -> i128) -> String {
+    let words: Vec<&str> = (0..(data.len() - 10) / 64)
+        .map(|n| &data[10 + 64 * n..74 + 64 * n])
+        .collect();
+    let number = |at: usize| usize::from_str_radix(words[at], 16).unwrap();
+    let count = number(1);
+    let answers = (0..count).map(|n| {
+        let place = 2 + number(2 + n) / 32;
+        let bytes = words[place + 4..place + 6].concat();
+        let (token, wallet) = (&words[place][24..], &bytes[32..72]);
+        let token = match &bytes[..8] {
+            "4d2301cc" => "",
+            "70a08231" => token,
+            other => panic!("a wallet is asked for {other}"),
+        };
+        [1, 64, 32, amount(token, wallet)].map(word).concat()
+    });
+    let places = (0..count).map(|n| word(32 * (count + 4 * n) as i128));
+    let list = [word(32), word(count as i128)].into_iter().chain(places);
+    list.chain(answers).collect()
+}
+
+fn is(token: &str, address: &str) -> bool {
+    token.eq_ignore_ascii_case(address.trim_start_matches("0x"))
+}
+
+/// The pretend Ethereum. Everybody has 1 ETH and 0.01 cbBTC there.
+async fn ethereum(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> impl IntoResponse {
+    if gmx.ethereum_down.load(Ordering::Relaxed) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    assert_eq!(
+        (&call["method"], &call["params"][1]),
+        (&json!("eth_call"), &json!("latest"))
+    );
+    let data = call["params"][0]["data"].as_str().unwrap();
+    let words = count_tokens(data, |token, _| match token {
+        "" => 10i128.pow(18),
+        token if is(token, "cbB7C0000aB88B473b1f5aFd9ef808440eed33Bf") => 1_000_000,
+        _ => 0,
+    });
+    Json(json!({ "jsonrpc": "2.0", "id": 1, "result": format!("0x{words}") })).into_response()
+}
+
 async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json<Value> {
     if gmx.chain_down.load(Ordering::Relaxed) {
         return Json(json!({ "error": { "code": -32000, "message": "node is down" } }));
-    }
-    if call["method"] == "eth_getBalance" {
-        assert_eq!(call["params"][0], format!("0x{OWNER}"));
-        return Json(json!({ "jsonrpc": "2.0", "id": 1, "result": "0x6f05b59d3b20000" }));
     }
     if call["method"] == "eth_gasPrice" {
         // 50 million for each of 5 million units are 0.00025 ether, or $0.50.
@@ -258,8 +309,9 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
     let data = call["params"][0]["data"].as_str().unwrap();
     assert_eq!(call["method"], "eth_call");
     // All that belongs to the wallet is asked about the same block.
-    let of_wallet = ["70a08231", "77cfb162", "42a6f8d3"].contains(&&data[2..10]);
+    let of_wallet = ["82ad56cb", "77cfb162", "42a6f8d3"].contains(&&data[2..10]);
     assert_eq!(call["params"][1], if of_wallet { "0x9" } else { "latest" });
+    let owns = data.contains(OWNER);
     let words = match &data[2..10] {
         "bd02d0f5" => word(setting(&data[10..])),
         "689031a2" => {
@@ -274,16 +326,16 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
             let impact = -change.abs() / 1000;
             [impact, price, 0, impact, 2 * impact, 0].map(word).concat()
         }
-        "70a08231" => {
-            assert_eq!(&data[34..], OWNER);
-            let token = call["params"][0]["to"].as_str().unwrap();
-            word(match token {
-                USDC_E => gmx.dollars.load(Ordering::Relaxed).into(),
-                USDC => 4_000,
-                _ => 0,
-            })
-        }
-        "77cfb162" if gmx.wallet_position.load(Ordering::Relaxed) => {
+        "82ad56cb" => count_tokens(data, |token, wallet| match (token, wallet) {
+            // Half a coin. The other wallet has only a quarter.
+            ("", OWNER) => 5 * 10i128.pow(17),
+            ("", _) => 25 * 10i128.pow(16),
+            (token, OWNER) if is(token, USDC_E) => gmx.dollars.load(Ordering::Relaxed).into(),
+            (token, OWNER) if is(token, USDC) => 4_000,
+            _ => 0,
+        }),
+        // Only the owner has one.
+        "77cfb162" if owns && gmx.wallet_position.load(Ordering::Relaxed) => {
             // A short of $300 in 2 coins with $100 behind it. The price has fallen from 150 to 100.
             let address = |hex: &str| format!("{hex:0>64}");
             let numbers = [
@@ -303,7 +355,7 @@ async fn chain(State(gmx): State<Arc<Pretend>>, Json(call): Json<Value>) -> Json
             [word(32), word(1), addresses, numbers.map(word).concat()].concat()
         }
         "77cfb162" => [word(32), word(0)].concat(),
-        "42a6f8d3" if gmx.wallet_position.load(Ordering::Relaxed) => {
+        "42a6f8d3" if owns && gmx.wallet_position.load(Ordering::Relaxed) => {
             let order = |kind: i128, size: i128, dollars: i128, price: i128, frozen: i128| {
                 let address = |hex: &str| format!("{hex:0>64}");
                 let mut order = vec![word(7), word(32 * 2)];
@@ -394,12 +446,24 @@ fn start(
     strategies: Option<StrategySettings>,
     trader: Option<Trader>,
 ) -> Arc<AppState> {
+    start_on(folder, address, wallet, strategies, trader, Vec::new())
+}
+
+fn start_on(
+    folder: &tempfile::TempDir,
+    address: &str,
+    wallet: Option<&str>,
+    strategies: Option<StrategySettings>,
+    trader: Option<Trader>,
+    networks: Vec<networks::On>,
+) -> Arc<AppState> {
     let state = AppState::new_with_key(":memory:", None, "", "", Some("secret".into()));
     let gmx = Gmx::new(Some(address.into()), Some(format!("{address}/chain"))).unwrap();
     let settings = Settings {
         start: 25_000.0,
         max_leverage: 3.0,
         wallet: wallet.map(|address| address.parse().unwrap()),
+        networks,
         strategies,
     };
     crypto::start(
@@ -431,6 +495,10 @@ async fn pretend_trader() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
             let mut told = hear.lock().unwrap();
             if path != "/status" {
                 told.push(format!("{method} {path} {body}").trim_end().to_owned());
+            }
+            if path == "/position" && body.contains("9999") {
+                let why = "A stop has to be below the price, which is 1500.00 now";
+                return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
             }
             if path == "/moment" && told.len() == 1 {
                 let why = "The breakout is over";
@@ -466,6 +534,7 @@ async fn begin_with(
         chain_down: AtomicBool::new(false),
         wallet_position: AtomicBool::new(false),
         dollars: AtomicU64::new(9_000_000),
+        ethereum_down: AtomicBool::new(false),
         history_down: AtomicBool::new(false),
         breaks_out: AtomicBool::new(breaks_out),
     });
@@ -477,6 +546,8 @@ async fn begin_with(
         .route("/markets", get(markets))
         .route("/tokens", get(tokens))
         .route("/chain", post(chain))
+        .route("/ethereum", post(ethereum))
+        .route("/prices/24h", get(day_changes))
         .with_state(gmx.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
@@ -532,7 +603,8 @@ async fn figure(state: &Arc<AppState>, name: &str) -> Option<f64> {
     let answer = live::metrics(State(state.clone())).await.into_response();
     let bytes = answer.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
-    for hidden in ["BTC", "ETH", "25000", "secret"] {
+    let friend = &FRIEND.to_lowercase()[..8];
+    for hidden in ["BTC", "ETH", "25000", "secret", &OWNER[..8], friend] {
         assert!(!text.contains(hidden), "{hidden} in\n{text}");
     }
     text.lines()
@@ -731,7 +803,7 @@ async fn closes_a_position_that_runs_out_of_collateral_also_after_a_restart() {
     gmx.gmx.btc.store(limit as u64 - 1, Ordering::Relaxed);
     gmx.state = new_state(&gmx.folder, &gmx.address);
     let view = gmx.until(|view| view["trades"][0].is_object()).await;
-    assert_eq!(view["trades"][0]["liquidated"], true);
+    assert_eq!(view["trades"][0]["closed_by"], "gmx");
     assert!(view["positions"].as_array().unwrap().is_empty());
     let (cash, gain) = (
         &view["account"]["cash"],
@@ -758,6 +830,189 @@ async fn closes_a_position_that_runs_out_of_collateral_also_after_a_restart() {
     let nearest = "quant_crypto_forced_close_distance_ratio";
     assert_eq!(figure(&gmx.state, nearest).await, None);
     assert!((-10_000.0..-9_900.0).contains(&gain), "{gain}");
+}
+
+fn with(mut wish: Value, name: &str, value: Value) -> Value {
+    wish[name] = value;
+    wish
+}
+
+#[tokio::test]
+async fn a_stop_closes_by_itself_and_can_follow_the_price() {
+    let gmx = started().await;
+    let order = with(
+        wish("with-a-stop", "long", 10_000.0, 3.0),
+        "stop",
+        json!(49_000.0),
+    );
+    let (_, preview) = gmx.send("POST", "/preview", order.clone()).await;
+    // 2% of $30,000, two fees of $30, and $30 for the effect on the market on the way in.
+    near(&preview["loss_at_stop"], 600.0 + 60.0 + 29.4);
+    let (status, view) = gmx.send("POST", "/positions", order).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let position = &view["positions"][0];
+    assert_eq!(
+        (&position["stop"], &position["trailing"]),
+        (&json!(49_000.0), &json!(false))
+    );
+    near(&position["lost_at_stop"], 600.0 - 0.6);
+    near(&view["account"]["exposure"]["at_stops"], 600.0 - 0.6);
+    near(&view["account"]["exposure"]["without_stop"], 0.0);
+
+    // It moves closer and follows from here on, but it never moves away.
+    let closer = json!({ "stop": 49_500.0, "trailing": true });
+    let (status, view) = gmx
+        .send("POST", "/positions/with-a-stop/stop", closer)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["positions"][0]["stop"], 49_500.0);
+    let away = json!({ "stop": 49_000.0 });
+    let (status, view) = gmx.send("POST", "/positions/with-a-stop/stop", away).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(view["error"].as_str().unwrap().contains("closer"));
+
+    // $500 away when it was set, so it stays four times that behind the best price.
+    gmx.gmx.btc.store(55_000, Ordering::Relaxed);
+    gmx.until(|view| view["positions"][0]["stop"] == 53_000.0)
+        .await;
+    gmx.gmx.btc.store(52_000, Ordering::Relaxed);
+    let view = gmx.until(|view| len(&view["positions"]) == 0).await;
+    assert_eq!(view["trades"][0]["closed_by"], "stop");
+    // The price jumped over the stop: 4% of $30,000, two fees and twice the effect on the market.
+    near(&view["trades"][0]["gain"], 1_200.0 - 60.0 - 60.0);
+}
+
+#[tokio::test]
+async fn a_target_closes_half_once_and_a_new_one_the_rest() {
+    let mut gmx = started().await;
+    let target = json!({ "from": 56_000.0, "to": 54_000.0, "then": "half" });
+    let order = with(
+        wish("with-a-target", "long", 10_000.0, 3.0),
+        "target",
+        target,
+    );
+    let (status, view) = gmx.send("POST", "/positions", order).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    // It begins where the price comes first.
+    let expected = json!({ "from": 54_000.0, "to": 56_000.0, "then": "half", "reached_at": null });
+    assert_eq!(view["positions"][0]["target"], expected);
+
+    // Another server knows it too.
+    gmx.restart_as(new_state);
+    gmx.gmx.btc.store(55_000, Ordering::Relaxed);
+    let view = gmx.until(|view| view["trades"][0].is_object()).await;
+    let (rest, sold) = (&view["positions"][0], &view["trades"][0]);
+    assert_eq!(
+        (&rest["id"], &sold["closed_by"]),
+        (&json!("with-a-target"), &json!("target"))
+    );
+    near(&rest["size"], 15_000.0);
+    near(&rest["payment"], 5_000.0);
+    near(&sold["size"], 15_000.0);
+    near(&sold["gain"], 1_500.0 - 30.0 - 30.0);
+    near(&view["account"]["cash"], 20_000.0 + 1_440.0);
+    assert!(rest["target"]["reached_at"].is_i64());
+
+    // The price is still there, and nothing more is closed.
+    let since = view["updated_at"].as_i64();
+    let view = gmx.until(|view| view["updated_at"].as_i64() > since).await;
+    assert_eq!((len(&view["positions"]), len(&view["trades"])), (1, 1));
+
+    let path = "/positions/with-a-target/target";
+    let only_shown = json!({ "from": 57_000.0, "to": 57_000.0, "then": "show" });
+    let (status, view) = gmx.send("POST", path, only_shown).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["positions"][0]["target"]["reached_at"], json!(null));
+    gmx.gmx.btc.store(58_000, Ordering::Relaxed);
+    let reached = |view: &Value| view["positions"][0]["target"]["reached_at"].is_i64();
+    let view = gmx.until(reached).await;
+    near(&view["positions"][0]["size"], 15_000.0);
+
+    let all = json!({ "from": 60_000.0, "to": 61_000.0, "then": "all" });
+    assert_eq!(gmx.send("POST", path, all).await.0, StatusCode::OK);
+    gmx.gmx.btc.store(60_000, Ordering::Relaxed);
+    let view = gmx.until(|view| len(&view["positions"]) == 0).await;
+    assert_eq!(view["trades"][0]["closed_by"], "target");
+    near(&view["trades"][0]["gain"], 3_000.0 - 30.0 - 30.0);
+    near(&view["account"]["cash"], 25_000.0 + 1_440.0 + 2_940.0);
+}
+
+#[tokio::test]
+async fn refuses_stops_and_targets_that_make_no_sense() {
+    let gmx = started().await;
+    let order = |side: &str| wish("not-this-one", side, 10_000.0, 3.0);
+    let target = |from: f64, to: f64| json!({ "from": from, "to": to, "then": "all" });
+    for (order, reason) in [
+        (
+            with(order("long"), "stop", json!(50_100.0)),
+            "has to be below the price of $50000.00",
+        ),
+        (
+            with(order("short"), "stop", json!(49_900.0)),
+            "has to be above",
+        ),
+        (with(order("long"), "stop", json!(49_900.0)), "by chance"),
+        (with(order("long"), "stop", json!(-1.0)), "needs a stop"),
+        (
+            with(order("long"), "stop", json!(47_900.0)),
+            "The most is 5% of the account, $1250.00",
+        ),
+        (
+            with(
+                wish("not-this-one", "long", 100.0, 3.0),
+                "stop",
+                json!(33_000.0),
+            ),
+            "GMX would close this position at",
+        ),
+        (
+            with(order("long"), "target", target(49_000.0, 52_000.0)),
+            "The target of a long has to be above the price of $50000.00",
+        ),
+        (
+            with(order("short"), "target", target(49_000.0, 52_000.0)),
+            "The target of a short has to be below",
+        ),
+    ] {
+        for path in ["/preview", "/positions"] {
+            let (status, answer) = gmx.send("POST", path, order.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reason}");
+            let text = answer["error"].as_str().unwrap();
+            assert!(text.contains(reason), "{text} does not say: {reason}");
+        }
+    }
+    for path in [
+        "/positions/not-this-one/stop",
+        "/positions/not-this-one/target",
+    ] {
+        let body = json!({ "stop": 1.0, "from": 1.0, "to": 1.0, "then": "all" });
+        assert_eq!(gmx.send("POST", path, body).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(len(&gmx.view().await["positions"]), 0);
+}
+
+#[tokio::test]
+async fn an_open_position_gets_a_stop_and_a_target_later_and_loses_a_target_again() {
+    let gmx = started().await;
+    // It has more at risk than a new one may have, and every stop makes it safer.
+    let order = wish("without-a-stop", "short", 10_000.0, 3.0);
+    let (_, view) = gmx.send("POST", "/positions", order).await;
+    near(&view["account"]["exposure"]["without_stop"], 30_000.0);
+    let stop = json!({ "stop": 55_000.0 });
+    let (status, view) = gmx
+        .send("POST", "/positions/without-a-stop/stop", stop)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["positions"][0]["stop"], 55_000.0);
+    near(&view["account"]["exposure"]["without_stop"], 0.0);
+
+    let path = "/positions/without-a-stop/target";
+    let target = json!({ "from": 40_000.0, "to": 42_000.0, "then": "show" });
+    let (_, view) = gmx.send("POST", path, target).await;
+    assert_eq!(view["positions"][0]["target"]["from"], 42_000.0);
+    let (status, view) = gmx.send("POST", path, json!(null)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["positions"][0]["target"], json!(null));
 }
 
 #[tokio::test]
@@ -1001,13 +1256,33 @@ async fn strategies_trade_once_a_day_with_their_own_money() {
             5_000.0 - size * 0.003 - 0.5 * orders,
         );
     }
+    // None of them has a target, and all of them get out somewhere.
+    for key in ["breakout", "momentum", "slow", "slow-short"] {
+        for position in strategy(&view, key)["positions"].as_array().unwrap() {
+            let (way, long) = (&position["way_out"], position["side"] == "long");
+            assert_eq!(
+                (&position["target"], &way["below"]),
+                (&json!(null), &json!(long))
+            );
+            let midnight = seconds(today() + Days::new(1)) * 1000;
+            assert_eq!(way["at"], midnight, "{key}");
+            // Their prices are the ones of the pretend days, far from the pretend price of now.
+            let last = close(position["symbol"].as_str().unwrap(), today() - Days::new(1));
+            let away = number(&way["price"]) / last - 1.0;
+            assert!(if long { away < 0.0 } else { away > 0.0 }, "{key} {away}");
+        }
+    }
+    let (_, records) = gmx.send("GET", "/strategies/trades", json!(null)).await;
+    assert_eq!(records["slow"]["orders"], strategy(&view, "slow")["orders"]);
+    assert_eq!(len(&records["slow"]["trades"]), 0);
+
     // The account of the owner has nothing to do with it.
     near(&view["account"]["cash"], 25_000.0);
 
     // A restart on the same day trades nothing, and forgets nothing.
     gmx.state = new_state_with_strategies(&gmx.folder, &gmx.address);
     let again =
-        gmx.until(|view| all_decided(view) && strategy(view, "slow")["account"].is_object());
+        gmx.until(|view| all_decided(view) && strategy(view, "slow-short")["account"].is_object());
     let again = again.await;
     for key in ["breakout", "slow-short"] {
         for part in ["orders", "targets", "network_fees", "decided"] {
@@ -1028,6 +1303,8 @@ async fn strategies_trade_once_a_day_with_their_own_money() {
         .await;
     let (before, after) = (strategy(&view, "slow"), strategy(&later, "slow"));
     assert_eq!(len(&after["orders"]), 2);
+    let (_, records) = gmx.send("GET", "/strategies/trades", json!(null)).await;
+    assert_eq!(records["slow"]["trades"][0]["closed_by"], "rule");
     let sale = &after["orders"][0];
     assert!(number(&sale["size"]) < 0.0 && sale["symbol"] == "BTC");
     // 60% more on the coins that it had, without the costs.
@@ -1229,15 +1506,19 @@ impl Fixture {
         self.send("POST", &path, json!({})).await
     }
 
+    fn restart(&mut self) {
+        self.restart_as(new_state_with_strategies);
+    }
+
     /// Another server with the files as they are now. The one before never ends in these tests, so it
     /// keeps files of its own.
-    fn restart(&mut self) {
+    fn restart_as(&mut self, new_state: fn(&tempfile::TempDir, &str) -> Arc<AppState>) {
         let folder = tempfile::TempDir::new().unwrap();
         for file in std::fs::read_dir(self.folder.path()).unwrap() {
             let file = file.unwrap();
             std::fs::copy(file.path(), folder.path().join(file.file_name())).unwrap();
         }
-        self.state = new_state_with_strategies(&folder, &self.address);
+        self.state = new_state(&folder, &self.address);
         self.folder = folder;
     }
 
@@ -1584,6 +1865,63 @@ async fn the_wallet_hears_only_the_coin_and_the_hour_of_a_moment() {
     assert_eq!(told.lock().unwrap().len(), 2);
 }
 
+#[tokio::test]
+async fn the_wallet_hears_only_the_kind_and_the_amount_of_a_change_of_a_position() {
+    let fixture = started().await;
+    let stop = json!({ "change": "stop", "amount": 1_400.5 });
+    let (status, _) = fixture
+        .send("POST", "/wallet/positions/0xaa", stop.clone())
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "there is no wallet here");
+
+    let (address, told) = pretend_trader().await;
+    let folder = tempfile::TempDir::new().unwrap();
+    let trader = Trader::new(address, "a token".into()).unwrap();
+    let state = start(&folder, &fixture.address, None, None, Some(trader));
+    let fixture = Fixture {
+        folder,
+        gmx: fixture.gmx.clone(),
+        address: fixture.address.clone(),
+        state,
+    };
+    let send = |body: Value| fixture.send("POST", "/wallet/positions/0xaa", body);
+    for more in ["receiver", "to", "size", "collateral", "leverage", "market"] {
+        let mut wish = stop.clone();
+        wish[more] = json!("0xabc");
+        assert_eq!(send(wish).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    for wrong in [json!({}), json!({ "change": "stop", "amount": "all" })] {
+        assert_eq!(send(wrong).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert!(told.lock().unwrap().is_empty());
+
+    let (status, view) = send(stop).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["trader"]["report"]["told"], 1);
+    assert_eq!(
+        send(json!({ "change": "remove_stop" })).await.0,
+        StatusCode::OK
+    );
+    // The wallet's own reason reaches the person who asked.
+    let (status, answer) = send(json!({ "change": "stop", "amount": 9999 })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .contains("below the price"));
+    let wish = |amount: &str, change: &str| {
+        format!(
+            "POST /position {{\"amount\":{amount},\"change\":\"{change}\",\"position\":\"0xaa\"}}"
+        )
+    };
+    let wishes = [
+        wish("1400.5", "stop"),
+        wish("null", "remove_stop"),
+        wish("9999.0", "stop"),
+    ];
+    assert_eq!(*told.lock().unwrap(), wishes);
+}
+
 // ── What the accounts were worth over time ────────────────────────────────────
 
 /// Writes the history of these accounts, in the file next to them.
@@ -1593,6 +1931,231 @@ fn with_history(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
     let state = start(folder, address, Some(&owner), money, None);
     balances::start(state.clone(), &folder.path().join("history.db")).unwrap();
     state
+}
+
+/// With the owner's wallet, and with Ethereum turned on.
+fn with_ethereum(folder: &tempfile::TempDir, address: &str) -> Arc<AppState> {
+    let ethereum = networks::On {
+        node: Some(format!("{address}/ethereum")),
+        ..networks::On::read("ethereum").unwrap()
+    };
+    let owner = format!("0x{OWNER}");
+    let state = start_on(folder, address, Some(&owner), None, None, vec![ethereum]);
+    balances::start(state.clone(), &folder.path().join("history.db")).unwrap();
+    state
+}
+
+#[tokio::test]
+async fn a_connected_wallet_can_be_looked_at_on_every_network_that_is_on() {
+    let mut gmx = begin(with_ethereum).await;
+    let wish = json!({ "address": format!("0x{}", FRIEND.to_lowercase()), "name": " Savings " });
+    let (status, view) = gmx.send("POST", "/wallets", wish.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let new = &view["wallets"][0];
+    assert_eq!(
+        (&new["name"], &new["place"]),
+        (&json!("Savings"), &json!(1))
+    );
+    // It is written with the letters that tell a mistake, whatever was pasted.
+    assert_eq!(new["address"], format!("0x{FRIEND}"));
+    assert_eq!(new["updated_at"], json!(null));
+
+    // It is looked at right away and not in the next minute.
+    let read = |view: &Value| view["wallets"][0]["updated_at"].is_i64();
+    let view = gmx.until(read).await;
+    let wallet = &view["wallets"][0];
+    // A quarter of an ETH at $2,000 on Arbitrum. On Ethereum a whole one, and 0.01 BTC at $50,000.
+    near(&wallet["value"], 500.0 + 2_000.0 + 500.0);
+    let holdings: Vec<_> = (wallet["holdings"].as_array().unwrap().iter())
+        .map(|h| {
+            (
+                h["symbol"].as_str().unwrap(),
+                h["network"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(holdings[0], ("ETH", "ethereum"));
+    assert!(holdings.contains(&("cbBTC", "ethereum")) && holdings.contains(&("ETH", "arbitrum")));
+    near(&wallet["holdings"][0]["price"], 2_000.0);
+    near(&wallet["holdings"][0]["day_change"], 0.25);
+    let networks: Vec<_> = (wallet["networks"].as_array().unwrap().iter())
+        .map(|n| (n["name"].as_str().unwrap(), n["state"].as_str().unwrap()))
+        .collect();
+    let expected = [
+        ("Arbitrum", "counted"),
+        ("Ethereum", "counted"),
+        ("Base", "off"),
+    ];
+    assert_eq!(networks, expected);
+    near(&wallet["exposure"]["without_stop"], 3_000.0);
+    // Real and play money have nothing to do with each other.
+    near(&view["account"]["value"], 25_000.0);
+
+    let id = wallet["id"].as_str().unwrap().to_owned();
+    let key = format!("0x{}", "ab".repeat(32));
+    let mistake = format!("0x{}D", &FRIEND[..39]);
+    let owner = format!("0x{OWNER}");
+    let same = wish["address"].as_str().unwrap();
+    for (address, name, reason) in [
+        (same, "Again", "already have this wallet, as Savings"),
+        (
+            &owner,
+            "Mine",
+            "already have this wallet, as Trading wallet",
+        ),
+        (&mistake, "Wrong", "has a mistake in it"),
+        (&key, "A key", "Never paste a key"),
+        ("vitalik.eth", "A name", "0x and 40 digits"),
+    ] {
+        let wish = json!({ "address": address, "name": name });
+        let (status, answer) = gmx.send("POST", "/wallets", wish).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reason}");
+        let text = answer["error"].as_str().unwrap();
+        assert!(text.contains(reason) && !text.contains("abab"), "{text}");
+    }
+
+    let named = json!({ "name": "Cold storage" });
+    let path = format!("/wallets/{id}/name");
+    assert_eq!(gmx.send("POST", &path, named).await.0, StatusCode::OK);
+    for name in ["", "  ", "two\nlines", &"x".repeat(41)] {
+        let (status, _) = gmx.send("POST", &path, json!({ "name": name })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let order = json!({ "ids": [id, "wallet"] });
+    let (_, view) = gmx.send("POST", "/wallets/order", order).await;
+    assert_eq!(
+        (&view["wallets"][0]["place"], &view["wallet"]["place"]),
+        (&json!(0), &json!(1))
+    );
+    let order = json!({ "ids": ["wallet"] });
+    let (status, _) = gmx.send("POST", "/wallets/order", order).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    gmx.restart_as(with_ethereum);
+    let view = gmx.until(read).await;
+    assert_eq!(view["wallets"][0]["name"], "Cold storage");
+    assert_eq!(
+        (&view["wallets"][0]["place"], &view["wallet"]["place"]),
+        (&json!(0), &json!(1))
+    );
+    // Nothing that is measured for the monitoring names a wallet.
+    assert_eq!(
+        figure(&gmx.state, "quant_crypto_positions").await,
+        Some(0.0)
+    );
+
+    let gone = json!({ "keep_history": false });
+    let (status, answer) = gmx
+        .send("POST", "/wallets/wallet/remove", gone.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer["error"]
+        .as_str()
+        .unwrap()
+        .contains("stays on the list"));
+    let path = format!("/wallets/{id}/remove");
+    let (status, view) = gmx.send("POST", &path, gone.clone()).await;
+    assert_eq!((status, len(&view["wallets"])), (StatusCode::OK, 0));
+    assert_eq!(gmx.send("POST", &path, gone).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_network_that_does_not_answer_is_named_and_leaves_a_gap() {
+    let gmx = begin(with_history).await;
+    // The same files with Ethereum turned on, which is silent from the start.
+    gmx.gmx.ethereum_down.store(true, Ordering::Relaxed);
+    let mut gmx = gmx;
+    gmx.restart_as(with_ethereum);
+    let read = |view: &Value| view["wallet"]["updated_at"].is_i64();
+    let view = gmx.until(read).await;
+    assert_eq!(view["wallet"]["networks"][1]["state"], "silent");
+    near(&view["wallet"]["value"], 1_009.0);
+    // This value is too small, so nobody writes it down.
+    let before = len(&gmx.history("wallet").await["points"]);
+    balances::note(&gmx.state).await.unwrap();
+    assert_eq!(len(&gmx.history("wallet").await["points"]), before);
+
+    gmx.gmx.ethereum_down.store(false, Ordering::Relaxed);
+    gmx.restart_as(with_ethereum);
+    let view = gmx.until(read).await;
+    assert_eq!(view["wallet"]["networks"][1]["state"], "counted");
+    near(&view["wallet"]["value"], 1_009.0 + 2_500.0);
+}
+
+#[tokio::test]
+async fn an_error_of_a_node_does_not_repeat_whose_wallet_it_was() {
+    // Nodes like to answer with the question, and what comes of it goes to the log.
+    let repeat = |Json(call): Json<Value>| async move {
+        Json(json!({ "error": { "code": -32000, "message": call.to_string() } }))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/key-of-the-operator", post(repeat));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let wallet = FRIEND.to_lowercase();
+    for (address, reason) in [
+        (format!("{address}/key-of-the-operator"), "-32000"),
+        (format!("{address}/nothing-of-the-operator"), "404"),
+        ("http://127.0.0.1:9/of-the-operator".into(), "error sending"),
+    ] {
+        let node = Node::new("Ethereum", address).unwrap();
+        let friend = format!("0x{wallet}").parse().unwrap();
+        let tokens = std::iter::empty();
+        let answer = node.balances(&friend, tokens, &Block::newest()).await;
+        let error = format!("{:#}", answer.unwrap_err());
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.to_lowercase().contains(&wallet[..8]) && !error.contains("operator"));
+    }
+}
+
+#[tokio::test]
+async fn the_history_of_a_wallet_goes_with_it_or_waits_for_it() {
+    let gmx = begin(with_ethereum).await;
+    let connect = || async {
+        let wish = json!({ "address": format!("0x{FRIEND}"), "name": "Savings" });
+        let (status, view) = gmx.send("POST", "/wallets", wish).await;
+        assert_eq!(status, StatusCode::OK, "{view}");
+        view["wallets"][0]["id"].as_str().unwrap().to_owned()
+    };
+    let remove = |id: String, keep: bool| {
+        let (gmx, path) = (&gmx, format!("/wallets/{id}/remove"));
+        async move {
+            let body = json!({ "keep_history": keep });
+            assert_eq!(gmx.send("POST", &path, body).await.0, StatusCode::OK);
+        }
+    };
+    gmx.until_history("wallet", 1).await;
+    let id = connect().await;
+    let first = gmx.until_history(&id, 1).await;
+    near(&first["points"][0]["value"], 3_000.0);
+    let both = gmx.until_history("real", 1).await;
+    near(&both["points"][0]["value"], 3_509.0 + 3_000.0);
+
+    remove(id.clone(), true).await;
+    assert_eq!(gmx.history(&id).await["points"], first["points"]);
+    let again = connect().await;
+    assert_eq!(again, id);
+    remove(id.clone(), false).await;
+    balances::note(&gmx.state).await.unwrap();
+    assert_eq!(len(&gmx.history(&id).await["points"]), 0);
+    let alone = gmx.until_history("real", 1).await;
+    near(&alone["points"][0]["value"], 3_509.0);
+    assert_ne!(connect().await, id);
+}
+
+#[tokio::test]
+async fn only_so_many_wallets_can_be_connected() {
+    let gmx = begin(with_history).await;
+    for n in 1..=21 {
+        let wish = json!({ "address": format!("0x{n:040}"), "name": format!("Number {n}") });
+        let (status, answer) = gmx.send("POST", "/wallets", wish).await;
+        if n <= 20 {
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(answer["error"].as_str().unwrap().contains("at most 20"));
+        }
+    }
 }
 
 impl Fixture {

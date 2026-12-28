@@ -28,6 +28,8 @@ pub(super) const SMALLEST_ORDER: f64 = 10.0;
 /// An hourly strategy says so when Coinbase has sent nothing new for this long.
 const OLDEST_HOUR: i64 = 2 * HOUR;
 const SHOWN_ORDERS: usize = 20;
+/// Orders and closed positions of each strategy, for those who ask for all of them.
+const RECORDS: usize = 500;
 
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS strategy (
@@ -150,6 +152,24 @@ pub struct Order {
     pub price: f64,
     pub fee: f64,
     pub network_fee: f64,
+}
+
+/// What a strategy has traded, newest first.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Records {
+    pub orders: Vec<Order>,
+    pub trades: Vec<Trade>,
+}
+
+/// Where the rule of a strategy gets out of a position at its next decision, whatever other prices
+/// do. A strategy has no target.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct WayOut {
+    pub price: f64,
+    /// Whether it gets out below this price, and not above it.
+    pub below: bool,
+    /// When it decides.
+    pub at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -342,12 +362,12 @@ impl Account {
         Ok(())
     }
 
-    fn orders(&self) -> Result<Vec<Order>> {
+    fn orders(&self, most: usize) -> Result<Vec<Order>> {
         let mut query = self
             .book
             .file
             .prepare("SELECT * FROM orders ORDER BY rowid DESC LIMIT ?1")?;
-        let orders = query.query_map([SHOWN_ORDERS as i64], |row| {
+        let orders = query.query_map([most as i64], |row| {
             Ok(Order {
                 at: row.get(0)?,
                 symbol: row.get(1)?,
@@ -412,6 +432,8 @@ pub(super) struct Runner {
     /// Held while it trades, so a person who stops it and the strategy take turns.
     pub account: Mutex<Account>,
     view: RwLock<StrategyView>,
+    /// The ways out by coin, and the decision after which they were worked out.
+    ways_out: RwLock<(Option<Until>, HashMap<String, WayOut>)>,
 }
 
 /// Opens the file of every strategy, next to that of the account.
@@ -457,6 +479,7 @@ pub(super) fn open(
             max_leverage,
             account: Mutex::new(account),
             view: RwLock::new(view),
+            ways_out: RwLock::default(),
         })
     };
     let daily = coin_rules().into_iter().map(|rule| {
@@ -552,10 +575,69 @@ impl Runner {
         if account.stopped.is_some() {
             return self.sell_everything(desk, account, prices).await;
         }
-        match self.plan(desk, account.decided)? {
-            Some(plan) => self.follow(desk, account, prices, plan).await,
-            None => Ok(()),
+        if let Some(plan) = self.plan(desk, account.decided)? {
+            self.follow(desk, account, prices, plan).await?;
         }
+        self.look_for_ways_out(desk, account).await
+    }
+
+    /// Works out where the rule gets out, once after each decision.
+    async fn look_for_ways_out(&self, desk: &Desk, account: &mut Account) -> Result<()> {
+        let done = |ways: &RwLock<(Option<Until>, _)>| {
+            ways.read().unwrap_or_else(PoisonError::into_inner).0 == account.decided
+        };
+        let Some(decided) = account.decided.filter(|_| !done(&self.ways_out)) else {
+            return Ok(());
+        };
+        let held: Vec<(String, f64)> = (account.book.positions.iter())
+            .map(|p| (p.symbol.clone(), worth(p, 1.0)))
+            .collect();
+        let works = desk.valued(&account.book)?.1;
+        let ways = match &self.rule {
+            Rule::Daily(rule) => {
+                let Some(closes) = desk.closes()? else {
+                    return Ok(());
+                };
+                let (says, closes) = (rule.key, closes.closes);
+                tokio::task::spawn_blocking(move || {
+                    let rule = coin_rules().into_iter().find(|rule| rule.key == says);
+                    let rule = rule.expect("a rule of the list");
+                    let share = |closes: &[f64]| {
+                        let targets = coins::targets(&rule, &[closes.to_vec()]);
+                        targets[0].last().copied().unwrap_or_default()
+                    };
+                    let at = decided.end() + 24 * HOUR;
+                    let coins = COINS.iter().zip(&closes);
+                    ways_out(&held, coins, at, share, |_, _| true)
+                })
+                .await?
+            }
+            Rule::Wave => {
+                let Some(hours) = desk.hours() else {
+                    return Ok(());
+                };
+                let at = decided.end() + HOUR;
+                tokio::task::spawn_blocking(move || {
+                    let closes: Vec<Vec<f64>> = (hours.coins.iter())
+                        .map(|hours| hours.iter().map(|hour| hour.close).collect())
+                        .collect();
+                    let share = |closes: &[f64]| wave(closes).last().copied().unwrap_or_default();
+                    // The other coins move its account too. With less than twice of what it trades
+                    // at all, nobody can say yet whether it would.
+                    let trades =
+                        |coins: f64, price: f64| wave_is_off(0.0, coins * price / works / 2.0);
+                    ways_out(&held, HOURLY_COINS.iter().zip(&closes), at, share, trades)
+                })
+                .await?
+            }
+            Rule::Moments => HashMap::new(),
+        };
+        let mut known = self
+            .ways_out
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        *known = (Some(decided), ways);
+        Ok(())
     }
 
     /// What the rule says, if there are prices that it has not decided with.
@@ -647,7 +729,9 @@ impl Runner {
             let turned = held * share <= 0.0;
             if turned && held != 0.0 {
                 let done = (share == 0.0).then_some((until, &target));
-                self.sell(desk, account, prices, symbol, 1.0, done).await?;
+                let rule = ClosedBy::Rule;
+                self.sell(desk, account, prices, symbol, 1.0, rule, done)
+                    .await?;
                 if share == 0.0 {
                     continue;
                 }
@@ -656,7 +740,8 @@ impl Runner {
             let done = (until, &target);
             if to < from {
                 let part = 1.0 - to / from;
-                self.sell(desk, account, prices, symbol, part, Some(done))
+                let rule = ClosedBy::Rule;
+                self.sell(desk, account, prices, symbol, part, rule, Some(done))
                     .await?;
             } else {
                 self.buy(desk, account, prices, to - from, leverage, done)
@@ -739,6 +824,7 @@ impl Runner {
     }
 
     /// Closes a part of a position. 1 is all of it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn sell(
         &self,
         desk: &Desk,
@@ -746,6 +832,7 @@ impl Runner {
         prices: &Prices,
         symbol: &str,
         part: f64,
+        by: ClosedBy,
         done: Option<(Until, &Target)>,
     ) -> Result<()> {
         let held = account.position(symbol).context("nothing to sell")?.clone();
@@ -762,7 +849,7 @@ impl Runner {
             .gmx
             .close(market, prices, long, held.held(), size)
             .await?;
-        let (trade, payout) = closed.close(price, fill, &rules, false, now());
+        let (trade, payout) = closed.close(price, fill, &rules, by, now());
         let order = Order {
             at: now(),
             symbol: symbol.into(),
@@ -784,11 +871,26 @@ impl Runner {
         account: &mut Account,
         prices: &Prices,
     ) -> Result<()> {
+        let by = match account.stopped {
+            Some(Stop {
+                by: StopReason::Loss,
+                ..
+            }) => ClosedBy::Rule,
+            _ => ClosedBy::Person,
+        };
         for position in account.book.positions.clone() {
-            self.sell(desk, account, prices, &position.symbol, 1.0, None)
+            self.sell(desk, account, prices, &position.symbol, 1.0, by, None)
                 .await?;
         }
         Ok(())
+    }
+
+    async fn records(&self) -> Result<Records> {
+        let account = self.account.lock().await;
+        Ok(Records {
+            orders: account.orders(RECORDS)?,
+            trades: account.book.trades(RECORDS, ClosedBy::Rule)?,
+        })
     }
 
     pub(super) async fn past(&self) -> Result<Past> {
@@ -802,9 +904,20 @@ impl Runner {
             true => moments::stops(account)?,
             false => HashMap::new(),
         };
-        let (positions, works) = desk.valued_with(&account.book, |id| stops.get(id).copied())?;
+        let ways = self.ways_out.read().unwrap_or_else(PoisonError::into_inner);
+        let (decided, ways) = &*ways;
+        let (positions, works) = desk.valued_with(&account.book, |position| {
+            let stop = stops.get(&position.id).copied();
+            let way_out = ways.get(&position.symbol).copied();
+            Exits {
+                stop,
+                trailing: stop.is_some(),
+                target: None,
+                way_out: way_out.filter(|_| *decided == account.decided),
+            }
+        })?;
         let (book, value) = (&account.book, works + account.saved);
-        let (orders, targets) = (account.orders()?, account.targets()?);
+        let (orders, targets) = (account.orders(SHOWN_ORDERS)?, account.targets()?);
         let moments = match self.asks() {
             true => Some(moments::view(desk, account, works)?),
             false => None,
@@ -861,6 +974,49 @@ impl Runner {
     }
 }
 
+/// For each coin that is held, the price at which `share` turns against the position when it is
+/// added to the closes. The rules say no less when the price is higher, so there is one such price.
+/// `held` is in coins, and `trades` tells whether a position of that size is sold at a price.
+fn ways_out<'a>(
+    held: &[(String, f64)],
+    closes: impl Iterator<Item = (&'a &'static str, &'a Vec<f64>)>,
+    at: i64,
+    share: impl Fn(&[f64]) -> f64,
+    trades: impl Fn(f64, f64) -> bool,
+) -> HashMap<String, WayOut> {
+    let mut ways = HashMap::new();
+    for (symbol, closes) in closes {
+        let held = held.iter().find(|(held, _)| held == symbol);
+        let (Some((symbol, coins)), Some(last)) = (held, closes.last()) else {
+            continue;
+        };
+        let mut next = closes.clone();
+        next.push(0.0);
+        let mut stays = |price: f64| {
+            *next.last_mut().expect("a price") = price;
+            share(&next) * coins > 0.0
+        };
+        let below = *coins > 0.0;
+        let (mut low, mut high) = (last / 10.0, last * 10.0);
+        if stays(low) == below || stays(high) != below {
+            continue;
+        }
+        while high / low > 1.0 + 1e-9 {
+            let middle = (low * high).sqrt();
+            if stays(middle) == below {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        let price = if below { high } else { low };
+        if trades(coins.abs(), price) {
+            ways.insert(symbol.clone(), WayOut { price, below, at });
+        }
+    }
+    ways
+}
+
 /// Dollars that a position moves with the price. Negative for a bet on a falling price.
 fn worth(position: &Position, price: f64) -> f64 {
     let worth = position.tokens * price;
@@ -903,6 +1059,15 @@ impl Desk {
     pub async fn resume_strategy(&self, key: &str) -> Result<CryptoView, ApiError> {
         self.runner(key)?.resume(self).await?;
         Ok(self.view())
+    }
+
+    /// What each strategy has traded, by its key.
+    pub async fn records(&self) -> Result<HashMap<&'static str, Records>, ApiError> {
+        let mut records = HashMap::new();
+        for runner in &self.runners {
+            records.insert(runner.key, runner.records().await?);
+        }
+        Ok(records)
     }
 
     /// Stops every strategy, and turns all positions of all paper accounts into cash.
@@ -1054,6 +1219,56 @@ mod tests {
 
     fn account(folder: &tempfile::TempDir) -> Account {
         Account::open(&folder.path().join("strategy-test.db"), 5_000.0).unwrap()
+    }
+
+    /// 120 days in which a price goes up by one dollar a day.
+    fn rising() -> Vec<f64> {
+        (0..120).map(|day| 100.0 + f64::from(day)).collect()
+    }
+
+    fn way_out(key: &str, closes: &[f64], coins: f64) -> Option<WayOut> {
+        let rule = coin_rules().into_iter().find(|rule| rule.key == key);
+        let rule = rule.unwrap();
+        let share = |closes: &[f64]| coins::targets(&rule, &[closes.to_vec()])[0][closes.len() - 1];
+        let held = [("BTC".to_string(), coins)];
+        let closes = [closes.to_vec(), closes.to_vec()];
+        let ways = ways_out(&held, COINS.iter().zip(&closes), 7, share, |_, _| true);
+        assert!(ways.len() <= 1);
+        ways.get("BTC").copied()
+    }
+
+    #[test]
+    fn a_rule_gets_out_exactly_where_it_turns() {
+        let closes = rising();
+        // The next day is the 121st. 28 days before it the price was 192, and that is the last of
+        // the three moves that turns.
+        let way = way_out("momentum", &closes, 1.0).unwrap();
+        assert!((way.price - 192.0).abs() < 1e-6 && way.below, "{way:?}");
+        assert_eq!(way.at, 7);
+        // Half of the four moves say no below the price of 90 days ago. One needs a year.
+        let way = way_out("slow-short", &closes, 1.0);
+        assert!(way.is_none_or(|way| way.price > 130.0), "{way:?}");
+        // A falling price turns when it is back above the one of 28 days ago.
+        let falling: Vec<f64> = closes.iter().rev().copied().collect();
+        let way = way_out("slow-short", &falling, -1.0).unwrap();
+        assert!(!way.below && way.price > falling[119], "{way:?}");
+        // Nothing is held, so there is nothing to get out of.
+        assert_eq!(
+            ways_out(&[], COINS.iter().zip(&[closes]), 7, |_| 1.0, |_, _| true).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_position_that_the_wave_would_leave_alone_has_no_way_out() {
+        let closes = [rising()];
+        let held = [("BTC".to_string(), 1.0)];
+        let share = |closes: &[f64]| closes[closes.len() - 1] - 150.0;
+        let way = |trades: fn(f64, f64) -> bool| {
+            ways_out(&held, COINS.iter().zip(&closes), 7, share, trades)
+        };
+        assert!((way(|_, _| true)["BTC"].price - 150.0).abs() < 1e-5);
+        assert!(way(|coins, price| coins * price > 151.0).is_empty());
     }
 
     #[test]

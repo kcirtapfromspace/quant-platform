@@ -5,6 +5,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::{
+    crypto::AimWish,
     dydx::{Bar, DydxView, OpenRequest, Preview, Wish},
     error::{ApiError, ApiResult},
     AppState,
@@ -60,6 +61,18 @@ pub async fn close(
 ) -> ApiResult<Json<DydxView>> {
     let desk = state.dydx.desk()?;
     let view = desk.close(&id).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(view))
+}
+
+/// Sets the target of a position. `null` takes it away.
+pub async fn set_target(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(wish): Json<Option<AimWish>>,
+) -> ApiResult<Json<DydxView>> {
+    let desk = state.dydx.desk()?;
+    let view = desk.set_target(&id, wish).await?;
     let _ = state.broadcast_tx.send(desk.event());
     Ok(Json(view))
 }

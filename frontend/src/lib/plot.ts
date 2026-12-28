@@ -82,7 +82,10 @@ export function roundNumbers(low: number, high: number, count: number): number[]
 }
 
 const DAY = 86_400_000;
+const HOUR = DAY / 24;
 const monthOf = (date: Date) => date.getUTCFullYear() * 12 + date.getUTCMonth();
+/** Shorter than a day, in milliseconds. */
+const parts = [12, 6, 3, 1].map((hours) => hours * HOUR);
 /** From rare to frequent. A label stands where one of these is new. */
 const periods: ((date: Date) => number)[] = [
   (date) => date.getUTCFullYear(),
@@ -93,13 +96,20 @@ const periods: ((date: Date) => number)[] = [
   (date) => Math.floor((date.getTime() / DAY + 3) / 7),
   (date) => Math.floor(date.getTime() / DAY / 3),
   (date) => Math.floor(date.getTime() / DAY),
+  ...parts.map((part) => (date: Date) => Math.floor(date.getTime() / part)),
 ];
+const DAYS = periods.length - parts.length - 1;
 const monthName = new Intl.DateTimeFormat('en-GB', { month: 'short', timeZone: 'UTC' });
 const dayName = new Intl.DateTimeFormat('en-GB', {
   day: 'numeric',
   month: 'short',
   timeZone: 'UTC',
 });
+
+const hourName = new Intl.DateTimeFormat('en-GB', { timeStyle: 'short', timeZone: 'UTC' });
+
+/** The labels are for days in UTC. This moves a time in seconds to where the day starts here. */
+export const onTheClock = (time: number) => time - new Date(time * 1000).getTimezoneOffset() * 60;
 
 /** Labels for the days from `first` to `last`: as many as fit, but at least the years. */
 export function dayLabels(times: number[], first: number, last: number, most: number) {
@@ -110,13 +120,23 @@ export function dayLabels(times: number[], first: number, last: number, most: nu
   const news = periods.map((period) =>
     dates.flatMap((_, i) => (i > 0 && isNew(period, i) ? [i] : [])),
   );
-  return (news.findLast((found) => found.length <= most) ?? news[0]!).map((i) => {
+  const chosen = Math.max(
+    news.findLastIndex((found) => found.length <= most),
+    0,
+  );
+  // The first time in a part of a day can be some minutes after its start.
+  const part = parts[chosen - DAYS - 1] ?? 1;
+  return news[chosen]!.map((i) => {
+    const date = dates[i]!;
     const year = isNew(periods[0]!, i);
-    const name = isNew(monthOf, i) ? monthName : dayName;
+    const isDay = isNew(periods[DAYS]!, i);
+    const name = isNew(monthOf, i) ? monthName : isDay ? dayName : hourName;
     return {
       at: start + i - 1,
       year,
-      text: year ? String(dates[i]!.getUTCFullYear()) : name.format(dates[i]),
+      text: year
+        ? String(date.getUTCFullYear())
+        : name.format(isDay ? date : Math.floor(date.getTime() / part) * part),
     };
   });
 }

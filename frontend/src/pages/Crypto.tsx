@@ -1,345 +1,419 @@
 import {
-  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
   useSuspenseQuery,
 } from '@tanstack/react-query';
-import { useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { AccountList } from '../components/AccountList';
+import { BalanceChart } from '../components/BalanceChart';
 import { Change } from '../components/Change';
 import { Choice } from '../components/Choice';
+import { CoinChart, type Plan } from '../components/CoinChart';
+import { ConfirmButton } from '../components/ConfirmButton';
+import { ConnectWallet } from '../components/ConnectWallet';
 import { DataTable, type Column } from '../components/DataTable';
-import { Exchanges } from '../components/Exchanges';
 import { Gain } from '../components/Gain';
-import { Line } from '../components/Line';
+import { readTarget, StopCell, TargetCell } from '../components/Guards';
 import { MomentNotice } from '../components/Moments';
-import PriceChart from '../components/PriceChart';
-import { Running } from '../components/Running';
+import { OrderBook } from '../components/OrderBook';
+import { CashButton, State, Switch } from '../components/Running';
 import { Section } from '../components/Section';
-import { WalletTrader } from '../components/WalletTrader';
+import { Tabs } from '../components/Tabs';
+import { DydxForm, GmxForm, hasStop, newDraft, stopOf } from '../components/TradeForm';
+import { WalletMoments } from '../components/WalletMoments';
+import { WalletPositions } from '../components/WalletPositions';
+import { WalletSettings } from '../components/WalletSettings';
+import { WalletSwitch, WalletTrader } from '../components/WalletTrader';
 import { WarningIcon } from '../components/WarningIcon';
-import { Worth } from '../components/Worth';
+import {
+  accountsOf,
+  DYDX,
+  GMX,
+  ordersOf,
+  PLAY,
+  positionsOf,
+  REAL,
+  together,
+  tradesOf,
+  usualAccount,
+  WALLET,
+  type Account,
+  type Order,
+  type Position,
+  type Trade,
+} from '../lib/accounts';
+import { stopsQuery } from '../lib/balances';
+import { shortAddress } from '../lib/browserWallets';
 import {
   closePosition,
-  coinHistoryQuery,
   cryptoQuery,
-  openPosition,
-  previewQuery,
+  strategyTradesQuery,
   type Coin,
   type Crypto,
-  type CryptoPosition,
-  type CryptoTrade,
-  type Side,
-  type Trader,
+  type Holding,
   type Wallet,
-  type Wish,
 } from '../lib/crypto';
-import { change, count, gain, moment, money, price, sentence } from '../lib/format';
-import type { Bar } from '../lib/queries';
+import {
+  closeDydx,
+  dydxQuery,
+  dydxToCash,
+  middleOf,
+  type Dydx,
+  type DydxMarket,
+} from '../lib/dydx';
+import { change, count, gain, moment, money, price, score, sentence } from '../lib/format';
+import type { Happening } from '../lib/marks';
 import { useRoute } from '../lib/router';
-import { useSettled } from '../lib/useSettled';
-import { Dydx } from './Dydx';
-import { COIN_STRATEGIES, coinAt, coinPath, isDydx } from '.';
+import { coinPath, coinStrategyPath, cryptoPath, cryptoPlace } from '.';
+
+const CHART = 'chart';
+
+/** What the page shows: one account, or all of a kind together. */
+interface Chosen {
+  key: string;
+  name: string;
+  real: boolean;
+  accounts: Account[];
+}
 
 export default function CryptoPage() {
   const { path } = useRoute();
-  return (
-    <>
-      <Exchanges dydx={isDydx(path)} />
-      {isDydx(path) ? <Dydx path={path} /> : <Gmx path={path} />}
-    </>
-  );
-}
-
-function Gmx({ path }: { path: string }) {
   const { data: crypto } = useSuspenseQuery(cryptoQuery);
-  const { account, coins } = crypto;
-  if (!crypto.active || !account) {
+  // Every other account can be shown without it.
+  const { data: dydx } = useQuery(dydxQuery);
+  const accounts = accountsOf(crypto, dydx);
+  const place = cryptoPlace(path);
+  const [firstCoin] = useState(place.symbol);
+  useEffect(() => {
+    // A link to a coin, as in the alerts, is about its chart.
+    if (firstCoin) document.getElementById(CHART)?.scrollIntoView();
+  }, [firstCoin]);
+  if (accounts.real.length + accounts.play.length === 0) {
     return (
       <>
         <title>Crypto – Quant</title>
         <h1>Crypto</h1>
-        {crypto.active ? (
-          <Problem crypto={crypto} />
-        ) : (
-          <p>This server has no paper account for crypto.</p>
-        )}
+        <p>This server has no paper account for crypto.</p>
       </>
     );
   }
-  const chosen = coinAt(path);
-  const coin = chosen ? coins.find(({ symbol }) => symbol === chosen) : coins[0];
-  if (!coin) {
-    return (
-      <>
-        <title>Crypto – Quant</title>
-        <h1>{chosen} cannot be traded here</h1>
-        <p>
-          <a href="/crypto">Open the coins that can</a>
-        </p>
-      </>
-    );
-  }
+  const key = place.account ?? usualAccount(crypto);
+  const one = [...accounts.real, ...accounts.play].find((account) => account.key === key);
+  const chosen: Chosen | undefined = one
+    ? { ...one, accounts: [one] }
+    : key === REAL
+      ? { key, name: 'All wallets', real: true, accounts: accounts.real }
+      : key === PLAY
+        ? { key, name: 'All play money', real: false, accounts: accounts.play }
+        : undefined;
+  const wallets = accounts.real.flatMap(({ wallet }) => wallet ?? []);
   return (
-    <>
-      <title>{`${coin.symbol} – Quant`}</title>
-      <Problem crypto={crypto} />
-      <MomentNotice crypto={crypto} />
-      <div className="desk">
-        <article>
-          <CoinHeader coin={coin} coins={coins} />
-          <Section subject={coin.symbol} loading={`Loading ${coin.symbol}…`}>
-            <CoinChart coin={coin} />
-          </Section>
-        </article>
-        <TradeForm key={coin.symbol} coin={coin} crypto={crypto} cash={account.cash} />
-      </div>
-      {crypto.wallet && crypto.trader && (
-        <RealWallet wallet={crypto.wallet} trader={crypto.trader} />
-      )}
-      {crypto.strategies.length > 0 && (
-        <section>
-          <h2>Strategies that trade on their own</h2>
-          <Running crypto={crypto} />
-          <p>
-            <a href={COIN_STRATEGIES}>See how they did since 2017</a>
-          </p>
-        </section>
-      )}
-      <section>
-        <h2>Your paper account for crypto</h2>
-        <Worth account={account} />
-        <Positions positions={crypto.positions} />
-      </section>
-      {crypto.trades.length > 0 && (
-        <section>
-          <h2>Closed positions</h2>
-          <DataTable
-            caption="Closed positions"
-            rows={crypto.trades}
-            columns={tradeColumns}
-            rowKey={(trade) => trade.id}
-            sortedBy={{ label: 'Closed', descending: true }}
+    <div className="crypto">
+      <AccountList accounts={accounts} chosen={key} symbol={place.symbol}>
+        <ConnectWallet wallets={wallets} />
+      </AccountList>
+      <div className="account">
+        {chosen ? (
+          <Money
+            chosen={chosen}
+            wallets={wallets}
+            symbol={place.symbol}
+            crypto={crypto}
+            dydx={dydx}
           />
-        </section>
-      )}
-      {crypto.wallet && !crypto.trader && <RealWallet wallet={crypto.wallet} />}
-    </>
-  );
-}
-
-function Problem({ crypto }: { crypto: Crypto }) {
-  if (!crypto.problem) return crypto.account ? null : <p className="muted">Asking GMX…</p>;
-  return (
-    <p className="warning">
-      <WarningIcon />{' '}
-      {crypto.updated_at
-        ? `These values are from ${moment(crypto.updated_at)}, and can be wrong now. `
-        : 'There are no values yet. '}
-      {crypto.problem}.
-    </p>
-  );
-}
-
-function CoinHeader({ coin, coins }: { coin: Coin; coins: Coin[] }) {
-  return (
-    <div className="quote">
-      <h1>{coin.symbol}</h1>
-      <p className="last">
-        {money(coin.price)} <Change value={coin.day_change} />
-      </p>
-      <p className="muted">since midnight UTC, on GMX</p>
-      <nav className="choices" aria-label="Coins">
-        {coins.map(({ symbol }) => (
-          <a
-            key={symbol}
-            href={coinPath(symbol)}
-            aria-current={symbol === coin.symbol ? 'page' : undefined}
-          >
-            {symbol}
-          </a>
-        ))}
-      </nav>
+        ) : (
+          <>
+            <title>Crypto – Quant</title>
+            <h1>There is no account at this address</h1>
+            <p>It can have been removed. Choose one from the list.</p>
+          </>
+        )}
+      </div>
     </div>
   );
 }
 
-function CoinChart({ coin }: { coin: Coin }) {
-  const { data: days } = useSuspenseQuery(coinHistoryQuery(coin.symbol));
-  const [finished, setFinished] = useState({ days, bars: days.slice(0, -1) });
-  if (finished.days !== days) setFinished({ days, bars: days.slice(0, -1) });
-  const last = days.at(-1);
-  if (!last || finished.bars.length === 0) return <p>There are no earlier prices for this coin.</p>;
-  const today: Bar = {
-    ...last,
-    high: Math.max(last.high, coin.price),
-    low: Math.min(last.low, coin.price),
-    close: coin.price,
-  };
-  return <PriceChart symbol={coin.symbol} bars={finished.bars} today={today} volume={false} />;
-}
-
-// ── A new position ────────────────────────────────────────────────────────────
-
-const sides: { side: Side; hint: string }[] = [
-  { side: 'long', hint: 'Gains when the price rises.' },
-  { side: 'short', hint: 'Gains when the price falls.' },
-];
-
-interface TradeFormProps {
-  coin: Coin;
+interface MoneyProps {
+  chosen: Chosen;
+  wallets: Wallet[];
+  symbol?: string;
   crypto: Crypto;
-  cash: number;
+  dydx?: Dydx;
 }
 
-function TradeForm({ coin, crypto, cash }: TradeFormProps) {
-  const client = useQueryClient();
-  const [side, setSide] = useState<Side>('long');
-  const [amount, setAmount] = useState('1000');
-  const [leverage, setLeverage] = useState(1);
-  // Stays the same until the position is open: trying again must not open a second one.
-  const [id, setId] = useState(() => newId());
-  const open = useMutation({
-    mutationFn: (wish: Wish) => openPosition(id, wish),
-    onSuccess: (news) => {
-      client.setQueryData(cryptoQuery.queryKey, news);
-      setId(newId());
+function Money({ chosen, wallets, symbol, crypto, dydx }: MoneyProps) {
+  const { name, real, accounts } = chosen;
+  // The chart can do without the past of a stop.
+  const { data: steps } = useQuery(stopsQuery);
+  const { data: records } = useQuery(strategyTradesQuery);
+  const positions = positionsOf(accounts, crypto, dydx, steps);
+  const trades = tradesOf(accounts, crypto, dydx, records);
+  const orders = ordersOf(accounts, crypto, records);
+  const trader = accounts.some((account) => account.key === WALLET) ? crypto.trader : null;
+  const tabs = [
+    {
+      name: 'Positions',
+      content: (
+        <>
+          <Positions positions={positions} several={accounts.length > 1} />
+          {trader && (
+            <div id="on-gmx">
+              <WalletPositions trader={trader} />
+            </div>
+          )}
+        </>
+      ),
     },
-  });
-
-  const payment = Number(amount);
-  const wish: Wish = { symbol: coin.symbol, side, payment, leverage };
-  const same = crypto.positions.some((p) => p.symbol === coin.symbol && p.side === side);
-  const obstacle = same
-    ? `You already have a ${side} ${coin.symbol} position. Close it to open another one.`
-    : !(payment >= 10)
-      ? 'Put in at least $10.'
-      : payment > cash
-        ? `You have ${money(cash)} in cash.`
-        : undefined;
-
-  function change<T>(set: (value: T) => void) {
-    return (value: T) => {
-      set(value);
-      open.reset();
-    };
-  }
-
+    ...(real ? [{ name: 'Tokens', content: <Tokens accounts={accounts} /> }] : []),
+    {
+      name: 'History',
+      content: (
+        <History chosen={chosen} trades={trades} orders={orders}>
+          {trader?.report?.moments && <WalletMoments moments={trader.report.moments} />}
+        </History>
+      ),
+    },
+  ];
   return (
-    <form
-      className="trade"
-      aria-label={`New ${coin.symbol} position`}
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!obstacle && !open.isPending) open.mutate(wish);
-      }}
-    >
-      <h2>New position</h2>
-      <Choice
-        legend="Direction"
-        name="side"
-        value={side}
-        onChange={change(setSide)}
-        options={sides.map((option) => ({ value: option.side, label: sentence(option.side) }))}
-        hint={sides.find((option) => option.side === side)?.hint}
+    <>
+      <title>{`${symbol ? `${symbol}, ${name}` : name} – Quant`}</title>
+      <Head chosen={chosen} wallets={wallets} crypto={crypto} dydx={dydx} />
+      <Tabs label={`What is in ${name}`} tabs={tabs} />
+      <CoinDesk
+        key={chosen.key}
+        chosen={chosen}
+        symbol={symbol}
+        crypto={crypto}
+        dydx={dydx}
+        positions={positions}
+        trades={trades}
+        orders={real ? orders : []}
       />
-      <label>
-        Amount in dollars
-        <input
-          type="number"
-          inputMode="decimal"
-          min={10}
-          step="any"
-          value={amount}
-          onChange={(event) => change(setAmount)(event.target.value)}
-        />
-      </label>
-      <Choice
-        legend="Leverage"
-        name="leverage"
-        value={leverage}
-        onChange={change(setLeverage)}
-        options={Array.from({ length: Math.floor(crypto.max_leverage) }, (_, i) => ({
-          value: i + 1,
-          label: `${i + 1}×`,
-        }))}
-      />
-      {obstacle ? <p>{obstacle}</p> : <Costs wish={wish} />}
-      <button type="submit" className="main" disabled={Boolean(obstacle) || open.isPending}>
-        {open.isPending ? 'Opening…' : `Open ${coin.symbol} ${side}`}
-      </button>
-      <p role="status">
-        {open.isError && (
-          <span className="warning">
-            <WarningIcon /> {open.error.message}
-          </span>
+      {trader && (
+        <section>
+          <h2>The program that trades {accounts.length > 1 ? crypto.wallet?.name : 'this wallet'}</h2>
+          <WalletTrader trader={trader} />
+        </section>
+      )}
+    </>
+  );
+}
+
+// ── What it is worth ──────────────────────────────────────────────────────────
+
+type HeadProps = Pick<MoneyProps, 'chosen' | 'wallets' | 'crypto' | 'dydx'>;
+
+function Head({ chosen, wallets, crypto, dydx }: HeadProps) {
+  const { key, name, real, accounts } = chosen;
+  const now = together(accounts);
+  const [one] = accounts;
+  const wallet = accounts.length === 1 ? one!.wallet : undefined;
+  const strategy = accounts.length === 1 ? one!.strategy : undefined;
+  const showsDydx = accounts.some((account) => account.key === DYDX);
+  const showsGmx = accounts.some((account) => account.key !== DYDX);
+  return (
+    <header className="head">
+      {/* It ends soon, and is for the wallet too. */}
+      <MomentNotice crypto={crypto} />
+      <div className="quote">
+        <h1>{name}</h1>
+        <span className={real ? 'kind real' : 'kind'}>{real ? 'Real money' : 'Play money'}</span>
+        {wallet && <Address key={key} of={wallet.address} />}
+      </div>
+      <p className="value">{now.value === null ? 'Not known yet' : money(now.value)}</p>
+      {!real && now.value !== null && (
+        <p className="muted">
+          {money(accounts.reduce((sum, { worth }) => sum + (worth?.cash ?? 0), 0))} of it is cash.
+        </p>
+      )}
+      {real && <Missing accounts={accounts} />}
+      {showsGmx && !real && <Problem of={crypto} from="GMX" />}
+      {accounts.map(({ wallet }) => wallet && <WalletProblem key={wallet.id} of={wallet} />)}
+      {key === DYDX && <DydxRules off={Boolean(one!.off)} />}
+      {showsDydx && dydx?.active && <DydxProblem view={dydx} />}
+      <div className="answers" key={key}>
+        {key === WALLET && crypto.trader && <WalletSwitch trader={crypto.trader} />}
+        {wallet && <WalletSettings wallet={wallet} wallets={wallets} />}
+        {key === PLAY && crypto.active && <CashButton crypto={crypto} />}
+        {showsDydx && dydx && dydx.positions.length > 0 && (
+          <DydxCashButton view={dydx} alone={key === DYDX} />
         )}
-        {open.isSuccess && 'The position is open.'}
-      </p>
-      <small>
-        Play money at GMX’s live prices, fees and rules. Nothing goes to a blockchain. The network
-        fee and the seconds until GMX executes an order are left out.
-      </small>
-    </form>
+        {strategy && <Switch strategy={strategy} />}
+      </div>
+      {strategy && (
+        <p className="muted">
+          <State of={strategy} />.{' '}
+          <a href={coinStrategyPath(strategy.key)}>Its rule and its results</a>
+        </p>
+      )}
+      <Section subject={key} loading="Loading what it was worth…">
+        <BalanceChart of={key} name={name} now={now} coins={real} />
+      </Section>
+    </header>
   );
 }
 
-const newId = () => globalThis.crypto.randomUUID();
-
-function Costs({ wish }: { wish: Wish }) {
-  const { symbol, side, payment, leverage } = wish;
-  const settled = useSettled(payment);
-  const { data, error, isPlaceholderData } = useQuery({
-    ...previewQuery({ symbol, side, payment: settled, leverage }),
-    placeholderData: keepPreviousData,
-  });
-  if (error) {
-    return (
-      <p className="warning">
-        <WarningIcon /> {error.message}
-      </p>
-    );
-  }
-  if (!data) return <p className="muted">Asking GMX for the price…</p>;
-  const perDay = data.cost_per_day;
+function Address({ of }: { of: string }) {
+  const [copied, setCopied] = useState(false);
   return (
-    <dl className="lines" aria-busy={isPlaceholderData || settled !== payment}>
-      <Line label="Size">{money(data.size)}</Line>
-      <Line label="Price you get">{price(data.price)}</Line>
-      <Line label="Fee now">{money(data.fee)}</Line>
-      <Line label={perDay < 0 ? 'Earns per day' : 'Costs per day'}>{money(Math.abs(perDay))}</Line>
-      <Line label="Closed by GMX at">
-        {data.liquidation_price === null ? 'Never' : price(data.liquidation_price)}
-      </Line>
-    </dl>
+    <span className="muted">
+      <span className="address" title={of}>
+        {shortAddress(of)}
+      </span>{' '}
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => navigator.clipboard.writeText(of).then(() => setCopied(true))}
+        onBlur={() => setCopied(false)}
+      >
+        {copied ? 'Copied' : 'Copy'}
+        <span className="unseen"> the address</span>
+      </button>
+    </span>
   );
 }
 
-// ── The account ───────────────────────────────────────────────────────────────
+const listed = new Intl.ListFormat('en', { type: 'conjunction' });
 
-function Positions({ positions }: { positions: CryptoPosition[] }) {
+/** The networks that are not in the value, so that nobody takes it for everything. */
+function Missing({ accounts }: { accounts: Account[] }) {
+  const networks = accounts.flatMap(({ wallet }) => wallet?.networks ?? []);
+  const namesOf = (state: string) => [
+    ...new Set(networks.filter((network) => network.state === state).map(({ name }) => name)),
+  ];
+  const [silent, off, counted] = [namesOf('silent'), namesOf('off'), namesOf('counted')];
+  if (silent.length + off.length === 0) return null;
+  return (
+    <p className={silent.length ? 'warning' : 'muted'}>
+      {silent.length > 0 && <WarningIcon />} Not everything: this counts {listed.format(counted)}{' '}
+      only.
+      {silent.length > 0 && ` ${listed.format(silent)} does not answer now.`}
+      {off.length > 0 &&
+        ` ${listed.format(off)} ${off.length > 1 ? 'are' : 'is'} not switched on.`}
+    </p>
+  );
+}
+
+function WalletProblem({ of: { name, problem, updated_at } }: { of: Wallet }) {
+  if (!problem) return updated_at ? null : <p className="muted">Asking about {name}…</p>;
+  return (
+    <p className="warning">
+      <WarningIcon /> {name}: {problem}.{' '}
+      {updated_at ? `These values are from ${moment(updated_at)}.` : 'There are no values yet.'}
+    </p>
+  );
+}
+
+function Problem({ of, from }: { of: Crypto; from: string }) {
+  if (!of.problem) return of.account || !of.active ? null : <p className="muted">Asking {from}…</p>;
+  return (
+    <p className="warning">
+      <WarningIcon />{' '}
+      {of.updated_at
+        ? `These values are from ${moment(of.updated_at)}, and can be wrong now. `
+        : 'There are no values yet. '}
+      {of.problem}.
+    </p>
+  );
+}
+
+function DydxRules({ off }: { off: boolean }) {
+  return (
+    <>
+      <p>
+        This is play money. dYdX’s perpetuals are not open to people in the United States, so this
+        page only reads dYdX’s public prices. It has no way to send an order there.
+      </p>
+      {off && (
+        <p className="warning">
+          <WarningIcon /> The account at dYdX’s prices is switched off. It asks dYdX directly,
+          without the gateway that other crypto traffic can use, so it starts only when this server
+          is set to allow that: <code>DYDX_MARKET_DATA=direct</code>.
+        </p>
+      )}
+    </>
+  );
+}
+
+function DydxProblem({ view }: { view: Dydx }) {
+  const { problem, account, updated_at, blocked, positions } = view;
+  const stuck = positions.filter((position) => position.stuck);
+  return (
+    <>
+      {!problem && !account && <p className="muted">Asking dYdX…</p>}
+      {problem && (
+        <p className="warning" role="alert">
+          <WarningIcon /> {problem}.{' '}
+          {updated_at
+            ? `These values are from ${moment(updated_at)}, and can be wrong now.`
+            : 'There are no values yet.'}{' '}
+          {blocked && 'Nothing can be opened or closed, and stops do not work.'}
+        </p>
+      )}
+      {stuck.map(({ id, symbol, side }) => (
+        <p key={id} className="warning" role="alert">
+          <WarningIcon /> The stop of {symbol} {side} is reached, but dYdX’s order book has too few
+          orders to close it. It tries again every few seconds.
+        </p>
+      ))}
+    </>
+  );
+}
+
+function DydxCashButton({ view, alone }: { view: Dydx; alone: boolean }) {
+  const names = view.positions.map(({ symbol, side }) => `${symbol} ${side}`).join(', ');
+  return (
+    <ConfirmButton
+      label={alone ? 'Everything to cash' : 'Close all at dYdX’s prices'}
+      question="Close all positions of this account?"
+      confirm="Close them all"
+      cancel="Keep them"
+      act={dydxToCash}
+      shownBy={dydxQuery.queryKey}
+    >
+      <p>
+        This closes {names} at dYdX’s prices of this moment. It is play money. The accounts at GMX’s
+        prices stay as they are.
+      </p>
+    </ConfirmButton>
+  );
+}
+
+// ── What is in it ─────────────────────────────────────────────────────────────
+
+function Positions({ positions, several }: { positions: Position[]; several: boolean }) {
   if (positions.length === 0) return <p>No open positions.</p>;
   return (
     <DataTable
-      caption="Open crypto positions"
+      caption="Open positions"
       rows={positions}
-      columns={positionColumns}
-      rowKey={(position) => position.id}
-      sortedBy={{ label: 'Value', descending: true }}
+      columns={several ? [accountColumn(), ...positionColumns] : positionColumns}
+      rowKey={(position) => position.key}
+      sortedBy={{ label: 'Size', descending: true }}
     />
   );
 }
 
-function CoinLink({ symbol }: { symbol: string }) {
+/** Which account a row is of, where there are several. */
+const accountColumn = <Row extends { account: Account }>(): Column<Row> => ({
+  label: 'Account',
+  value: ({ account }) => account.name,
+  show: ({ account }) => <a href={cryptoPath(account.key)}>{account.short}</a>,
+});
+
+function CoinLink({ symbol, account }: { symbol: string; account: Account }) {
   return (
-    <a className="ticker" href={coinPath(symbol)}>
+    <a className="ticker" href={coinPath(symbol, account.key)}>
       {symbol}
     </a>
   );
 }
 
-const positionColumns: Column<CryptoPosition>[] = [
-  { label: 'Coin', value: (p) => p.symbol, show: (p) => <CoinLink symbol={p.symbol} /> },
+const leverageOf = (value: number) => `${count(Math.round(value * 10) / 10)}×`;
+
+const positionColumns: Column<Position>[] = [
+  { label: 'Coin', value: (p) => p.symbol, show: (p) => <CoinLink {...p} /> },
   {
     label: 'Direction',
     value: (p) => p.side,
@@ -347,137 +421,430 @@ const positionColumns: Column<CryptoPosition>[] = [
       p.leverage === null ? sentence(p.side) : `${sentence(p.side)}, ${leverageOf(p.leverage)}`,
   },
   { label: 'Size', numeric: true, value: (p) => p.size, show: (p) => money(p.size) },
-  { label: 'Entry', numeric: true, value: (p) => p.entry_price, show: (p) => price(p.entry_price) },
-  { label: 'Price', numeric: true, value: (p) => p.price, show: (p) => price(p.price) },
   {
-    label: 'Closed by GMX at',
+    label: 'Entry',
     numeric: true,
-    value: (p) => p.liquidation_price,
-    show: (p) =>
-      p.liquidation_price === null
-        ? '–'
-        : `${price(p.liquidation_price)} (${change(p.liquidation_price / p.price - 1)})`,
+    value: (p) => p.entry,
+    show: (p) => (
+      <>
+        {price(p.entry)}
+        <small className="below">now {price(p.price)}</small>
+      </>
+    ),
   },
-  { label: 'Value', numeric: true, value: (p) => p.value, show: (p) => money(p.value) },
   { label: 'Gain', numeric: true, value: (p) => p.gain, show: (p) => <Gain value={p.gain} /> },
-  { label: 'Close', show: (p) => <CloseButton position={p} /> },
+  {
+    label: 'Stop',
+    value: (p) => p.stops[0]?.price ?? null,
+    show: (p) => <StopCell of={p} />,
+  },
+  {
+    label: 'Target',
+    value: (p) => p.targets[0]?.from ?? null,
+    show: (p) => <TargetCell of={p} />,
+  },
+  {
+    label: 'Exchange’s limit',
+    numeric: true,
+    value: (p) => p.limit,
+    show: (p) =>
+      p.limit === null ? (
+        '–'
+      ) : (
+        <>
+          {price(p.limit)}
+          <small className="below">{change(p.limit / p.price - 1)}</small>
+        </>
+      ),
+  },
+  {
+    label: 'Close',
+    show: (p) =>
+      p.hand ? (
+        <CloseButton position={p} hand={p.hand} />
+      ) : p.listed ? (
+        <a href="#on-gmx">
+          Change<span className="unseen">{` ${p.symbol} ${p.side} on GMX`}</span>
+        </a>
+      ) : null,
+  },
 ];
 
-const leverageOf = (value: number) => `${count(Math.round(value * 10) / 10)}×`;
+interface CloseProps {
+  position: Position;
+  hand: NonNullable<Position['hand']>;
+}
 
-function CloseButton({ position }: { position: CryptoPosition }) {
+function CloseButton({ position, hand }: CloseProps) {
   const client = useQueryClient();
   const close = useMutation({
-    mutationFn: () => closePosition(position.id),
-    onSuccess: (news) => client.setQueryData(cryptoQuery.queryKey, news),
+    mutationFn: async () => {
+      if (hand.at === 'gmx') {
+        client.setQueryData(cryptoQuery.queryKey, await closePosition(hand.of.id));
+      } else {
+        client.setQueryData(dydxQuery.queryKey, await closeDydx(hand.of.id));
+      }
+    },
   });
   return (
     <>
       <button type="button" disabled={close.isPending} onClick={() => close.mutate()}>
         {close.isPending ? 'Closing…' : 'Close'}
-        <span className="unseen">
-          {' '}
-          {position.symbol} {position.side}
-        </span>
+        <span className="unseen">{` ${position.symbol} ${position.side}, ${position.account.short}`}</span>
       </button>
-      {close.isError && (
-        <span className="warning" role="alert">
-          {' '}
-          {close.error.message}
-        </span>
+      {close.isError && <span className="warning" role="alert">{` ${close.error.message}`}</span>}
+    </>
+  );
+}
+
+type Token = Holding & { account: Account; on: string };
+
+function Tokens({ accounts }: { accounts: Account[] }) {
+  const tokens = accounts.flatMap((account) =>
+    account.wallet!.holdings.map((holding): Token => {
+      const network = account.wallet!.networks.find(({ key }) => key === holding.network);
+      return { ...holding, account, on: network?.name ?? holding.network };
+    }),
+  );
+  const waiting = accounts.reduce((sum, { wallet }) => sum + wallet!.waiting, 0);
+  return (
+    <>
+      {tokens.length === 0 ? (
+        <p>None of the tokens that are counted here.</p>
+      ) : (
+        <DataTable
+          caption="Tokens"
+          rows={tokens}
+          columns={accounts.length > 1 ? [accountColumn(), ...tokenColumns] : tokenColumns}
+          rowKey={({ account, on, symbol }) => `${account.key} ${on} ${symbol}`}
+          sortedBy={{ label: 'Value', descending: true }}
+        />
+      )}
+      {waiting > 0 && (
+        <p>GMX keeps {money(waiting)} more for orders that it has not carried out yet.</p>
+      )}
+      <p className="muted">
+        This counts ETH and a fixed list of well-known tokens. Other tokens, NFTs and deposits in
+        other apps are not counted. Prices are GMX’s.
+      </p>
+    </>
+  );
+}
+
+const tokenColumns: Column<Token>[] = [
+  { label: 'Token', value: (t) => t.symbol, show: (t) => <strong>{t.symbol}</strong> },
+  { label: 'Network', value: (t) => t.on, show: (t) => t.on },
+  { label: 'Price', numeric: true, value: (t) => t.price, show: (t) => tokenPrice(t.price) },
+  {
+    label: 'In 24 hours',
+    numeric: true,
+    value: (t) => t.day_change,
+    show: (t) => <Change value={t.day_change} />,
+  },
+  { label: 'Amount', numeric: true, value: (t) => t.amount, show: (t) => amountOf(t.amount) },
+  { label: 'Value', numeric: true, value: (t) => t.value, show: (t) => money(t.value) },
+];
+
+/** Some tokens cost less than a cent. */
+const tokenPrice = (value: number) =>
+  value >= 1 ? money(value) : `$${Number(value.toPrecision(4))}`;
+const amountOf = (value: number) => count(Number(value.toPrecision(6)));
+
+// ── What is over ──────────────────────────────────────────────────────────────
+
+interface HistoryProps {
+  chosen: Chosen;
+  trades: Trade[];
+  orders: Order[];
+  children: ReactNode;
+}
+
+function History({ chosen: { key, accounts }, trades, orders, children }: HistoryProps) {
+  const several = accounts.length > 1;
+  const onlyLooked = accounts.some((account) => account.real && account.key !== WALLET);
+  return (
+    <>
+      {trades.length + orders.length === 0 && !children && <p>Nothing was traded here yet.</p>}
+      {trades.length > 0 && (
+        <>
+          <h3>Closed positions</h3>
+          {key === DYDX && <Score trades={trades} />}
+          <DataTable
+            caption="Closed positions"
+            rows={trades}
+            columns={several ? [accountColumn(), ...tradeColumns] : tradeColumns}
+            rowKey={(trade) => trade.key}
+            sortedBy={{ label: 'Closed', descending: true }}
+          />
+        </>
+      )}
+      {children}
+      {orders.length > 0 && (
+        <>
+          <h3>Orders</h3>
+          <DataTable
+            caption="Orders"
+            rows={orders}
+            columns={several ? [accountColumn(), ...orderColumns] : orderColumns}
+            rowKey={(order) => order.key}
+            sortedBy={{ label: 'Traded', descending: true }}
+          />
+        </>
+      )}
+      {onlyLooked && (
+        <p className="muted">
+          What a connected wallet has traded is not read. Its value and its risk are written down
+          from the moment it was connected.
+        </p>
       )}
     </>
   );
 }
 
-// ── A real wallet ─────────────────────────────────────────────────────────────
-
-const shortAddress = (address: string) => `${address.slice(0, 6)}…${address.slice(-4)}`;
-
-function RealWallet({ wallet, trader }: { wallet: Wallet; trader?: Trader }) {
-  const { address, updated_at, problem, holdings, positions } = wallet;
+function Score({ trades }: { trades: Trade[] }) {
+  const results = trades.flatMap(({ result }) => result ?? []);
+  if (results.length === 0) return null;
+  const mean = results.reduce((sum, result) => sum + result, 0) / results.length;
   return (
-    <section>
-      <h2>{trader ? 'Your wallet on Arbitrum' : 'Your wallet on Arbitrum, view only'}</h2>
-      <p className="muted">
-        Real money at <span title={address}>{shortAddress(address)}</span>.{' '}
-        {trader
-          ? 'Its key is with a separate program that can only swap coins and dollars within the wallet.'
-          : 'Only its public address is known here, so nothing here can trade with it or move it.'}
-      </p>
-      {problem && (
-        <p className="warning">
-          <WarningIcon />{' '}
-          {updated_at
-            ? `These values are from ${moment(updated_at)}. `
-            : 'There are no values yet. '}
-          {problem}.
+    <p>
+      A result of −1 lost what was at risk, and +3 gained three times as much. On average these
+      brought {score(mean)}, after all costs.
+    </p>
+  );
+}
+
+const closers: Record<Trade['closedBy'], ReactNode> = {
+  person: 'You',
+  stop: 'The stop',
+  target: 'The target',
+  rule: 'The rule',
+  gmx: <span className="warning">GMX, too little left</span>,
+  dydx: <span className="warning">dYdX, too little left</span>,
+};
+
+const tradeColumns: Column<Trade>[] = [
+  { label: 'Closed', value: (t) => t.closedAt, show: (t) => moment(t.closedAt) },
+  { label: 'Coin', value: (t) => t.symbol, show: (t) => <CoinLink {...t} /> },
+  { label: 'Direction', value: (t) => t.side, show: (t) => sentence(t.side) },
+  { label: 'Size', numeric: true, value: (t) => t.size, show: (t) => money(t.size) },
+  { label: 'Entry', numeric: true, value: (t) => t.entry, show: (t) => price(t.entry) },
+  { label: 'Exit', numeric: true, value: (t) => t.exit, show: (t) => price(t.exit) },
+  { label: 'Gain', numeric: true, value: (t) => t.gain, show: (t) => <Gain value={t.gain} /> },
+  {
+    label: 'Result',
+    numeric: true,
+    value: (t) => t.result,
+    show: (t) => (t.result === null ? '–' : score(t.result)),
+  },
+  { label: 'Closed by', value: (t) => t.closedBy, show: (t) => closers[t.closedBy] },
+  { label: 'Fees', numeric: true, value: (t) => t.fees, show: (t) => money(t.fees) },
+  { label: 'Funding', numeric: true, value: (t) => -t.costs, show: (t) => gain(-t.costs) },
+];
+
+const orderColumns: Column<Order>[] = [
+  { label: 'Traded', value: (o) => o.at, show: (o) => moment(o.at) },
+  { label: 'Coin', value: (o) => o.symbol, show: (o) => <CoinLink {...o} /> },
+  {
+    label: 'Order',
+    value: (o) => o.size,
+    show: (o) => `${o.size > 0 ? 'Bought' : 'Sold'} ${money(Math.abs(o.size))}`,
+  },
+  { label: 'Price', numeric: true, value: (o) => o.price, show: (o) => price(o.price) },
+  { label: 'Fee', numeric: true, value: (o) => o.fee, show: (o) => money(o.fee) },
+  {
+    label: 'Network fee',
+    numeric: true,
+    value: (o) => o.networkFee,
+    show: (o) => (o.networkFee === null ? '–' : money(o.networkFee)),
+  },
+  {
+    label: 'Proof',
+    show: (o) =>
+      o.hash ? (
+        <a href={`https://arbiscan.io/tx/${o.hash}`} target="_blank" rel="noreferrer">
+          Arbiscan
+        </a>
+      ) : null,
+  },
+];
+
+// ── One coin ──────────────────────────────────────────────────────────────────
+
+interface DeskProps {
+  chosen: Chosen;
+  symbol?: string;
+  crypto: Crypto;
+  dydx?: Dydx;
+  positions: Position[];
+  trades: Trade[];
+  /** Of real money. */
+  orders: Order[];
+}
+
+/** The chart of a coin with everything that the chosen accounts have of it, and the trade form. */
+function CoinDesk({ chosen, crypto, dydx, positions, trades, orders, ...props }: DeskProps) {
+  const [exchange, setExchange] = useState<'gmx' | 'dydx'>(chosen.key === DYDX ? 'dydx' : 'gmx');
+  const [draft, setDraft] = useState(newDraft);
+  const markets = dydx?.markets ?? [];
+  const symbols = [...new Set([...crypto.coins, ...markets].map(({ symbol }) => symbol))];
+  const symbol =
+    props.symbol ?? symbols.find((one) => positions.some((p) => p.symbol === one)) ?? symbols[0];
+  const coin = crypto.coins.find((one) => one.symbol === symbol);
+  const market = markets.find((one) => one.symbol === symbol);
+  if (!symbol) return null;
+  if (!coin && !market) {
+    return (
+      <section id={CHART}>
+        <h2>{symbol} cannot be traded here</h2>
+        <p>
+          <a href={cryptoPath(chosen.key)}>Open the coins that can</a>
         </p>
-      )}
-      {updated_at ? (
-        <>
-          <dl className="facts">
-            <div>
-              <dt>Value</dt>
-              <dd>{money(wallet.value)}</dd>
-            </div>
-            {holdings.map((holding) => (
-              <div key={holding.symbol}>
-                <dt>{holding.symbol}</dt>
-                <dd>
-                  {count(holding.amount)} ({money(holding.value)})
-                </dd>
-              </div>
-            ))}
-          </dl>
-          {positions.length === 0 ? (
-            !trader && <p>No open positions on GMX.</p>
-          ) : (
-            <DataTable
-              caption="Positions of the wallet on GMX"
-              rows={positions}
-              columns={walletColumns}
-              rowKey={(p) => `${p.symbol} ${p.side} ${p.size} ${p.entry_price}`}
-              sortedBy={{ label: 'Value', descending: true }}
+      </section>
+    );
+  }
+  const atDydx = market && (exchange === 'dydx' || !coin);
+  const now = atDydx ? market.price : coin!.price;
+  const mine = positions.filter((p) => p.symbol === symbol);
+  const forms = [
+    ...(coin && crypto.account && chosen.key !== DYDX ? (['gmx'] as const) : []),
+    ...(market && dydx?.account && chosen.key !== GMX ? (['dydx'] as const) : []),
+  ];
+  const byHand = !chosen.real && [PLAY, GMX, DYDX].includes(chosen.key) && forms.length > 0;
+  const stop = atDydx || hasStop(draft, market?.normal_day) ? stopOf(draft, now, market?.normal_day) : 0;
+  const target = readTarget(draft.target, draft.side, now).wish;
+  // The form suggests a stop by itself. The chart shows only what a person has chosen.
+  const plan: Plan | undefined = byHand && draft !== newDraft
+    ? { side: draft.side, stop: stop || undefined, target: target && [target.from, target.to] }
+    : undefined;
+  const shared = {
+    symbol,
+    draft,
+    onDraft: setDraft,
+    now,
+    normalDay: market?.normal_day,
+    exchange: forms.length > 1 && (
+      <Choice
+        legend="At the prices of"
+        name="exchange"
+        value={exchange}
+        onChange={setExchange}
+        options={[
+          { value: 'gmx', label: 'GMX' },
+          { value: 'dydx', label: 'dYdX' },
+        ]}
+        hint={
+          exchange === 'gmx'
+            ? 'You say how much you put in. A stop is up to you.'
+            : 'You say what you may lose at the stop. Without a stop nothing opens.'
+        }
+      />
+    ),
+  };
+  const swaps = orders
+    .filter((order) => order.symbol === symbol)
+    .map(
+      (order): Happening => ({
+        kind: order.size > 0 ? 'entry' : 'exit',
+        name: `${order.account.short} ${order.size > 0 ? 'bought' : 'sold'}`,
+        at: order.at,
+        price: order.price,
+      }),
+    );
+  return (
+    <section id={CHART} className="coin">
+      <CoinHead
+        chosen={chosen}
+        symbol={symbol}
+        symbols={symbols}
+        coin={atDydx ? undefined : coin}
+        market={atDydx ? market : undefined}
+      />
+      <div className="desk">
+        <article>
+          <CoinChart
+            key={symbol}
+            symbol={symbol}
+            from={atDydx ? { dydx: market } : { gmx: coin! }}
+            positions={mine}
+            trades={trades.filter((trade) => trade.symbol === symbol)}
+            swaps={swaps}
+            plan={plan}
+          />
+        </article>
+        {byHand &&
+          (atDydx && dydx?.account ? (
+            <DydxForm
+              key={`dydx ${symbol}`}
+              {...shared}
+              market={market}
+              view={dydx}
+              cash={dydx.account.cash}
             />
-          )}
-        </>
-      ) : (
-        !problem && <p className="muted">Asking Arbitrum…</p>
-      )}
-      {trader && <WalletTrader trader={trader} />}
+          ) : (
+            coin &&
+            crypto.account && (
+              <GmxForm
+                key={`gmx ${symbol}`}
+                {...shared}
+                coin={coin}
+                crypto={crypto}
+                cash={crypto.account.cash}
+              />
+            )
+          ))}
+      </div>
+      {atDydx && <OrderBook market={market} />}
     </section>
   );
 }
 
-const walletColumns: Column<Wallet['positions'][number]>[] = [
-  { label: 'Coin', value: (p) => p.symbol, show: (p) => p.symbol },
-  { label: 'Direction', value: (p) => p.side, show: (p) => sentence(p.side) },
-  { label: 'Size', numeric: true, value: (p) => p.size, show: (p) => money(p.size) },
-  { label: 'Entry', numeric: true, value: (p) => p.entry_price, show: (p) => price(p.entry_price) },
-  { label: 'Price', numeric: true, value: (p) => p.price, show: (p) => price(p.price) },
-  { label: 'Value', numeric: true, value: (p) => p.value, show: (p) => money(p.value) },
-  {
-    label: 'Gain before costs',
-    numeric: true,
-    value: (p) => p.gain,
-    show: (p) => <Gain value={p.gain} />,
-  },
-];
+interface CoinHeadProps {
+  chosen: Chosen;
+  symbol: string;
+  symbols: string[];
+  /** One of the two, whose prices are shown. */
+  coin?: Coin;
+  market?: DydxMarket;
+}
 
-const tradeColumns: Column<CryptoTrade>[] = [
-  { label: 'Closed', value: (t) => t.closed_at, show: (t) => moment(t.closed_at) },
-  { label: 'Coin', value: (t) => t.symbol, show: (t) => <CoinLink symbol={t.symbol} /> },
-  { label: 'Direction', value: (t) => t.side, show: (t) => sentence(t.side) },
-  { label: 'Size', numeric: true, value: (t) => t.size, show: (t) => money(t.size) },
-  { label: 'Entry', numeric: true, value: (t) => t.entry_price, show: (t) => price(t.entry_price) },
-  { label: 'Exit', numeric: true, value: (t) => t.exit_price, show: (t) => price(t.exit_price) },
-  { label: 'Fees', numeric: true, value: (t) => t.fees, show: (t) => money(t.fees) },
-  { label: 'Funding', numeric: true, value: (t) => -t.costs, show: (t) => gain(-t.costs) },
-  { label: 'Gain', numeric: true, value: (t) => t.gain, show: (t) => <Gain value={t.gain} /> },
-  {
-    label: 'Closed by',
-    value: (t) => (t.liquidated ? 'GMX' : 'You'),
-    show: (t) => (t.liquidated ? <span className="warning">GMX, too little left</span> : 'You'),
-  },
-];
+function CoinHead({ chosen, symbol, symbols, coin, market }: CoinHeadProps) {
+  const from = (coin ?? market)!;
+  return (
+    <>
+      <div className="quote">
+        <h2>{symbol}</h2>
+        <p className="last">
+          {money(from.price)} <Change value={from.day_change} />
+        </p>
+        <p className="muted">{market ? 'in 24 hours, on dYdX' : 'since midnight UTC, on GMX'}</p>
+        <nav className="choices" aria-label="Coins">
+          {symbols.map((one) => (
+            <a
+              key={one}
+              href={coinPath(one, chosen.key)}
+              aria-current={one === symbol ? 'page' : undefined}
+            >
+              {one}
+            </a>
+          ))}
+        </nav>
+      </div>
+      {market && <DydxPrices market={market} />}
+    </>
+  );
+}
+
+function DydxPrices({ market }: { market: DydxMarket }) {
+  const { price: oracle, bid, ask, funding } = market;
+  const book = middleOf(market) / oracle - 1;
+  /** Without a sign: the words around it tell the direction. */
+  const percent = (value: number) => change(Math.abs(value)).replace('+', '');
+  return (
+    <p className="muted">
+      Buy at {price(ask)}, sell at {price(bid)}. The order book is {percent(book)}{' '}
+      {book < 0 ? 'below' : 'above'} the oracle’s price, which is the large one here, and the one
+      that stops go by. {funding < 0 ? 'Shorts pay longs' : 'Longs pay shorts'}{' '}
+      {percent(funding * 24)} of the size a day.
+    </p>
+  );
+}

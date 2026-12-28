@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
+import type { Crypto } from '../src/lib/crypto';
 import type { Dydx, DydxMarket, DydxPosition, DydxPreview, DydxTrade } from '../src/lib/dydx';
 import type { Bar } from '../src/lib/queries';
 
@@ -35,7 +36,14 @@ const market = (symbol: string, price: number, more: Partial<DydxMarket> = {}): 
   ...more,
 });
 
-const ACCOUNT = { start: 5_000, value: 5_000, cash: 5_000, highest: 5_000, drawdown: 0 };
+const ACCOUNT = {
+  start: 5_000,
+  value: 5_000,
+  cash: 5_000,
+  highest: 5_000,
+  drawdown: 0,
+  exposure: { long: 0, short: 0, at_stops: 0, without_stop: 0 },
+};
 
 const VIEW: Dydx = {
   active: true,
@@ -68,6 +76,7 @@ const POSITION: DydxPosition = {
   gain: -4.5,
   funding: 0.36,
   risk: 49.95,
+  target: null,
   opened_at: NOW - HOUR,
 };
 
@@ -119,6 +128,31 @@ const HOURS: Bar[] = Array.from({ length: 300 }, (_, i) => {
   };
 });
 
+/** A server that has nothing but this account. */
+const NO_CRYPTO: Crypto = {
+  active: false,
+  updated_at: null,
+  problem: null,
+  max_leverage: 3,
+  coins: [],
+  account: null,
+  positions: [],
+  trades: [],
+  wallet: null,
+  wallets: [],
+  trader: null,
+  strategies: [],
+  loss_limit: null,
+};
+const NO_BALANCES = {
+  since: null,
+  step: 300_000,
+  points: [],
+  highest: null,
+  lowest: null,
+  moves: [],
+};
+
 type Answer = object | ((body: Record<string, unknown>) => { status?: number; json: object });
 
 /** Answers like the API, and keeps what the page sends. */
@@ -134,7 +168,14 @@ async function open(page: Page, path: string, answers: Record<string, Answer> = 
     const body = (request.postDataJSON() ?? {}) as Record<string, unknown>;
     if (request.method() === 'POST') sent.push({ path: asked, body });
     const bars = asked.startsWith('/dydx/hours/') || asked.startsWith('/dydx/days/');
-    const usual: Record<string, Answer> = { '/dydx': VIEW, '/dydx/preview': PREVIEW };
+    const usual: Record<string, Answer> = {
+      '/dydx': VIEW,
+      '/dydx/preview': PREVIEW,
+      '/crypto': NO_CRYPTO,
+      '/crypto/stops': {},
+      '/crypto/strategies/trades': {},
+      '/crypto/balances/dydx': NO_BALANCES,
+    };
     const answer = { ...usual, ...answers }[asked] ?? (bars ? HOURS : undefined);
     if (!answer) return route.fulfill({ status: 404, json: { error: `no answer for ${asked}` } });
     return route.fulfill(typeof answer === 'function' ? answer(body) : { json: answer });
@@ -154,18 +195,19 @@ test('says that it is play money, and that people in the U.S. cannot trade there
   await expect(page.getByText('This is play money.')).toContainText(
     'not open to people in the United States',
   );
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('BTC');
-  await expect(page).toHaveTitle('BTC on dYdX – Quant');
-  const exchanges = page.getByRole('navigation', { name: 'Exchanges' });
-  await expect(exchanges.getByRole('link', { name: 'dYdX' })).toHaveAttribute(
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('By hand, dYdX’s prices');
+  await expect(page.getByRole('heading', { name: 'BTC', exact: true })).toBeVisible();
+  await expect(page).toHaveTitle('By hand, dYdX’s prices – Quant');
+  const accounts = page.getByRole('navigation', { name: 'Accounts' });
+  await expect(accounts.getByRole('link', { name: 'dYdX' })).toHaveAttribute(
     'aria-current',
     'page',
   );
   await page.getByRole('navigation', { name: 'Coins' }).getByRole('link', { name: 'ETH' }).click();
-  await expect(page).toHaveURL('/crypto/dydx/ETH');
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('ETH');
+  await expect(page).toHaveURL('/crypto/dydx/ETH#chart');
+  await expect(page.getByRole('heading', { name: 'ETH', exact: true })).toBeVisible();
   await expect(page.getByRole('img', { name: /^Hourly prices and volume of ETH/ })).toBeVisible();
-  await page.getByText('Days', { exact: true }).click();
+  await page.getByText('1 year', { exact: true }).click();
   await expect(page.getByRole('img', { name: /^Daily prices and volume of ETH/ })).toBeVisible();
 });
 
@@ -189,8 +231,8 @@ test('suggests a stop, and opens exactly what it has shown', async ({ page }) =>
   await expect(line(page, 'Costs per day')).toHaveText('$3.60');
 
   await form(page).getByRole('button', { name: 'Open ETH long' }).click();
-  await expect(page.getByRole('heading', { name: 'You are long ETH' })).toBeVisible();
-  await expect(form(page)).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Open positions' })).toContainText('Long, 3×');
+  await expect(form(page)).toContainText('You are already long ETH');
   const orders = sent.filter(({ path }) => path === '/dydx/positions');
   expect(orders).toHaveLength(1);
   const { id, ...wish } = orders[0]!.body;
@@ -242,7 +284,7 @@ test('tries again after a failure without opening a second position', async ({ p
   await expect(page.getByRole('status').filter({ hasText: 'does not answer' })).toBeVisible();
   fails = false;
   await button.click();
-  await expect(page.getByRole('heading', { name: 'You are long ETH' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Open positions' })).toContainText('Long, 3×');
   const ids = sent.filter(({ path }) => path === '/dydx/positions').map(({ body }) => body.id);
   expect(ids).toHaveLength(2);
   expect(ids[0]).toBe(ids[1]);
@@ -253,17 +295,19 @@ test('shows an open position, and closes it', async ({ page }) => {
     '/dydx': HELD,
     '/dydx/positions/eth-long-1/close': VIEW,
   });
-  const held = page.getByRole('complementary', { name: 'Your ETH position' });
+  const held = page.getByRole('region', { name: 'By hand, dYdX long ETH' });
   await expect(held).toContainText('Stop, follows the price1,455.00 (−3.00%)');
-  await expect(held).toContainText('Closed by dYdX at1,014.50 (−32.37%)');
+  await expect(held).toContainText('The exchange closes it at1,014.50 (−32.37%)');
   await expect(held).toContainText('Gain so far−$4.50');
-  await held.getByRole('button', { name: 'Close ETH long' }).click();
-  await expect(form(page)).toBeVisible();
+  await expect(form(page).getByRole('button', { name: 'Open ETH long' })).toBeDisabled();
+  await page.getByRole('button', { name: 'Close ETH long' }).click();
+  await expect(form(page).getByRole('button', { name: 'Open ETH long' })).toBeEnabled();
   expect(sent.map(({ path }) => path)).toContain('/dydx/positions/eth-long-1/close');
 });
 
 test('compares each closed position with what was at risk', async ({ page }) => {
   await open(page, '/crypto/dydx', { '/dydx': HELD });
+  await page.getByRole('tab', { name: 'History' }).click();
   // +3, −1 and −5.
   await expect(page.getByText('On average these brought −1.00')).toBeVisible();
   const rows = page.getByRole('region', { name: 'Closed positions' }).getByRole('row');
@@ -277,7 +321,7 @@ test('brings everything to cash only after a yes', async ({ page }) => {
   await page.getByRole('button', { name: 'Everything to cash' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('ETH long');
-  await expect(dialog).toContainText('The account at GMX’s prices stays as it is.');
+  await expect(dialog).toContainText('The accounts at GMX’s prices stay as they are.');
   await dialog.getByRole('button', { name: 'Keep them' }).click();
   expect(sent.filter(({ path }) => path === '/dydx/cash')).toHaveLength(0);
   await page.getByRole('button', { name: 'Everything to cash' }).click();
@@ -334,13 +378,13 @@ test('says when a stop is reached and cannot close', async ({ page }) => {
 
 test('says that it is switched off, and that a coin is unknown', async ({ page }) => {
   const off = { ...VIEW, active: false, account: null, markets: [], updated_at: null };
-  await open(page, '/crypto/dydx', { '/dydx': off });
+  await open(page, '/crypto/dydx', { '/dydx': off, '/crypto': { ...NO_CRYPTO, active: true } });
   await expect(page.getByText('is switched off')).toContainText('DYDX_MARKET_DATA=direct');
   await expect(page.getByText('This is play money.')).toBeVisible();
   await expect(form(page)).toHaveCount(0);
   await page.unrouteAll();
   await open(page, '/crypto/dydx/DOGE');
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('DOGE cannot be traded here');
+  await expect(page.getByRole('heading', { name: 'DOGE cannot be traded here' })).toBeVisible();
 });
 
 for (const colorScheme of ['light', 'dark'] as const) {

@@ -14,7 +14,7 @@ import {
 } from '../lib/crypto';
 import { day, money, moment, price, share, whole } from '../lib/format';
 import { useRoute } from '../lib/router';
-import { COIN_STRATEGIES, coinPath, coinStrategyAt, coinStrategyPath } from '.';
+import { COIN_STRATEGIES, coinPath, coinStrategyAt, coinStrategyPath, cryptoPath } from '.';
 
 const YEAR = 365;
 
@@ -150,7 +150,7 @@ function Orders({ of: { key, name, orders } }: { of: CoinStrategy }) {
       key={key}
       caption={`Orders of ${name}`}
       rows={orders}
-      columns={orderColumns}
+      columns={orderColumns(key)}
       rowKey={(order) => `${order.at} ${order.symbol}`}
       sortedBy={{ label: 'Traded', descending: true }}
     />
@@ -244,6 +244,9 @@ function Now({ strategy }: { strategy: CoinStrategy }) {
       <div>
         <Switch strategy={strategy} />
       </div>
+      <p>
+        <a href={cryptoPath(strategy.key)}>Its positions, its value and its risk</a>
+      </p>
       <p className="muted">
         {decided &&
           `Last decided with the prices up to ${every === 'day' ? day(decided) : moment(Date.parse(decided))}. `}
@@ -262,13 +265,13 @@ function Line({ label, children }: { label: string; children: React.ReactNode })
   );
 }
 
-const orderColumns: Column<CoinStrategy['orders'][number]>[] = [
+const orderColumns = (key: string): Column<CoinStrategy['orders'][number]>[] => [
   { label: 'Traded', value: (o) => o.at, show: (o) => moment(o.at) },
   {
     label: 'Coin',
     value: (o) => o.symbol,
     show: (o) => (
-      <a className="ticker" href={coinPath(o.symbol)}>
+      <a className="ticker" href={coinPath(o.symbol, key)}>
         {o.symbol}
       </a>
     ),

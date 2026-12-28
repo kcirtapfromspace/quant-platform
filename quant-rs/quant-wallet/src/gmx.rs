@@ -1,0 +1,1394 @@
+//! The wallet's positions on GMX V2, and the few orders that make one of them smaller or safer.
+//!
+//! The owner opens positions on GMX's own page. Nothing here can: every order is made from a
+//! [`Position`], a [`Position`] only comes from what the chain says that the wallet has, and there
+//! is no [`Kind`] for an order that opens one or adds to it. No order puts collateral in or takes
+//! it out. What GMX pays goes to the wallet, and nobody else is named in an order.
+//!
+//! The formats are those of github.com/gmx-io/gmx-synthetics at its deployment of 2026-10-23, and for
+//! changes of orders those of github.com/gmx-io/gmx-interface. Both were tried on a copy of the chain.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::{
+    chain::{call_data, hex, keccak, number, uint, Action, Address, Answer, Node, Receipt, Word},
+    trader::AllPrices,
+    uniswap::{Token, USDC, WBTC, WETH},
+};
+
+/// GMX replaces these with some of its releases. The current ones are in
+/// `sdk/src/configs/contracts.ts` of its interface. An old router loses its rights, which
+/// [`Terms::read`] notices.
+const ROUTER: Address = Address::new("6776c2b52179BC737193DE3bc75262681006AA27");
+/// GMX's `OrderChangeRouter`. It moves and removes orders that wait, and can make none. What it is
+/// asked for happens some seconds later, and until then the order works as it was.
+const CHANGER: Address = Address::new("2b5aE23eD0C1f8900BfeB7FB18eCD2cBcC9bA25b");
+/// GMX's `OrderChangeHandler`, which knows what will happen.
+const CHANGES: Address = Address::new("b671c007F8f982457707dDD93861C5027ad0DB0b");
+const READER: Address = Address::new("Ada708aFf0f1D784D28cd8Ff4d6D977fF9599e5D");
+
+const SETTINGS: Address = Address::new("FD70de6b91282D8017aA4E741e9Ae325CAb992d8");
+const ROLES: Address = Address::new("3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72");
+const EVENTS: Address = Address::new("C8ee91A54287DB53897056e12D9819156D3822Fb");
+/// Holds the fee of an order until a keeper has executed it.
+const ORDER_VAULT: Address = Address::new("31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5");
+const REFERRALS: Address = Address::new("e6fab3F0c7199b0d34d7FbE83394fc0e0D06e99d");
+const NOBODY: Address = Address([0; 20]);
+
+/// GMX counts dollars in units of 10^-30.
+const DOLLAR: f64 = 1e30;
+/// More than any position has: GMX then takes all of it, also what was added in the meantime.
+const ALL: Word = [0xff; 32];
+/// How much worse than expected a close or a take-profit may be. GMX's own page allows as much.
+const WORST_PRICE: f64 = 0.01;
+/// A keeper's fee is this many times what it costs now. GMX gives back what is left of it. An order
+/// can wait for weeks, and networks are expensive when prices fall. Without enough, GMX may leave
+/// the order alone.
+const SPARE_FEE: u128 = 3;
+/// In seconds. After five minutes GMX lets the owner cancel a close. A little more, because a keeper
+/// may be at it.
+const CLOSE_EXPIRES: u128 = 330;
+/// The most that is read at once. The wallet of one person has a few.
+const MOST: u128 = 100;
+/// After trouble with one position it goes on with the others for this long. The wallet's own stops
+/// wait meanwhile.
+const GOES_ON_FOR: Duration = Duration::from_secs(10);
+const POSITION_WORDS: usize = 19;
+
+/// A market whose prices are known here.
+#[derive(Debug, PartialEq)]
+struct Market {
+    address: Address,
+    /// Which one of [`quant_strategy::coins::COINS`].
+    coin: usize,
+    /// What the winners are paid in: those of a rising price, and those of a falling one.
+    long: &'static Token,
+    short: &'static Token,
+}
+
+const MARKETS: [Market; 4] = [
+    Market {
+        address: Address::new("47c031236e19d024b42f8AE6780E44A573170703"),
+        coin: 0,
+        long: &WBTC,
+        short: &USDC,
+    },
+    Market {
+        address: Address::new("70d95587d40A2caf56bd97485aB3Eec10Bee6336"),
+        coin: 1,
+        long: &WETH,
+        short: &USDC,
+    },
+    Market {
+        address: Address::new("7C11F78Ce78768518D743E81Fdfa2F860C6b9A77"),
+        coin: 0,
+        long: &WBTC,
+        short: &WBTC,
+    },
+    Market {
+        address: Address::new("450bb6774Dd8a756274E0ab4107953259d2ac541"),
+        coin: 1,
+        long: &WETH,
+        short: &WETH,
+    },
+];
+
+/// The orders that make a position smaller, with GMX's numbers. It has others, that open a position
+/// or add to one. They are left out, so nothing here can ask for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Close = 4,
+    TakeProfit = 5,
+    Stop = 6,
+}
+
+/// What a person can want of a position. Prices are in dollars.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    /// Sets the stop, or moves the one that is there. Afterwards there is one, for all of it.
+    Stop(f64),
+    TakeProfit(f64),
+    /// This part of it, up to 1.
+    Close(f64),
+    RemoveStop,
+    RemoveTakeProfit,
+}
+
+impl Change {
+    /// How it is written down and asked for: its name, and its price or its part.
+    pub fn name(self) -> (&'static str, Option<f64>) {
+        match self {
+            Self::Stop(price) => ("stop", Some(price)),
+            Self::TakeProfit(price) => ("take_profit", Some(price)),
+            Self::Close(share) => ("close", Some(share)),
+            Self::RemoveStop => ("remove_stop", None),
+            Self::RemoveTakeProfit => ("remove_take_profit", None),
+        }
+    }
+
+    /// Whether it makes an order that waits for a price. All others are over within a minute.
+    pub fn waits(self) -> bool {
+        matches!(self, Self::Stop(_) | Self::TakeProfit(_))
+    }
+
+    /// Missing for a name that is not known, and for one with an amount too many or too few.
+    pub fn named(name: &str, amount: Option<f64>) -> Option<Self> {
+        match (name, amount) {
+            ("stop", Some(price)) => Some(Self::Stop(price)),
+            ("take_profit", Some(price)) => Some(Self::TakeProfit(price)),
+            ("close", Some(share)) => Some(Self::Close(share)),
+            ("remove_stop", None) => Some(Self::RemoveStop),
+            ("remove_take_profit", None) => Some(Self::RemoveTakeProfit),
+            _ => None,
+        }
+    }
+}
+
+/// An order that waits at GMX to make a position smaller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Order {
+    pub key: Word,
+    pub kind: Kind,
+    /// In dollars.
+    pub price: f64,
+    /// Of the position.
+    pub share: f64,
+    /// GMX tried it, and could not. It may not try again.
+    pub frozen: bool,
+    /// What the owner has changed, and GMX has not done yet.
+    pub pending: Option<Pending>,
+    fee: u128,
+    ends_with_position: bool,
+    /// GMX's keepers let a close lie, and will not do it any more.
+    pub expired: bool,
+    /// It pays this wallet, and names nobody else.
+    plain: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pending {
+    /// It gets this price.
+    Move(f64),
+    Remove,
+    Other,
+}
+
+/// A position that the wallet has now. There is no way to make one up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Position {
+    pub key: Word,
+    pub coin: usize,
+    pub long: bool,
+    /// When it was opened, or added to for the last time, in seconds. GMX keeps no other.
+    pub entered_at: i64,
+    /// In dollars, as all that follows.
+    pub size: f64,
+    pub price: f64,
+    /// What it pays when all of it is closed now, after all costs.
+    pub brings: f64,
+    /// What closing it costs: GMX's fee, and what it has cost to hold since it last changed.
+    pub costs: f64,
+    /// Coins that it stands for.
+    pub tokens: f64,
+    /// How much more it brings when the price is a dollar higher.
+    pub per_dollar: f64,
+    /// Where GMX closes it, because too little of the collateral is left. Missing if that is not
+    /// on the side where it loses.
+    pub liquidation: Option<f64>,
+    pub orders: Vec<Order>,
+    /// All of its orders could be read.
+    whole: bool,
+    owner: Address,
+    market: &'static Market,
+    collateral: &'static Token,
+    /// The size in GMX's units.
+    units: u128,
+}
+
+pub struct Look {
+    pub positions: Vec<Position>,
+    /// How many more there are: in markets that this program does not know, or not readable now.
+    pub others: usize,
+    /// The keys of all orders that the wallet has at GMX, whatever they are for.
+    pub orders: Vec<Word>,
+    /// What could not be read. All the rest is right.
+    pub trouble: Option<String>,
+}
+
+impl Look {
+    fn misses(&mut self, what: &str, error: &anyhow::Error) {
+        let trouble = || format!("could not read {what}: {error:#}");
+        self.trouble.get_or_insert_with(trouble);
+    }
+}
+
+/// What GMX asks for an order now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Terms {
+    /// The network's work of a keeper, as GMX reckons it.
+    work: u128,
+    /// Who takes changes of orders that wait.
+    changer: Address,
+}
+
+impl Terms {
+    /// Fails when GMX has replaced the router. The orders that are there are still executed then.
+    pub async fn read(node: &Node) -> Result<Self> {
+        let of = |name: &'static str| async move {
+            let ask = call_data("getUint(bytes32)", &[keccak(&text(name))]);
+            node.read(SETTINGS, &ask, None).await
+        };
+        let has_rights = |router: Address| async move {
+            let role = keccak(&text("CONTROLLER"));
+            let ask = call_data("hasRole(address,bytes32)", &[router.word(), role]);
+            node.read(ROLES, &ask, None).await
+        };
+        let (fixed, per_price, order, swap, factor, delay, router, changer) = tokio::try_join!(
+            of("ESTIMATED_GAS_FEE_BASE_AMOUNT_V2_1"),
+            of("ESTIMATED_GAS_FEE_PER_ORACLE_PRICE"),
+            of("DECREASE_ORDER_GAS_LIMIT"),
+            of("SINGLE_SWAP_GAS_LIMIT"),
+            of("ESTIMATED_GAS_FEE_MULTIPLIER_FACTOR"),
+            of("ORDER_CHANGE_DELAY"),
+            has_rights(ROUTER),
+            has_rights(CHANGER),
+        )?;
+        ensure!(
+            router == 1 && (delay == 0 || changer == 1),
+            "GMX has replaced a contract that this program knows, so it can change nothing there \
+             until it is updated. The stops that are there still work, and GMX's own page works too"
+        );
+        // The settings answer 0 for a name that they do not know.
+        ensure!(
+            order > 0 && factor > 0,
+            "GMX's fee for its keepers is not where it was"
+        );
+        // Three prices, of the coin and of both sorts of collateral, and a swap of the gain.
+        let orders = (order + swap) as f64 * (factor as f64 / DOLLAR);
+        let work = fixed + 3 * per_price + orders as u128;
+        // Without a delay GMX goes back to its first way, by its own rule.
+        let changer = if delay == 0 { ROUTER } else { CHANGER };
+        Ok(Self { work, changer })
+    }
+
+    /// The fee for an order, in the smallest unit of ether.
+    pub fn fee(self, base_fee: u128) -> u128 {
+        self.work * base_fee * SPARE_FEE
+    }
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────
+
+/// The positions of a wallet at a block, with their orders. One that cannot be read hides no other.
+pub async fn look(node: &Node, me: Address, prices: &AllPrices, at: u64) -> Result<Look> {
+    let of_me = |what: &str| {
+        let words = [SETTINGS.word(), me.word(), uint(0), uint(MOST)];
+        call_data(&format!("{what}(address,address,uint256,uint256)"), &words)
+    };
+    let ask = of_me("getAccountPositions");
+    let answer = node.call(READER, &ask, Some(at)).await?;
+    let list = Answer(&answer).follow(0)?;
+    let count = usize::try_from(list.number(0)?)?;
+    ensure!(
+        list.0.len() == 32 * (1 + count * POSITION_WORDS),
+        "GMX's positions are not laid out as they were"
+    );
+    let ask = of_me("getAccountOrders");
+    let (orders, time) = tokio::try_join!(node.call(READER, &ask, Some(at)), node.time(at))?;
+    let orders = Answer(&orders).follow(0)?.items()?;
+    let keys = orders.iter().map(|order| order.word(0));
+    let mut look = Look {
+        positions: Vec::new(),
+        others: 0,
+        orders: keys.collect::<Result<_>>()?,
+        trouble: None,
+    };
+    let began = Instant::now();
+    for record in list.0[32..].chunks(32 * POSITION_WORDS) {
+        if look.trouble.is_some() && began.elapsed() > GOES_ON_FOR {
+            look.others += 1;
+            continue;
+        }
+        let mut position = match read_position(node, me, Answer(record), prices, at).await {
+            Ok(Some(position)) => position,
+            Ok(None) => {
+                look.others += 1;
+                continue;
+            }
+            Err(error) => {
+                look.others += 1;
+                look.misses("one of the positions", &error);
+                continue;
+            }
+        };
+        for order in &orders {
+            let mut order = match read_order(&position, *order, time) {
+                Ok(Some(order)) => order,
+                Ok(None) => continue,
+                Err(error) => {
+                    position.whole = false;
+                    look.misses("one of the orders", &error);
+                    continue;
+                }
+            };
+            if order.kind != Kind::Close {
+                // After the first that fails, the others are not asked for: it takes long.
+                order.pending = if position.whole {
+                    let pending = pending(node, &position, order.key, at).await;
+                    pending.unwrap_or_else(|error| {
+                        position.whole = false;
+                        look.misses("whether one of the orders changes", &error);
+                        Some(Pending::Other)
+                    })
+                } else {
+                    Some(Pending::Other)
+                };
+            }
+            position.orders.push(order);
+        }
+        look.positions.push(position);
+    }
+    Ok(look)
+}
+
+/// Missing if it is in a market that is not known here.
+async fn read_position(
+    node: &Node,
+    me: Address,
+    record: Answer<'_>,
+    prices: &AllPrices,
+    at: u64,
+) -> Result<Option<Position>> {
+    ensure!(
+        record.address(0)? == me,
+        "GMX sent the position of another wallet"
+    );
+    let (market, token) = (record.address(1)?, record.address(2)?);
+    let Some(market) = MARKETS.iter().find(|known| known.address == market) else {
+        return Ok(None);
+    };
+    let mut sorts = [market.long, market.short].into_iter();
+    let collateral = sorts
+        .find(|known| known.address == token)
+        .context("GMX sent a position with a collateral that its market does not have")?;
+    let (units, long) = (record.number(3)?, record.yes(18)?);
+    let price = prices[market.coin];
+    let coin = [&WBTC, &WETH][market.coin];
+    let (size, tokens) = (units as f64 / DOLLAR, coin.amount(record.number(4)?));
+    let deposit = collateral.amount(record.number(5)?);
+    let key = keccak(
+        &[
+            me.word(),
+            market.address.word(),
+            token.word(),
+            uint(long.into()),
+        ]
+        .concat(),
+    );
+
+    // GMX's own rule says what would be left of the collateral at this price, and what has to be.
+    let price_of = |token: &Token| if token == &USDC { 1.0 } else { price };
+    let mut words = vec![
+        SETTINGS.word(),
+        REFERRALS.word(),
+        key,
+        market.address.word(),
+    ];
+    words.extend(
+        [
+            index(market.coin),
+            market.long.address,
+            market.short.address,
+        ]
+        .map(Address::word),
+    );
+    for (dollars, decimals) in [
+        (price, coin.decimals),
+        (price_of(market.long), market.long.decimals),
+        (price_of(market.short), market.short.decimals),
+    ] {
+        words.extend([uint(units_of_price(dollars, decimals)); 2]);
+    }
+    words.extend([uint(1), uint(1)]);
+    let ask = call_data(
+        "isPositionLiquidatable(address,address,bytes32,(address,address,address,address),\
+         ((uint256,uint256),(uint256,uint256),(uint256,uint256)),bool,bool)",
+        &words,
+    );
+    let answer = node.call(READER, &ask, Some(at)).await?;
+    let answer = Answer(&answer);
+    let dollars = |at: usize| -> Result<f64> { Ok(signed(&answer.word(at)?)? / DOLLAR) };
+    let (brings, needed) = (dollars(2)?, dollars(3)?.max(dollars(4)?));
+
+    let up = if long { tokens } else { -tokens };
+    let before_costs = deposit * price_of(collateral) + up * price - up.signum() * size;
+    let per_dollar = up + if collateral == &USDC { 0.0 } else { deposit };
+    let liquidation = price - (brings - needed) / per_dollar;
+    let losing = if long {
+        liquidation > 0.0 && liquidation < price
+    } else {
+        liquidation > price
+    };
+    Ok(Some(Position {
+        key,
+        coin: market.coin,
+        long,
+        entered_at: record.number(14)?.try_into()?,
+        size,
+        price,
+        brings,
+        costs: before_costs - brings,
+        tokens,
+        per_dollar,
+        liquidation: Some(liquidation).filter(|price| losing && price.is_finite()),
+        orders: Vec::new(),
+        whole: true,
+        owner: me,
+        market,
+        collateral,
+        units,
+    }))
+}
+
+/// Missing if it is for something else, or if it does not make the position smaller.
+/// `time` is that of the chain, in seconds.
+fn read_order(position: &Position, info: Answer, time: u128) -> Result<Option<Order>> {
+    let order = info.follow(1)?;
+    let who = order.follow(0)?;
+    // After the place of the addresses come 13 numbers, and then whether it is for a long one.
+    let kind = match order.number(1)? {
+        4 => Kind::Close,
+        5 => Kind::TakeProfit,
+        6 => Kind::Stop,
+        _ => return Ok(None),
+    };
+    if who.address(0)? != position.owner
+        || who.address(5)? != position.market.address
+        || who.address(6)? != position.collateral.address
+        || order.yes(14)? != position.long
+    {
+        return Ok(None);
+    }
+    let units = number(&order.word(3)?).unwrap_or(u128::MAX);
+    let me = position.owner;
+    Ok(Some(Order {
+        key: info.word(0)?,
+        kind,
+        price: position.dollars(&order.word(5)?),
+        share: (units as f64 / position.units as f64).min(1.0),
+        frozen: order.yes(16)?,
+        pending: None,
+        ends_with_position: order.yes(17)?,
+        fee: order.number(7)?,
+        expired: kind == Kind::Close && order.number(11)? + CLOSE_EXPIRES < time,
+        plain: who.address(1)? == me
+            && [NOBODY, me].contains(&who.address(2)?)
+            && who.address(3)? == NOBODY
+            && who.address(4)? == NOBODY,
+    }))
+}
+
+async fn pending(
+    node: &Node,
+    position: &Position,
+    order: Word,
+    at: u64,
+) -> Result<Option<Pending>> {
+    let ask = call_data("getPendingOrderChange(bytes32)", &[order]);
+    let answer = node.call(CHANGES, &ask, Some(at)).await?;
+    let answer = Answer(&answer);
+    Ok(match answer.number(0)? {
+        0 => None,
+        1 => Some(Pending::Remove),
+        2 => Some(Pending::Move(position.dollars(&answer.word(4)?))),
+        _ => Some(Pending::Other),
+    })
+}
+
+/// GMX's name for the coin of a market. That of Bitcoin is not a token.
+fn index(coin: usize) -> Address {
+    [
+        Address::new("47904963fc8b2340414262125aF798B9655E58Cd"),
+        WETH.address,
+    ][coin]
+}
+
+/// To a hundredth of a cent, so that a round price stays round.
+fn units_of_price(dollars: f64, decimals: i32) -> u128 {
+    (dollars * 1e4).round().max(0.0) as u128 * 10u128.pow((26 - decimals) as u32)
+}
+
+fn signed(word: &Word) -> Result<f64> {
+    if word[0] < 0x80 {
+        return Ok(number(word)? as f64);
+    }
+    // The other way round and one more is the same number without its sign.
+    Ok(-(number(&word.map(|byte| !byte))? as f64 + 1.0))
+}
+
+/// A text as contracts pack it before they hash it.
+fn text(name: &str) -> Vec<u8> {
+    let mut packed = [uint(32), uint(name.len() as u128)].concat();
+    packed.extend(name.as_bytes());
+    packed.resize(packed.len().next_multiple_of(32), 0);
+    packed
+}
+
+// ── Changing ──────────────────────────────────────────────────────────────────
+
+impl Position {
+    fn token(&self) -> &'static Token {
+        [&WBTC, &WETH][self.coin]
+    }
+
+    /// A price that GMX sent.
+    fn dollars(&self, price: &Word) -> f64 {
+        number(price).unwrap_or(u128::MAX) as f64 / 10f64.powi(30 - self.token().decimals)
+    }
+
+    pub fn entry(&self) -> f64 {
+        self.size / self.tokens
+    }
+
+    /// What it has gained, after all costs.
+    pub fn gain(&self) -> f64 {
+        let up = if self.long { 1.0 } else { -1.0 };
+        up * (self.tokens * self.price - self.size) - self.costs
+    }
+
+    /// Whether the position loses when the price goes from here to there.
+    fn loses(&self, from: f64, to: f64) -> bool {
+        if self.long {
+            to < from
+        } else {
+            to > from
+        }
+    }
+
+    /// A stop that is a normal day away from the entry, or from the price if that is already past
+    /// it. If GMX would close the position before that, half of the way to there. `day` is how far
+    /// the price goes on a normal day, as a fraction.
+    pub fn sensible_stop(&self, day: f64) -> f64 {
+        let up = if self.long { 1.0 } else { -1.0 };
+        let mut stop = self.entry() * (1.0 - up * day);
+        if !self.loses(self.price, stop) {
+            stop = self.price * (1.0 - up * day);
+        }
+        match self.liquidation {
+            Some(end) if !self.loses(stop, end) => (self.price + end) / 2.0,
+            _ => stop,
+        }
+    }
+
+    fn orders_of(&self, kind: Kind) -> impl Iterator<Item = &Order> + Clone {
+        self.orders.iter().filter(move |order| order.kind == kind)
+    }
+
+    /// Fails while one of its orders is not readable, because then nobody can say what is there
+    /// already. Closing needs none of them.
+    pub fn known_for(&self, change: Change) -> Result<(), String> {
+        if self.whole || matches!(change, Change::Close(_)) {
+            return Ok(());
+        }
+        Err(
+            "One of its orders at GMX cannot be read now. Try again in a minute. Closing works"
+                .into(),
+        )
+    }
+
+    /// Whether it is already as somebody wants it, or will be in a moment.
+    pub fn has(&self, change: Change) -> bool {
+        let stays = |kind: Kind| {
+            let orders = self.orders_of(kind);
+            orders.filter(|order| order.pending != Some(Pending::Remove))
+        };
+        let one = |kind: Kind, wanted: f64| {
+            let mut orders = stays(kind);
+            let first = orders.next().filter(|order| {
+                let price = match order.pending {
+                    Some(Pending::Move(price)) => price,
+                    _ => order.price,
+                };
+                let same = (price - wanted).abs() < 1e-3;
+                same && order.share == 1.0 && order.plain && !order.frozen
+            });
+            first.is_some() && orders.next().is_none()
+        };
+        match change {
+            Change::Stop(price) => one(Kind::Stop, price),
+            Change::TakeProfit(price) => one(Kind::TakeProfit, price),
+            Change::Close(_) => false,
+            Change::RemoveStop => stays(Kind::Stop).next().is_none(),
+            Change::RemoveTakeProfit => stays(Kind::TakeProfit).next().is_none(),
+        }
+    }
+
+    /// Fails with the reason for the person who asked. `now` is in seconds.
+    pub fn check(&self, change: Change) -> Result<(), String> {
+        let (worse, better) = if self.long {
+            ("below", "above")
+        } else {
+            ("above", "below")
+        };
+        // GMX takes one change of an order at a time.
+        let kind = match change {
+            Change::Stop(_) | Change::RemoveStop => Some(Kind::Stop),
+            Change::TakeProfit(_) | Change::RemoveTakeProfit => Some(Kind::TakeProfit),
+            Change::Close(_) => None,
+        };
+        let mut orders = kind.into_iter().flat_map(|kind| self.orders_of(kind));
+        if orders.any(|order| order.pending.is_some()) {
+            return Err("GMX is still doing your last change of it. Wait some seconds".into());
+        }
+        // Such an order can neither be made to pay the wallet nor be replaced in one step.
+        let mut orders = kind.into_iter().flat_map(|kind| self.orders_of(kind));
+        let removes = matches!(change, Change::RemoveStop | Change::RemoveTakeProfit);
+        if !removes && orders.clone().next().is_some() && !orders.any(|order| order.plain) {
+            let why = "The order that is there pays somebody else, or tells another program. \
+                       Remove it first, and then set your own";
+            return Err(why.into());
+        }
+        let known = |price: f64| {
+            let sane =
+                price.is_finite() && price > self.price / 100.0 && price < self.price * 100.0;
+            sane.then_some(())
+                .ok_or("That is not a price for this coin".to_string())
+        };
+        match change {
+            Change::Stop(price) => {
+                known(price)?;
+                if !self.loses(self.price, price) {
+                    return Err(format!(
+                        "A stop has to be {worse} the price, which is {:.2} now",
+                        self.price
+                    ));
+                }
+                match self.liquidation {
+                    Some(end) if !self.loses(price, end) => Err(format!(
+                        "GMX closes this position at about {end:.2}, so a stop there comes too late"
+                    )),
+                    _ => Ok(()),
+                }
+            }
+            Change::TakeProfit(price) => {
+                known(price)?;
+                if self.loses(price, self.price) {
+                    return Ok(());
+                }
+                Err(format!(
+                    "A take-profit has to be {better} the price, which is {:.2} now",
+                    self.price
+                ))
+            }
+            Change::Close(share) if !(share > 0.0 && share <= 1.0) => {
+                Err("A part of a position is more than nothing and at most all of it".into())
+            }
+            Change::Close(_) => {
+                if self.orders_of(Kind::Close).any(|order| !order.expired) {
+                    return Err(
+                        "GMX is already closing a part of it. Wait until that is done".into(),
+                    );
+                }
+                Ok(())
+            }
+            Change::RemoveStop | Change::RemoveTakeProfit => Ok(()),
+        }
+    }
+
+    /// The transaction for a change that [`Position::check`] allows. All of it happens or nothing
+    /// does. A stop that moves is never away: GMX keeps the old price until the new one counts.
+    pub fn action(&self, change: Change, terms: Terms, base_fee: u128) -> Action {
+        let fee = terms.fee(base_fee);
+        let remove = |kind: Kind| {
+            let orders = self.orders_of(kind).map(Order::cancel);
+            router_call(terms.changer, 0, orders.collect())
+        };
+        match change {
+            Change::Stop(price) => self.set(Kind::Stop, price, fee, terms),
+            Change::TakeProfit(price) => self.set(Kind::TakeProfit, price, fee, terms),
+            Change::Close(share) => {
+                let mut calls = vec![self.create(Kind::Close, self.price, share, fee)];
+                // GMX no longer executes these, and keeps their fee until somebody cancels them.
+                let old = self.orders_of(Kind::Close);
+                calls.extend(old.filter(|order| order.expired).map(Order::cancel));
+                router_call(ROUTER, fee, calls)
+            }
+            Change::RemoveStop => remove(Kind::Stop),
+            Change::RemoveTakeProfit => remove(Kind::TakeProfit),
+        }
+    }
+
+    /// Changes one order of a kind and cancels the others. Without one it makes one.
+    fn set(&self, kind: Kind, price: f64, fee: u128, terms: Terms) -> Action {
+        let Some(order) = self.orders_of(kind).find(|order| order.plain) else {
+            return router_call(ROUTER, fee, vec![self.create(kind, price, 1.0, fee)]);
+        };
+        let words = [
+            order.key,
+            ALL,
+            self.acceptable(kind, price),
+            self.units(price),
+            uint(0),
+            uint(0),
+            uint(self.swaps_gain()),
+            uint(order.ends_with_position.into()),
+        ];
+        let change = "updateOrder(bytes32,uint256,uint256,uint256,uint256,uint256,uint8,bool)";
+        let mut calls = vec![call_data(change, &words)];
+        let others = self.orders_of(kind).filter(|other| other.key != order.key);
+        calls.extend(others.map(Order::cancel));
+        // Its fee was paid when it was made. The network may be more expensive now.
+        router_call(terms.changer, fee.saturating_sub(order.fee), calls)
+    }
+
+    fn units(&self, price: f64) -> Word {
+        uint(units_of_price(price, self.token().decimals))
+    }
+
+    /// The worst price to accept. A stop takes any, as on GMX's own page: one that waits for a
+    /// better price while the market falls is none. The price is that of GMX's oracles and not of
+    /// a pool, so nobody can push it for a moment.
+    fn acceptable(&self, kind: Kind, price: f64) -> Word {
+        match (kind, self.long) {
+            (Kind::Stop, true) => uint(0),
+            (Kind::Stop, false) => ALL,
+            (_, true) => self.units(price * (1.0 - WORST_PRICE)),
+            (_, false) => self.units(price * (1.0 + WORST_PRICE)),
+        }
+    }
+
+    /// Whether GMX should pay the gain in dollars too, when the collateral is dollars.
+    fn swaps_gain(&self) -> u128 {
+        (self.collateral == &USDC && self.long).into()
+    }
+
+    /// The only place that makes an order.
+    fn create(&self, kind: Kind, price: f64, share: f64, fee: u128) -> Vec<u8> {
+        let me = self.owner.word();
+        let size = if share == 1.0 {
+            ALL
+        } else {
+            uint((self.units as f64 * share) as u128)
+        };
+        let waits = kind != Kind::Close;
+        let trigger = if waits { self.units(price) } else { uint(0) };
+        let words = [
+            uint(32),
+            // Where the addresses are, counted from here.
+            uint(16 * 32),
+            size,
+            // The collateral stays in what is left of the position, so its leverage only falls.
+            uint(0),
+            trigger,
+            self.acceptable(kind, price),
+            uint(fee),
+            uint(0),
+            uint(0),
+            uint(0),
+            uint(kind as u128),
+            uint(self.swaps_gain()),
+            uint(self.long.into()),
+            uint(0),
+            // It ends with the position.
+            uint(waits.into()),
+            // Nobody's referral, and no other data.
+            uint(0),
+            uint(24 * 32),
+            // Who gets what it pays, and who gets the rest of the fee.
+            me,
+            me,
+            // Whom to call, and who gets a fee for his page.
+            NOBODY.word(),
+            NOBODY.word(),
+            self.market.address.word(),
+            self.collateral.address.word(),
+            // No swaps in other markets.
+            uint(7 * 32),
+            uint(0),
+            // The length of the other data.
+            uint(0),
+        ];
+        call_data(CREATE, &words)
+    }
+}
+
+const CREATE: &str = "createOrder(((address,address,address,address,address,address,address[]),\
+                      (uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256),\
+                      uint8,uint8,bool,bool,bool,bytes32,bytes32[]))";
+
+impl Order {
+    fn cancel(&self) -> Vec<u8> {
+        call_data("cancelOrder(bytes32)", &[self.key])
+    }
+}
+
+/// Several calls of a router in one transaction, with ether for GMX's keepers.
+fn router_call(to: Address, value: u128, mut calls: Vec<Vec<u8>>) -> Action {
+    if value > 0 {
+        let words = [ORDER_VAULT.word(), uint(value)];
+        calls.insert(0, call_data("sendWnt(address,uint256)", &words));
+    }
+    let mut places = Vec::new();
+    let mut packed = Vec::new();
+    for call in &calls {
+        places.push(uint((calls.len() * 32 + packed.len()) as u128));
+        packed.extend(uint(call.len() as u128));
+        packed.extend(call);
+        packed.resize(packed.len().next_multiple_of(32), 0);
+    }
+    let mut data = call_data("multicall(bytes[])", &[uint(32), uint(calls.len() as u128)]);
+    data.extend(places.concat());
+    data.extend(packed);
+    Action { to, value, data }
+}
+
+// ── What became of an order ───────────────────────────────────────────────────
+
+/// How an order left GMX's list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// In the transaction with this number.
+    Executed(String),
+    /// The owner took it back, or the position ended before it was needed.
+    Withdrawn(&'static str),
+    /// GMX did not do it, for this reason.
+    Refused(String),
+}
+
+const NEWS: [&str; 5] = [
+    "OrderCreated",
+    "OrderUpdateRequested",
+    "OrderCancelRequested",
+    // Without the delay.
+    "OrderUpdated",
+    "OrderCancelled",
+];
+
+fn is(note: &Value, topic: usize, word: Word) -> bool {
+    let topic = note["topics"][topic].as_str();
+    topic.is_some_and(|topic| topic.eq_ignore_ascii_case(&hex(&word)))
+}
+
+fn named(note: &Value, name: &str) -> bool {
+    is(note, 1, keccak(name.as_bytes()))
+}
+
+/// The order that a transaction of the wallet made, or wants to have changed or removed.
+pub fn order_in(receipt: &Receipt, me: Address) -> Option<Word> {
+    let mut notes = receipt.logs().iter();
+    let note = notes.find(|note| {
+        let at = note["address"].as_str().map(str::to_lowercase);
+        at == Some(EVENTS.to_string())
+            && NEWS.iter().any(|name| named(note, name))
+            && is(note, 3, me.word())
+    })?;
+    let key = crate::chain::from_hex(note["topics"][2].as_str()?).ok()?;
+    key.try_into().ok()
+}
+
+/// What happened to an order between two blocks. Missing if nothing did. A public node refuses to
+/// search some millions of blocks at once, which are a week.
+pub async fn outcome(node: &Node, order: Word, blocks: (u64, u64)) -> Result<Option<Outcome>> {
+    // One value for each topic: with a choice of them, public nodes search fewer blocks.
+    let notes = node
+        .notes(EVENTS, &[None, None, Some(order)], blocks)
+        .await?;
+    if let Some(note) = notes.iter().find(|note| named(note, "OrderExecuted")) {
+        let hash = note["transactionHash"].as_str();
+        let hash = hash.context("the node sent a note without its transaction")?;
+        return Ok(Some(Outcome::Executed(hash.into())));
+    }
+    let Some(note) = notes.iter().find(|note| named(note, "OrderCancelled")) else {
+        return Ok(None);
+    };
+    let data = crate::chain::from_hex(note["data"].as_str().unwrap_or_default())?;
+    Ok(Some(reason(&data).unwrap_or(Outcome::Refused(
+        "It gave a reason that is not known here".into(),
+    ))))
+}
+
+/// The reason in a note: who sent it, its name, and then lists of named values, one list for each
+/// sort of value. The sixth has bytes in it and the seventh has texts.
+fn reason(data: &[u8]) -> Result<Outcome> {
+    let lists = Answer(data).follow(2)?;
+    let value = |sort: usize, name: &str| -> Result<Vec<u8>> {
+        for item in lists.follow(sort)?.follow(0)?.items()? {
+            if item.follow(0)?.bytes()? == name.as_bytes() {
+                return Ok(item.follow(1)?.bytes()?.to_vec());
+            }
+        }
+        Ok(Vec::new())
+    };
+    let (told, error) = (value(6, "reason")?, value(5, "reasonBytes")?);
+    Ok(match &told[..] {
+        b"USER_INITIATED_CANCEL" => Outcome::Withdrawn("You removed it"),
+        b"AUTO_CANCEL" => Outcome::Withdrawn("The position was closed before it was needed"),
+        _ => {
+            let known = REASONS.iter().find(|(name, _)| {
+                error.starts_with(&keccak(name.as_bytes())[..4]) && !error.is_empty()
+            });
+            Outcome::Refused(match known {
+                Some((_, why)) => (*why).into(),
+                None if told.is_empty() => {
+                    format!("GMX's error {}", hex(&error[..error.len().min(4)]))
+                }
+                None => String::from_utf8_lossy(&told).into_owned(),
+            })
+        }
+    })
+}
+
+/// The errors of GMX that a close can run into.
+const REASONS: [(&str, &str); 5] = [
+    (
+        "OrderNotFulfillableAtAcceptablePrice(uint256,uint256)",
+        "The price moved more than 1% away before GMX could do it",
+    ),
+    ("EmptyPosition()", "The position was already closed"),
+    (
+        "InsufficientFundsToPayForCosts(uint256,string)",
+        "Too little of the collateral is left to pay the costs",
+    ),
+    (
+        "LiquidatablePosition(string,int256,int256,int256)",
+        "What is left of the position would be too small for its size. Close all of it",
+    ),
+    (
+        "DisabledFeature(bytes32)",
+        "GMX has switched this off for the moment",
+    ),
+];
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    const ME: Address = Address([7; 20]);
+    const TERMS: Terms = Terms {
+        work: 5_000_000,
+        changer: CHANGER,
+    };
+    const BASE_FEE: u128 = 20_000_000;
+    const FEE: u128 = 5_000_000 * BASE_FEE * SPARE_FEE;
+
+    /// $100 of ether at an entry of 2,000, and a price of 2,000 now.
+    pub(crate) fn position(long: bool, collateral: &'static Token) -> Position {
+        let market = MARKETS
+            .iter()
+            .find(|market| market.coin == 1 && [market.long, market.short].contains(&collateral));
+        Position {
+            key: [9; 32],
+            coin: 1,
+            long,
+            entered_at: 90,
+            size: 100.0,
+            price: 2_000.0,
+            brings: 49.9,
+            costs: 0.1,
+            tokens: 0.05,
+            per_dollar: if long { 0.05 } else { -0.05 },
+            liquidation: Some(if long { 1_020.0 } else { 2_980.0 }),
+            orders: Vec::new(),
+            whole: true,
+            owner: ME,
+            market: market.unwrap(),
+            collateral,
+            units: 100 * 10u128.pow(30),
+        }
+    }
+
+    pub(crate) fn order(kind: Kind, price: f64) -> Order {
+        Order {
+            key: [kind as u8; 32],
+            kind,
+            price,
+            share: 1.0,
+            frozen: false,
+            pending: None,
+            fee: FEE,
+            ends_with_position: true,
+            expired: false,
+            plain: true,
+        }
+    }
+
+    fn every_position() -> Vec<Position> {
+        let sorts: [&'static Token; 2] = [&USDC, &WETH];
+        let sides = [true, false].into_iter();
+        sides
+            .flat_map(|long| sorts.map(|token| position(long, token)))
+            .collect()
+    }
+
+    fn changes(position: &Position) -> [Change; 6] {
+        let (stop, profit) = if position.long {
+            (1_900.0, 2_100.0)
+        } else {
+            (2_100.0, 1_900.0)
+        };
+        [
+            Change::Stop(stop),
+            Change::TakeProfit(profit),
+            Change::Close(0.5),
+            Change::Close(1.0),
+            Change::RemoveStop,
+            Change::RemoveTakeProfit,
+        ]
+    }
+
+    /// The calls in a transaction: each one's first four bytes, and its words.
+    fn calls(action: &Action) -> Vec<(Vec<u8>, Vec<Word>)> {
+        let start = call_data("multicall(bytes[])", &[]);
+        assert_eq!(action.data[..4], start);
+        let list = Answer(&action.data[4..]).follow(0).unwrap();
+        let one = |item: Answer| {
+            let call = item.bytes().unwrap();
+            let words = call[4..].chunks(32).map(|word| word.try_into().unwrap());
+            (call[..4].to_vec(), words.collect())
+        };
+        list.items().unwrap().into_iter().map(one).collect()
+    }
+
+    fn named(signature: &str) -> Vec<u8> {
+        call_data(signature, &[])
+    }
+
+    #[test]
+    fn whatever_is_wanted_every_transaction_only_makes_a_position_smaller_and_pays_the_wallet() {
+        let update = "updateOrder(bytes32,uint256,uint256,uint256,uint256,uint256,uint8,bool)";
+        let mut seen = [0; 4];
+        for mut position in every_position() {
+            for orders in [
+                vec![],
+                vec![
+                    order(Kind::Stop, 1_800.0),
+                    order(Kind::TakeProfit, 2_200.0),
+                    order(Kind::Stop, 1_700.0),
+                ],
+            ] {
+                position.orders = orders;
+                for change in changes(&position) {
+                    let action = position.action(change, TERMS, BASE_FEE);
+                    assert!([ROUTER, CHANGER].contains(&action.to));
+                    let mut sent = 0;
+                    for (name, words) in calls(&action) {
+                        if name == named("sendWnt(address,uint256)") {
+                            seen[0] += 1;
+                            assert_eq!(words[0], ORDER_VAULT.word());
+                            sent += number(&words[1]).unwrap();
+                        } else if name == named(update) {
+                            seen[1] += 1;
+                            assert_eq!(action.to, CHANGER);
+                            assert!(position.orders.iter().any(|order| order.key == words[0]));
+                        } else if name == named("cancelOrder(bytes32)") {
+                            seen[2] += 1;
+                            assert!(position.orders.iter().any(|order| order.key == words[0]));
+                        } else {
+                            assert_eq!(name, named(CREATE), "{change:?}");
+                            seen[3] += 1;
+                            assert_eq!(action.to, ROUTER);
+                            is_harmless(&position, &words);
+                        }
+                    }
+                    assert_eq!(sent, action.value, "all the ether is for the keepers");
+                    assert!(action.value <= FEE);
+                }
+            }
+        }
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+    }
+
+    /// GMX's own layout of an order, read independently of how it is written here.
+    fn is_harmless(position: &Position, words: &[Word]) {
+        let numbers = &words[1..];
+        let kind = number(&numbers[9]).unwrap();
+        assert!((4..=6).contains(&kind), "it opens or adds");
+        assert_eq!(numbers[2], uint(0), "it takes collateral out");
+        assert_eq!(numbers[11], uint(position.long.into()));
+        let who = &words[1 + number(&words[1]).unwrap() as usize / 32..];
+        assert_eq!(who[0], ME.word(), "who is paid");
+        assert_eq!(who[1], ME.word(), "who gets the rest of the fee");
+        assert_eq!(who[2], uint(0), "whom to call");
+        assert_eq!(who[3], uint(0), "who gets a fee for his page");
+        assert_eq!(who[4], position.market.address.word());
+        assert_eq!(who[5], position.collateral.address.word());
+        assert_eq!(who[7], uint(0), "swaps in other markets");
+        assert_eq!(numbers[14], uint(0), "somebody's referral");
+        assert_eq!(words.last(), Some(&uint(0)), "other data");
+    }
+
+    #[test]
+    fn a_stop_is_for_all_of_it_and_has_no_limit_for_the_price() {
+        for (long, trigger, worst) in [(true, 1_900.0, uint(0)), (false, 2_100.0, ALL)] {
+            let position = position(long, &USDC);
+            let action = position.action(Change::Stop(trigger), TERMS, BASE_FEE);
+            assert_eq!((action.to, action.value), (ROUTER, FEE));
+            let words = &calls(&action)[1].1;
+            assert_eq!(words[2], ALL);
+            assert_eq!(words[4], uint(trigger as u128 * 10u128.pow(12)));
+            assert_eq!(words[5], worst);
+            assert_eq!(words[6], uint(FEE));
+            assert_eq!(words[14], uint(1), "it ends with the position");
+        }
+    }
+
+    #[test]
+    fn a_close_takes_its_part_at_most_one_percent_below_the_price() {
+        let position = position(true, &USDC);
+        let words = |share| {
+            calls(&position.action(Change::Close(share), TERMS, BASE_FEE))[1]
+                .1
+                .clone()
+        };
+        let quarter = number(&words(0.25)[2]).unwrap() as f64 / DOLLAR;
+        assert!((quarter - 25.0).abs() < 1e-9);
+        assert_eq!(words(1.0)[2], ALL);
+        assert_eq!(words(1.0)[4], uint(0), "it waits for no price");
+        assert_eq!(words(1.0)[5], uint(1_980 * 10u128.pow(12)));
+        let short = self::position(false, &USDC);
+        let action = short.action(Change::Close(1.0), TERMS, BASE_FEE);
+        assert_eq!(calls(&action)[1].1[5], uint(2_020 * 10u128.pow(12)));
+    }
+
+    #[test]
+    fn a_stop_that_is_there_is_moved_in_one_transaction_and_only_its_fee_is_filled_up() {
+        let mut position = position(true, &USDC);
+        let old = Order {
+            fee: FEE / 3,
+            ends_with_position: false,
+            ..order(Kind::Stop, 1_800.0)
+        };
+        let second = Order {
+            key: [1; 32],
+            ..order(Kind::Stop, 1_700.0)
+        };
+        position.orders = vec![
+            old.clone(),
+            second.clone(),
+            order(Kind::TakeProfit, 2_500.0),
+        ];
+        let action = position.action(Change::Stop(1_900.0), TERMS, BASE_FEE);
+        assert_eq!((action.to, action.value), (CHANGER, FEE - FEE / 3));
+        let calls = calls(&action);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].1[0], old.key);
+        assert_eq!(calls[1].1[3], uint(1_900 * 10u128.pow(12)));
+        // GMX refuses a move that changes this.
+        assert_eq!(calls[1].1[7], uint(0));
+        assert_eq!(calls[2].1, [second.key]);
+        // Without a delay GMX takes no changes at the other place.
+        let at_once = Terms {
+            changer: ROUTER,
+            ..TERMS
+        };
+        let action = position.action(Change::RemoveStop, at_once, BASE_FEE);
+        assert_eq!((action.to, action.value), (ROUTER, 0));
+    }
+
+    #[test]
+    fn closing_again_takes_back_a_close_that_nobody_did() {
+        let mut position = position(true, &USDC);
+        position.orders = vec![order(Kind::Close, 0.0)];
+        let why = position.check(Change::Close(1.0)).unwrap_err();
+        assert!(why.contains("already closing"));
+        position.orders[0].expired = true;
+        assert_eq!(position.check(Change::Close(1.0)), Ok(()));
+        let calls = calls(&position.action(Change::Close(1.0), TERMS, BASE_FEE));
+        assert_eq!(calls[2].0, named("cancelOrder(bytes32)"));
+    }
+
+    #[test]
+    fn a_price_on_the_wrong_side_or_behind_the_liquidation_is_refused() {
+        for long in [true, false] {
+            let position = position(long, &USDC);
+            for change in changes(&position) {
+                assert_eq!(position.check(change), Ok(()), "{change:?}");
+            }
+            // The mirror of a price, as seen from the price now.
+            let at = |price: f64| if long { price } else { 4_000.0 - price };
+            for (change, why) in [
+                (Change::Stop(at(2_000.0)), "A stop has to be"),
+                (Change::Stop(at(2_001.0)), "A stop has to be"),
+                (Change::Stop(at(1_020.0)), "comes too late"),
+                (Change::Stop(at(900.0)), "comes too late"),
+                (Change::TakeProfit(at(2_000.0)), "A take-profit has to be"),
+                (Change::TakeProfit(at(1_999.0)), "A take-profit has to be"),
+                (Change::Stop(-1.0), "not a price"),
+                (Change::Stop(0.0), "not a price"),
+                (Change::Stop(f64::NAN), "not a price"),
+                (Change::TakeProfit(f64::INFINITY), "not a price"),
+                (Change::TakeProfit(1e9), "not a price"),
+                (Change::Close(0.0), "more than nothing"),
+                (Change::Close(-0.5), "more than nothing"),
+                (Change::Close(1.001), "more than nothing"),
+                (Change::Close(f64::NAN), "more than nothing"),
+            ] {
+                let answer = position.check(change).unwrap_err();
+                assert!(answer.contains(why), "{change:?}: {answer}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_order_that_gmx_is_changing_or_that_pays_somebody_else_is_not_moved() {
+        let mut position = position(true, &USDC);
+        position.orders = vec![Order {
+            pending: Some(Pending::Move(1_850.0)),
+            ..order(Kind::Stop, 1_800.0)
+        }];
+        assert!(position.has(Change::Stop(1_850.0)));
+        assert!(!position.has(Change::Stop(1_800.0)));
+        for change in [Change::Stop(1_800.0), Change::RemoveStop] {
+            assert!(position.check(change).unwrap_err().contains("still doing"));
+        }
+        assert_eq!(position.check(Change::TakeProfit(2_100.0)), Ok(()));
+        assert_eq!(position.check(Change::Close(1.0)), Ok(()));
+
+        position.orders = vec![Order {
+            plain: false,
+            ..order(Kind::Stop, 1_800.0)
+        }];
+        assert!(!position.has(Change::Stop(1_800.0)));
+        let why = position.check(Change::Stop(1_800.0)).unwrap_err();
+        assert!(why.contains("pays somebody else"));
+        assert_eq!(position.check(Change::RemoveStop), Ok(()));
+    }
+
+    #[test]
+    fn knows_what_is_already_as_wanted() {
+        let mut position = position(true, &USDC);
+        assert!(position.has(Change::RemoveStop));
+        assert!(!position.has(Change::Stop(1_800.0)));
+        let stop = order(Kind::Stop, 1_800.0);
+        position.orders = vec![stop.clone()];
+        assert!(position.has(Change::Stop(1_800.0)));
+        assert!(!position.has(Change::Stop(1_801.0)));
+        assert!(!position.has(Change::RemoveStop));
+        assert!(!position.has(Change::Close(1.0)), "it can be closed again");
+        for other in [
+            Order {
+                share: 0.5,
+                ..stop.clone()
+            },
+            Order {
+                frozen: true,
+                ..stop.clone()
+            },
+            Order {
+                pending: Some(Pending::Remove),
+                ..stop.clone()
+            },
+        ] {
+            position.orders = vec![other];
+            assert!(!position.has(Change::Stop(1_800.0)));
+        }
+        assert!(position.has(Change::RemoveStop), "it leaves already");
+        position.orders = vec![stop.clone(), stop];
+        assert!(!position.has(Change::Stop(1_800.0)), "there should be one");
+    }
+
+    #[test]
+    fn suggests_a_stop_a_normal_day_from_the_entry_and_before_the_liquidation() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+        let mut position = position(true, &USDC);
+        near(position.sensible_stop(0.03), 1_940.0);
+        position.price = 1_930.0;
+        near(position.sensible_stop(0.03), 1_930.0 * 0.97);
+        // GMX would close it before a stop that far away.
+        near(position.sensible_stop(0.6), (1_930.0 + 1_020.0) / 2.0);
+        let short = self::position(false, &USDC);
+        near(short.sensible_stop(0.03), 2_060.0);
+        near(short.gain(), -0.1);
+        for position in every_position() {
+            for day in [0.001, 0.03, 0.4, 0.9] {
+                let stop = Change::Stop(position.sensible_stop(day));
+                assert_eq!(position.check(stop), Ok(()), "{day}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_change_can_be_written_down_and_nothing_else_is_known() {
+        for change in changes(&position(true, &USDC)) {
+            let (name, amount) = change.name();
+            assert_eq!(Change::named(name, amount), Some(change));
+        }
+        for (name, amount) in [
+            ("stop", None),
+            ("close", None),
+            ("remove_stop", Some(1.0)),
+            ("open", Some(1.0)),
+            ("increase", Some(1.0)),
+            ("deposit", Some(1.0)),
+            ("", None),
+        ] {
+            assert_eq!(Change::named(name, amount), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_numbers_with_a_sign() {
+        assert_eq!(signed(&uint(5)).unwrap(), 5.0);
+        assert_eq!(signed(&[0xff; 32]).unwrap(), -1.0);
+        let mut word = [0xff; 32];
+        word[31] = 0xfb;
+        assert_eq!(signed(&word).unwrap(), -5.0);
+    }
+
+    /// A note of GMX as the chain has it: a sender, a name, and lists of named values.
+    pub(crate) fn note(sort: usize, name: &str, value: &[u8]) -> Vec<u8> {
+        let long = |bytes: &[u8]| {
+            let mut packed = [uint(bytes.len() as u128).to_vec(), bytes.to_vec()].concat();
+            packed.resize(packed.len().next_multiple_of(32), 0);
+            packed
+        };
+        let words = |numbers: &[usize]| -> Vec<u8> {
+            numbers.iter().flat_map(|n| uint(*n as u128)).collect()
+        };
+        // Each list has a part for single values and one for lists of values, here empty.
+        let empty = words(&[64, 96, 0, 0]);
+        let pair = [
+            words(&[64, 64 + long(name.as_bytes()).len()]),
+            long(name.as_bytes()),
+            long(value),
+        ];
+        let pair = pair.concat();
+        let full = [words(&[64, 128 + pair.len(), 1, 32]), pair, words(&[0])].concat();
+        let (mut places, mut lists) = (Vec::new(), Vec::new());
+        for at in 0..7 {
+            places.push(7 * 32 + lists.len());
+            lists.extend(if at == sort {
+                full.clone()
+            } else {
+                empty.clone()
+            });
+        }
+        let start = words(&[1, 96, 96 + long(b"OrderCancelled").len()]);
+        [start, long(b"OrderCancelled"), words(&places), lists].concat()
+    }
+
+    #[test]
+    fn says_why_gmx_did_not_do_it() {
+        let told = |name: &[u8]| reason(&note(6, "reason", name)).unwrap();
+        assert_eq!(
+            told(b"USER_INITIATED_CANCEL"),
+            Outcome::Withdrawn("You removed it")
+        );
+        assert!(matches!(told(b"AUTO_CANCEL"), Outcome::Withdrawn(_)));
+        assert_eq!(told(b"SOMETHING"), Outcome::Refused("SOMETHING".into()));
+        let error = |bytes: &[u8]| match reason(&note(5, "reasonBytes", bytes)).unwrap() {
+            Outcome::Refused(why) => why,
+            other => panic!("{other:?}"),
+        };
+        for (signature, why) in REASONS {
+            assert_eq!(error(&call_data(signature, &[uint(1)])), why);
+        }
+        assert!(error(&[1, 2, 3, 4, 5]).contains("0x01020304"));
+        assert!(reason(&[0; 10]).is_err());
+    }
+}

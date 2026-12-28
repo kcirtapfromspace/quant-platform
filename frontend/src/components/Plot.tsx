@@ -44,6 +44,8 @@ export interface Scale {
 export interface Pane {
   /** The part of the height that it gets. */
   share: number;
+  /** What it shows, where the chart has several parts. */
+  title?: string;
   /** The lowest and the highest value to show for the days from `first` to `last`. */
   range: (first: number, last: number) => Range;
   /** The same distance for the same ratio, instead of for the same difference. */
@@ -52,7 +54,7 @@ export interface Pane {
   draw: (scale: Scale) => ReactNode;
   /** Values that always have a label on the axis. */
   tags?: { value: number; className: string }[];
-  /** The value of a day that gets a line and a label while the pointer is on that day. */
+  /** The value of a day that gets a line and a label while the pointer is on it. NaN for none. */
   pointed?: (i: number) => number;
 }
 
@@ -70,6 +72,8 @@ interface Props {
   panes: [Pane, ...Pane[]];
   /** Whether it can be dragged and zoomed, and the values of the first pane stretched. */
   movable?: boolean;
+  /** Next to `canvas`, for a chart of another height. */
+  className?: string;
   controls: ReactNode;
   /** The numbers of one day: the one under the pointer, or else the last. */
   reading: (i: number) => ReactNode;
@@ -207,7 +211,7 @@ export function Plot(props: Props) {
       </div>
       <div
         ref={box}
-        className={movable ? 'canvas movable' : 'canvas'}
+        className={['canvas', movable && 'movable', props.className].filter(Boolean).join(' ')}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={release}
@@ -325,8 +329,8 @@ function PaneParts({ pane, range: [low, high], scale, right, width, pointed }: P
   const value = wanted !== undefined && inside(y(wanted), 0) ? wanted : undefined;
   const taken = tags.map(({ at }) => at);
   if (value !== undefined) taken.push(y(value));
-  const tag = (value: number, at: number, className: string) => (
-    <g key={className} className={`tag ${className}`} transform={`translate(${right} ${at})`}>
+  const tag = (value: number, at: number, className: string, key?: number) => (
+    <g key={key} className={`tag ${className}`} transform={`translate(${right} ${at})`}>
       <rect y={-TAG_HEIGHT / 2} width={width - right} height={TAG_HEIGHT} rx={3} />
       <text x={10}>{pane.format(value)}</text>
     </g>
@@ -356,7 +360,12 @@ function PaneParts({ pane, range: [low, high], scale, right, width, pointed }: P
       <svg width={right} height={height}>
         {pane.draw({ ...scale, y })}
       </svg>
-      {tags.map(({ value, at, className }) => tag(value, at, className))}
+      {pane.title && (
+        <text className="title" x={8} y={14}>
+          {pane.title}
+        </text>
+      )}
+      {tags.map(({ value, at, className }, i) => tag(value, at, className, i))}
       {value !== undefined && (
         <>
           <path className="pointer" d={`M0 ${crisp(y(value))}H${right}`} />

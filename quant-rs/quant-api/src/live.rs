@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::{
     alpaca::{Account, Alpaca, Clock, History, Order, Position, Snapshot, TradingDay},
-    crypto::{CryptoView, StopReason, StrategyView},
+    crypto::{ClosedBy, CryptoView, StopReason, StrategyView},
     ws::WsEvent,
     AppState,
 };
@@ -734,7 +734,10 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
             "The smallest price move that makes GMX close a position, as a fraction.",
             &[("", nearest)],
         );
-        let forced = crypto.trades.iter().filter(|t| t.liquidated);
+        let forced = crypto
+            .trades
+            .iter()
+            .filter(|t| t.closed_by == ClosedBy::Gmx);
         gauge(
             "quant_crypto_last_forced_close_timestamp_seconds",
             "When GMX's rules last closed a position. 0 means never.",

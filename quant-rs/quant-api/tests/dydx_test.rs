@@ -558,6 +558,67 @@ async fn a_stop_closes_by_itself_and_can_follow_the_price() {
 }
 
 #[tokio::test]
+async fn a_target_closes_half_once_and_a_new_one_the_rest() {
+    let mut dydx = started().await;
+    let target = |from: f64, then: &str| json!({ "from": from, "to": from - 50.0, "then": then });
+    let order = wish("with-a-target", "short", 2_040.0, 5.0);
+    let wrong = with(order.clone(), "target", target(2_010.0, "half"));
+    for path in ["/preview", "/positions"] {
+        let (status, answer) = dydx.post(path, wrong.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let text = answer["error"].as_str().unwrap();
+        assert!(text.contains("has to be below the price"), "{text}");
+    }
+    let view = dydx
+        .open(with(order, "target", target(1_900.0, "half")))
+        .await;
+    let before = view["positions"][0].clone();
+    assert_eq!(before["target"]["to"], 1_850.0);
+
+    dydx.ether(1_895).await;
+    let view = dydx.until(|view| count(&view["trades"]) == 1).await;
+    let (rest, sold) = (&view["positions"][0], &view["trades"][0]);
+    assert_eq!(sold["closed_by"], "target");
+    assert_eq!(rest["id"], "with-a-target");
+    let number = |value: &Value| value.as_f64().unwrap();
+    for part in ["coins", "payment", "risk"] {
+        assert!(
+            (number(&rest[part]) / number(&before[part]) - 0.5).abs() < 0.01,
+            "{part}"
+        );
+    }
+    let (cash, back) = (
+        &view["account"]["cash"],
+        number(&sold["payment"]) + number(&sold["gain"]),
+    );
+    near(cash, 5_000.0 - number(&before["payment"]) + back);
+    assert!(rest["target"]["reached_at"].is_i64());
+
+    // The price stays there, also over a restart, and nothing more is closed. The server before never
+    // ends in this test, so it keeps a file of its own.
+    let folder = tempfile::TempDir::new().unwrap();
+    let file = |folder: &tempfile::TempDir| folder.path().join("dydx.db");
+    std::fs::copy(file(&dydx.folder), file(&folder)).unwrap();
+    dydx.state = new_state(&folder, &dydx.address);
+    dydx.folder = folder;
+    let view = dydx.until(|view| view["account"].is_object()).await;
+    assert_eq!((count(&view["positions"]), count(&view["trades"])), (1, 1));
+    assert_eq!(view["trades"][0]["closed_by"], "target");
+    near(&view["positions"][0]["coins"], number(&rest["coins"]));
+
+    let path = "/positions/with-a-target/target";
+    let (status, _) = dydx.post(path, target(1_800.0, "all")).await;
+    assert_eq!(status, StatusCode::OK);
+    dydx.ether(1_790).await;
+    let view = dydx.until(|view| count(&view["positions"]) == 0).await;
+    assert_eq!(view["trades"][0]["closed_by"], "target");
+    let gains = view["trades"].as_array().unwrap().iter();
+    let gains: f64 = gains.map(|trade| number(&trade["gain"])).sum();
+    near(&view["account"]["cash"], 5_000.0 + gains);
+    assert_eq!(dydx.post(path, json!(null)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn a_jump_over_everything_takes_what_was_put_in_and_no_more() {
     let dydx = started().await;
     let view = dydx

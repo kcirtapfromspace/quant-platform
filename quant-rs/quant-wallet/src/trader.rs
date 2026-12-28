@@ -5,8 +5,12 @@
 //!
 //! The same wallet can hold breakouts that the owner asked for. Their coins stay apart from those of
 //! the daily rule: see [`moments`].
+//!
+//! The owner also has positions on GMX. The wallet's program opens none, but makes them smaller or
+//! safer when the owner says so: see [`positions`].
 
 pub mod moments;
+pub mod positions;
 
 use std::{
     sync::{Mutex, MutexGuard, PoisonError, RwLock},
@@ -27,10 +31,12 @@ use tracing::{info, warn};
 use crate::{
     book::{Book, End, Fill, Order, Sent, State, Stop, StopReason, Target, Trade},
     chain::{address_of, Action, Address, Node, Receipt, Transaction, ARBITRUM},
+    gmx,
     prices::Coinbase,
     uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, USDC, WBTC, WETH},
 };
 use moments::{coin_of, MomentLimits, MomentView, Open};
+use positions::{ChangeView, Known, PositionView};
 
 /// The token of each of [`COINS`].
 const TOKENS: [&Token; COINS.len()] = [&WBTC, &WETH];
@@ -124,6 +130,16 @@ pub struct View {
     /// The breakouts that the owner asked for, newest first.
     pub moments: Vec<MomentView>,
     pub moment_limits: MomentLimits,
+    /// What the wallet has on GMX. Missing before the first look there.
+    pub positions: Option<Vec<PositionView>>,
+    /// How many more there are, in markets that only GMX's page can change.
+    pub other_positions: usize,
+    /// Why it cannot see or change them.
+    pub positions_problem: Option<String>,
+    /// In dollars: what one order for them costs at most.
+    pub order_fee: Option<f64>,
+    /// What the owner wanted of them, newest first.
+    pub changes: Vec<ChangeView>,
     /// Dollars that are free, and the price of each coin, at the last look.
     #[serde(skip)]
     cash: f64,
@@ -225,13 +241,14 @@ impl Seen {
 struct Step {
     why: String,
     trade: Option<Trade>,
-    /// The number of the moment that it is for.
+    /// The number of the moment that it is for, or of the change of a position.
     moment: Option<i64>,
+    change: Option<i64>,
     action: Action,
 }
 
 /// The price of each coin, in dollars.
-type AllPrices = [f64; COINS.len()];
+pub type AllPrices = [f64; COINS.len()];
 
 /// What it has to remember from one look to the next, to believe no single price.
 #[derive(Default)]
@@ -273,6 +290,8 @@ pub struct Trader {
     book: Mutex<Book>,
     view: RwLock<View>,
     hurry: Notify,
+    /// What it knows of GMX and does not ask at every look.
+    known: Mutex<Known>,
 }
 
 fn now() -> i64 {
@@ -304,6 +323,7 @@ impl Trader {
             book: Mutex::new(book),
             view: RwLock::new(view),
             hurry: Notify::new(),
+            known: Mutex::default(),
         }
     }
 
@@ -371,7 +391,10 @@ impl Trader {
                     LATER
                 }
             };
-            let watches = self.view().moments.iter().any(|m| m.state == State::Open);
+            let view = self.view();
+            let watches = view.moments.iter().any(|m| m.state == State::Open)
+                || view.changes.iter().any(ChangeView::is_on_its_way)
+                || (view.positions.iter().flatten()).any(PositionView::is_changing);
             let pause = if watches || (1..LOSS_SEEN).contains(&doubt.losses) {
                 pause.min(LOOK_AGAIN)
             } else {
@@ -397,6 +420,9 @@ impl Trader {
         let before = doubt.before(seen.prices);
         self.account_for(&seen, before, &mut doubt.losses)?;
         self.set_apart(&mut seen)?;
+        if self.tend_positions(&seen, block).await {
+            return Ok(SOON);
+        }
 
         let stopped = self.book().stopped()?.is_some();
         let ways = if stopped {
@@ -549,6 +575,7 @@ impl Trader {
         let limits = self.limits_of_moments(value, cash)?;
         let book = self.book();
         let moments = self.show_moments(&book, &prices)?;
+        let changes = self.show_changes(&book)?;
         let (stopped, decided, targets) = (book.stopped()?, book.decided()?, book.targets()?);
         let (orders, fees) = (book.orders(SHOWN_ORDERS)?, book.fees()?);
         let (busy, started_at) = (book.waiting()?.is_some(), book.fact("started_at")?);
@@ -557,6 +584,7 @@ impl Trader {
             (view.orders, view.fees, view.busy) = (orders, fees, busy);
             view.started_at = started_at;
             (view.moments, view.moment_limits) = (moments, limits);
+            view.changes = changes;
         });
         Ok(())
     }
@@ -571,6 +599,7 @@ impl Trader {
                 why: "fill up the ether for network fees".into(),
                 trade: None,
                 moment: None,
+                change: None,
                 action: unwrap(KEEP_ETHER - has.ether),
             });
         }
@@ -579,6 +608,7 @@ impl Trader {
             why: "make its ether ready to trade".into(),
             trade: None,
             moment: None,
+            change: None,
             action: wrap(spare),
         })
     }
@@ -754,6 +784,7 @@ impl Trader {
                 why: format!("let Uniswap take the {} of the next swap", from.symbol),
                 trade: None,
                 moment: None,
+                change: None,
                 // The next step counts again, at a price that may have moved a little.
                 action: from.allow(units + units / 20),
             });
@@ -765,17 +796,21 @@ impl Trader {
             why: what,
             trade,
             moment: None,
+            change: None,
             action: swap.action(self.me, least, deadline.try_into()?),
         })
     }
 
     // ── Transactions ──────────────────────────────────────────────────────────
 
+    /// The only place that signs.
     async fn send(&self, step: Step, seen: &Seen, leaving: bool) -> Result<()> {
+        ensure!(self.live, "it only watches, so it does not {}", step.why);
         let Step {
             why,
             trade,
             moment,
+            change,
             action,
         } = step;
         let (work, base_fee, nonce) = tokio::try_join!(
@@ -818,6 +853,7 @@ impl Trader {
             why,
             trade,
             moment,
+            change,
             nonce,
             hash: signed.hash,
             raw: signed.raw,
@@ -858,13 +894,22 @@ impl Trader {
                 warn!("{} did not get into the chain: {}", sent.hash, sent.why);
                 return self.book().settle(sent, End::Lost, 0.0, block, None);
             }
-            // The node may know it already, and says so with an error.
-            let _ = self.node.send(&sent.raw).await;
+            // After a crash nobody knows whether it ever got out, so while it only watches this
+            // could be the first time. It then looks for the receipt, and sends nothing.
+            if self.live {
+                // The node may know it already, and says so with an error.
+                let _ = self.node.send(&sent.raw).await;
+            }
             return Ok(());
         };
         let ether = self.coinbase.now().await?[ETHER];
         let fee = WETH.amount(receipt.fee) * ether;
-        let known: Option<String> = self.book().fact("balances")?;
+        // What a change of a position takes, and what GMX pays later, is money that the owner moves.
+        // It is no gain and no loss of the daily rule, so the next look has to see it as such.
+        let known: Option<String> = match sent.change {
+            Some(_) => None,
+            None => self.book().fact("balances")?,
+        };
         let after = known.and_then(|text| Balances::read(&text));
         let after = after.map(|has| has.after(&receipt, self.me)).transpose()?;
         let after = after.map(|has| has.write());
@@ -873,13 +918,17 @@ impl Trader {
             let mut book = self.book();
             return book.settle(sent, End::Failed, fee, receipt.block, after);
         }
-        let fill = match &sent.trade {
-            Some(trade) => Some(self.fill_of(trade, &receipt)?),
-            None => None,
+        let end = match &sent.trade {
+            Some(trade) => End::Worked(Some(self.fill_of(trade, &receipt)?)),
+            // One that names no order did nothing.
+            None if sent.change.is_some() => {
+                gmx::order_in(&receipt, self.me).map_or(End::Failed, End::Changed)
+            }
+            None => End::Worked(None),
         };
         info!("{} worked, for a fee of ${fee:.4}: {}", sent.hash, sent.why);
         let mut book = self.book();
-        book.settle(sent, End::Worked(fill), fee, receipt.block, after)
+        book.settle(sent, end, fee, receipt.block, after)
     }
 
     /// What a trade really did, from what left the wallet and what arrived.
@@ -1137,6 +1186,7 @@ mod tests {
                 value,
             }),
             moment: None,
+            change: None,
             nonce: 7,
             hash: String::new(),
             raw: String::new(),

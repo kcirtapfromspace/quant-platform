@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS stops (
     account TEXT NOT NULL, position TEXT NOT NULL, at INTEGER NOT NULL, price REAL NOT NULL,
     PRIMARY KEY (account, position, at)
 ) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS seen (account TEXT PRIMARY KEY, what TEXT NOT NULL);";
+CREATE TABLE IF NOT EXISTS seen (account TEXT PRIMARY KEY, what TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ended (account TEXT PRIMARY KEY);";
 
 /// The price of a stop from a time on.
 pub(super) type Steps = HashMap<String, HashMap<String, Vec<(i64, f64)>>>;
@@ -66,6 +67,8 @@ impl File {
     /// All of it is kept, or nothing.
     pub fn add(&mut self, account: &str, lines: &[Line]) -> Result<()> {
         let change = self.file.transaction()?;
+        // A wallet that was removed can come back.
+        change.execute("DELETE FROM ended WHERE account = ?1", [account])?;
         for line in lines {
             let risk = line.exposure;
             change.execute(
@@ -87,6 +90,27 @@ impl File {
             let last = self.last.entry(account.into()).or_insert(at);
             *last = (*last).max(at);
         }
+        Ok(())
+    }
+
+    /// Nothing more comes for this account. Its history is kept, or forgotten as if it had never
+    /// been here.
+    pub fn end(&mut self, account: &str, keep: bool) -> Result<()> {
+        if keep {
+            let ended = "INSERT OR IGNORE INTO ended VALUES (?1)";
+            self.file.execute(ended, [account])?;
+            return Ok(());
+        }
+        let change = self.file.transaction()?;
+        for table in ["lines", "moves", "stops", "seen", "ended"] {
+            change.execute(
+                &format!("DELETE FROM {table} WHERE account = ?1"),
+                [account],
+            )?;
+        }
+        change.commit()?;
+        self.last.remove(account);
+        self.stops.retain(|(one, _), _| one != account);
         Ok(())
     }
 
@@ -150,7 +174,8 @@ impl File {
     /// first that was not worked out later.
     pub fn accounts(&self) -> Result<Vec<Known>> {
         let mut query = self.file.prepare(
-            "SELECT account, min(at), max(at), min(CASE WHEN worked_out THEN NULL ELSE at END)
+            "SELECT account, min(at), max(at), min(CASE WHEN worked_out THEN NULL ELSE at END),
+                 account IN (SELECT account FROM ended)
              FROM lines GROUP BY account",
         )?;
         let accounts = query.query_map([], |row| {
@@ -159,6 +184,7 @@ impl File {
                 first: row.get(1)?,
                 last: row.get(2)?,
                 recorded: row.get(3)?,
+                ended: row.get(4)?,
             })
         })?;
         Ok(accounts.collect::<Result<_, _>>()?)
@@ -216,4 +242,6 @@ pub(super) struct Known {
     pub first: i64,
     pub last: i64,
     pub recorded: Option<i64>,
+    /// Whether somebody removed it.
+    pub ended: bool,
 }

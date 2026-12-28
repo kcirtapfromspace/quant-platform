@@ -9,6 +9,11 @@ use quant_strategy::hourly::{self, Breakout};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Serialize;
 
+use crate::{
+    chain::{from_hex, hex, Word},
+    gmx::Change,
+};
+
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS targets (
@@ -31,9 +36,27 @@ CREATE TABLE IF NOT EXISTS moments (
     UNIQUE (symbol, hour)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_moment_per_coin ON moments (symbol)
-    WHERE state IN ('asked', 'open');";
-/// Files from before there were moments do not have it.
-const MOMENT_OF_SENT: &str = "ALTER TABLE sent ADD COLUMN moment INTEGER REFERENCES moments (id)";
+    WHERE state IN ('asked', 'open');
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position TEXT NOT NULL, symbol TEXT NOT NULL, long INTEGER NOT NULL,
+    kind TEXT NOT NULL, amount REAL, asked_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('asked', 'placed', 'done', 'ended', 'failed')), why TEXT,
+    gmx_order TEXT, block INTEGER, paid REAL, ended_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_change_at_a_time ON changes (position)
+    WHERE state = 'asked';";
+/// What a transaction is for. Files from before there were such things do not have these.
+const LATER_COLUMNS: [(&str, &str); 2] = [
+    (
+        "moment",
+        "ALTER TABLE sent ADD COLUMN moment INTEGER REFERENCES moments (id)",
+    ),
+    (
+        "change",
+        "ALTER TABLE sent ADD COLUMN change INTEGER REFERENCES changes (id)",
+    ),
+];
 
 pub struct Book {
     file: Connection,
@@ -81,6 +104,8 @@ pub struct Sent {
     pub trade: Option<Trade>,
     /// The number of the moment that it is for, if it is for one.
     pub moment: Option<i64>,
+    /// The same for a change of a position on GMX.
+    pub change: Option<i64>,
     pub nonce: u64,
     pub hash: String,
     pub raw: String,
@@ -113,6 +138,8 @@ pub struct Fill {
 pub enum End {
     /// With what it did, if it was a trade.
     Worked(Option<Fill>),
+    /// GMX got the owner's change of a position. With the order that it is about.
+    Changed(Word),
     /// The chain took the fee and changed nothing else.
     Failed,
     /// It never got into the chain, and can no longer do anything there.
@@ -168,6 +195,83 @@ pub struct Bought {
     pub stop: hourly::Stop,
     /// Since when it has to be sold.
     pub hit_at: Option<i64>,
+}
+
+/// Something that the owner wants of a position on GMX, and what became of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub id: i64,
+    /// GMX's key of the position.
+    pub position: String,
+    pub symbol: String,
+    pub long: bool,
+    pub change: Change,
+    pub at: i64,
+    pub state: Progress,
+    /// Why it ended or failed.
+    pub why: Option<String>,
+    pub order: Option<Word>,
+    /// The last block in which GMX was seen to have the order.
+    pub block: u64,
+    /// Dollars that GMX paid to the wallet.
+    pub paid: Option<f64>,
+    pub ended_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Progress {
+    /// No transaction for it has worked yet.
+    Asked,
+    /// GMX has it: an order that waits, or one that is about to be removed.
+    Placed,
+    /// It happened.
+    Done,
+    /// It was not needed any more, or the owner changed it.
+    Ended,
+    /// It did not happen.
+    Failed,
+}
+
+impl Progress {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Asked => "asked",
+            Self::Placed => "placed",
+            Self::Done => "done",
+            Self::Ended => "ended",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+fn read_change(row: &Row) -> rusqlite::Result<Asked> {
+    let broken = || rusqlite::Error::InvalidQuery;
+    let amount = row.get::<_, Option<f64>>("amount")?;
+    let kind: String = row.get("kind")?;
+    let state: String = row.get("state")?;
+    let all = [
+        Progress::Asked,
+        Progress::Placed,
+        Progress::Done,
+        Progress::Ended,
+    ];
+    let order: Option<String> = row.get("gmx_order")?;
+    let order = order.map(|key| from_hex(&key).ok().and_then(|key| key.try_into().ok()));
+    Ok(Asked {
+        id: row.get("id")?,
+        position: row.get("position")?,
+        symbol: row.get("symbol")?,
+        long: row.get("long")?,
+        change: Change::named(&kind, amount).ok_or_else(broken)?,
+        at: row.get("asked_at")?,
+        state: (all.into_iter().find(|known| known.name() == state)).unwrap_or(Progress::Failed),
+        why: row.get("why")?,
+        order: order.map(|key| key.ok_or_else(broken)).transpose()?,
+        block: row.get::<_, Option<i64>>("block")?.unwrap_or(0) as u64,
+        paid: row.get("paid")?,
+        ended_at: row.get("ended_at")?,
+    })
 }
 
 fn breakout(day: f64) -> Breakout {
@@ -284,9 +388,11 @@ impl Book {
         // The file is all that knows of a transaction between its signature and its receipt.
         file.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         file.execute_batch(TABLES)?;
-        let known = "SELECT count(*) FROM pragma_table_info('sent') WHERE name = 'moment'";
-        if file.query_row(known, [], |row| row.get::<_, i64>(0))? == 0 {
-            file.execute_batch(MOMENT_OF_SENT)?;
+        for (name, add) in LATER_COLUMNS {
+            let known = "SELECT count(*) FROM pragma_table_info('sent') WHERE name = ?1";
+            if file.query_row(known, [name], |row| row.get::<_, i64>(0))? == 0 {
+                file.execute_batch(add)?;
+            }
         }
         Ok(Self { file })
     }
@@ -414,8 +520,8 @@ impl Book {
     pub fn note_sent(&self, sent: &Sent) -> Result<()> {
         let trade = sent.trade.as_ref();
         self.file.execute(
-            "INSERT INTO sent (at, why, symbol, bought, value, nonce, hash, raw, moment)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO sent (at, why, symbol, bought, value, nonce, hash, raw, moment, change)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 sent.at,
                 sent.why,
@@ -425,7 +531,8 @@ impl Book {
                 sent.nonce as i64,
                 sent.hash,
                 sent.raw,
-                sent.moment
+                sent.moment,
+                sent.change
             ],
         )?;
         Ok(())
@@ -433,8 +540,8 @@ impl Book {
 
     /// There is never more than one.
     pub fn waiting(&self) -> Result<Option<Sent>> {
-        let query = "SELECT id, at, why, symbol, bought, value, nonce, hash, raw, moment FROM sent
-                     WHERE state = 'waits' ORDER BY id LIMIT 1";
+        let query = "SELECT id, at, why, symbol, bought, value, nonce, hash, raw, moment, change
+                     FROM sent WHERE state = 'waits' ORDER BY id LIMIT 1";
         let read = |row: &Row| {
             let symbol: Option<String> = row.get(3)?;
             let trade = match symbol {
@@ -454,6 +561,7 @@ impl Book {
                 hash: row.get(7)?,
                 raw: row.get(8)?,
                 moment: row.get(9)?,
+                change: row.get(10)?,
             })
         };
         Ok(self.file.query_row(query, [], read).optional()?)
@@ -461,7 +569,8 @@ impl Book {
 
     /// `fee` is what the network took, in dollars. `block` is where it happened: what a node says
     /// about blocks before it is out of date. `balances` are those after it, if they are known.
-    /// A moment opens and closes in the same step, so a crash cannot come between the two.
+    /// What becomes of a moment or of a change is in the same step, so a crash cannot come between
+    /// the two.
     pub fn settle(
         &mut self,
         sent: &Sent,
@@ -472,6 +581,7 @@ impl Book {
     ) -> Result<()> {
         let (state, fill) = match end {
             End::Worked(fill) => ("worked", fill),
+            End::Changed(_) => ("worked", None),
             End::Failed => ("failed", None),
             End::Lost => ("lost", None),
         };
@@ -480,8 +590,34 @@ impl Book {
             "UPDATE sent SET state = ?2, price = ?3, fee = ?4 WHERE id = ?1",
             params![sent.id, state, fill.map(|fill| fill.price), fee],
         )?;
+        let at = chrono::Utc::now().timestamp_millis();
+        if let Some(id) = sent.change {
+            let (state, order, why) = match end {
+                End::Changed(order) => (Progress::Placed, Some(hex(&order)), None),
+                End::Lost => (
+                    Progress::Failed,
+                    None,
+                    Some("It did not get into the chain"),
+                ),
+                End::Failed | End::Worked(_) => {
+                    let why = "The network did not accept it, so nothing changed";
+                    (Progress::Failed, None, Some(why))
+                }
+            };
+            // GMX keeps the key of an order when its price is moved.
+            change.execute(
+                "UPDATE changes SET state = 'ended', why = 'You changed it', ended_at = ?2
+                 WHERE gmx_order = ?1 AND state = 'placed'",
+                params![order, at],
+            )?;
+            let over = (state != Progress::Placed).then_some(at);
+            change.execute(
+                "UPDATE changes SET state = ?2, gmx_order = ?3, why = ?4, block = ?5, ended_at = ?6
+                 WHERE id = ?1",
+                params![id, state.name(), order, why, block as i64, over],
+            )?;
+        }
         if let (Some(id), Some(trade), Some(fill)) = (sent.moment, &sent.trade, fill) {
-            let at = chrono::Utc::now().timestamp_millis();
             if trade.bought {
                 open_moment(&change, id, trade.value, fill, at)?;
             } else {
@@ -517,8 +653,10 @@ impl Book {
             .query_row(query, params![at, token], |row| row.get(0))?)
     }
 
+    /// Without those for positions on GMX: each of them was one press of a button.
     pub fn failed_since(&self, at: i64) -> Result<u32> {
-        let query = "SELECT count(*) FROM sent WHERE state = 'failed' AND at >= ?1";
+        let query = "SELECT count(*) FROM sent
+                     WHERE state = 'failed' AND at >= ?1 AND change IS NULL";
         Ok(self.file.query_row(query, [at], |row| row.get(0))?)
     }
 
@@ -552,6 +690,73 @@ impl Book {
             })
         })?;
         Ok(orders.collect::<Result<_, _>>()?)
+    }
+
+    // ── Changes of positions on GMX ───────────────────────────────────────────
+
+    /// The newest first.
+    pub fn changes(&self, most: usize) -> Result<Vec<Asked>> {
+        self.some_changes(&format!("ORDER BY id DESC LIMIT {most}"))
+    }
+
+    /// Those that are not sent yet, or whose transaction is on its way.
+    pub fn asked_changes(&self) -> Result<Vec<Asked>> {
+        self.some_changes("WHERE state = 'asked' ORDER BY id")
+    }
+
+    /// Those whose order waits at GMX.
+    pub fn placed_changes(&self) -> Result<Vec<Asked>> {
+        self.some_changes("WHERE state = 'placed' ORDER BY id")
+    }
+
+    /// `which` is a part of a query and never comes from a person.
+    fn some_changes(&self, which: &str) -> Result<Vec<Asked>> {
+        let mut query = (self.file).prepare(&format!("SELECT * FROM changes {which}"))?;
+        let changes = query.query_map([], read_change)?;
+        Ok(changes.collect::<Result<_, _>>()?)
+    }
+
+    /// Written down before anything is sent. Fails while the position has another one that is not
+    /// sent yet.
+    pub fn ask_change(
+        &self,
+        (position, symbol, long): (&str, &str, bool),
+        change: Change,
+        at: i64,
+    ) -> Result<()> {
+        let (kind, amount) = change.name();
+        self.file.execute(
+            "INSERT INTO changes (position, symbol, long, kind, amount, asked_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'asked')",
+            params![position, symbol, long, kind, amount, at],
+        )?;
+        Ok(())
+    }
+
+    /// Its order was still there in this block, so what becomes of it is found in a later one.
+    pub fn still_waits(&self, id: i64, block: u64) -> Result<()> {
+        self.file.execute(
+            "UPDATE changes SET block = MAX(block, ?2) WHERE id = ?1 AND state = 'placed'",
+            params![id, block],
+        )?;
+        Ok(())
+    }
+
+    /// The end of a change that is not over yet.
+    pub fn end_change(
+        &self,
+        id: i64,
+        state: Progress,
+        why: Option<&str>,
+        paid: Option<f64>,
+        at: i64,
+    ) -> Result<()> {
+        self.file.execute(
+            "UPDATE changes SET state = ?2, why = ?3, paid = ?4, ended_at = ?5
+             WHERE id = ?1 AND state IN ('asked', 'placed')",
+            params![id, state.name(), why, paid, at],
+        )?;
+        Ok(())
     }
 
     // ── Moments ───────────────────────────────────────────────────────────────
@@ -647,6 +852,7 @@ mod tests {
             why: "a test".into(),
             trade,
             moment: None,
+            change: None,
             nonce: 226,
             hash: "0xaa".into(),
             raw: "0x02".into(),
@@ -855,5 +1061,115 @@ mod tests {
         let id = book.asked_moments().unwrap()[0].id;
         trade(&mut book, id, true, worked(1_600.0));
         assert_eq!(book.open_moments().unwrap()[0].bought.unwrap().paid, 7.0);
+    }
+
+    /// One transaction for a change, from before it is sent to its end.
+    fn settle_change(book: &mut Book, change: i64, end: End) {
+        let change = Some(change);
+        book.note_sent(&Sent {
+            change,
+            ..sent(None)
+        })
+        .unwrap();
+        let sent = book.waiting().unwrap().unwrap();
+        assert_eq!(sent.change, change);
+        book.settle(&sent, end, 0.01, 9, None).unwrap();
+    }
+
+    const OF: (&str, &str, bool) = ("0xaa", "ETH", true);
+
+    #[test]
+    fn a_change_waits_at_gmx_after_its_transaction_and_is_never_asked_twice() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        book.ask_change(OF, Change::Stop(1_500.0), 1_000).unwrap();
+        let again = book.ask_change(OF, Change::Close(1.0), 1_001);
+        assert!(again.is_err(), "the position has one that is not sent yet");
+        let other = ("0xbb", "BTC", false);
+        book.ask_change(other, Change::RemoveStop, 1_002).unwrap();
+        let ids: Vec<_> = (book.asked_changes().unwrap().iter())
+            .map(|asked| asked.id)
+            .collect();
+        assert_eq!(ids, [1, 2]);
+
+        settle_change(&mut book, 1, End::Changed([5; 32]));
+        let placed = book.placed_changes().unwrap();
+        assert_eq!((placed.len(), placed[0].order), (1, Some([5; 32])));
+        assert_eq!((placed[0].block, placed[0].ended_at), (9, None));
+        for (at, last) in [(12, 12), (11, 12)] {
+            book.still_waits(1, at).unwrap();
+            assert_eq!(book.placed_changes().unwrap()[0].block, last);
+        }
+        book.end_change(1, Progress::Done, None, Some(7.5), 2_000)
+            .unwrap();
+        // What is over stays as it was.
+        book.end_change(1, Progress::Failed, Some("late"), None, 3_000)
+            .unwrap();
+        let done = &book.changes(9).unwrap()[1];
+        assert_eq!((done.state, done.paid), (Progress::Done, Some(7.5)));
+        assert_eq!((done.ended_at, &done.why), (Some(2_000), &None));
+    }
+
+    #[test]
+    fn a_change_whose_transaction_did_nothing_has_failed_and_is_not_tried_again() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        for (at, end) in [End::Failed, End::Lost, End::Worked(None)]
+            .into_iter()
+            .enumerate()
+        {
+            book.ask_change(OF, Change::Close(0.5), 1_000).unwrap();
+            settle_change(&mut book, at as i64 + 1, end);
+            assert!(book.asked_changes().unwrap().is_empty());
+            let last = &book.changes(1).unwrap()[0];
+            assert_eq!(last.state, Progress::Failed);
+            assert!(last.why.is_some() && last.ended_at.is_some());
+        }
+        // They hold up none of the wallet's own trades.
+        assert_eq!(book.failed_since(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_stop_that_is_moved_ends_the_wish_for_the_old_one() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        for (id, price) in [(1, 1_500.0), (2, 1_550.0)] {
+            book.ask_change(OF, Change::Stop(price), 1_000).unwrap();
+            settle_change(&mut book, id, End::Changed([5; 32]));
+        }
+        book.ask_change(OF, Change::TakeProfit(1_900.0), 1_000)
+            .unwrap();
+        settle_change(&mut book, 3, End::Changed([6; 32]));
+        let states: Vec<_> = (book.changes(9).unwrap().iter())
+            .map(|change| change.state)
+            .collect();
+        assert_eq!(
+            states,
+            [Progress::Placed, Progress::Placed, Progress::Ended]
+        );
+    }
+
+    #[test]
+    fn a_file_from_before_there_were_changes_is_carried_on() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let path = folder.path().join("wallet.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "CREATE TABLE sent (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, why TEXT NOT NULL,
+                 symbol TEXT, bought INTEGER, value REAL,
+                 nonce INTEGER NOT NULL, hash TEXT NOT NULL, raw TEXT NOT NULL,
+                 state TEXT NOT NULL DEFAULT 'waits', price REAL, fee REAL, moment INTEGER
+             );
+             INSERT INTO sent (at, why, symbol, bought, value, nonce, hash, raw)
+             VALUES (1000, 'a test', 'ETH', 1, 7, 226, '0xaa', '0x02');",
+        )
+        .unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let book = book(&folder);
+            assert_eq!(book.waiting().unwrap(), Some(sent(buy())));
+            assert!(book.changes(9).unwrap().is_empty());
+        }
     }
 }

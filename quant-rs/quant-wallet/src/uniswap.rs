@@ -1,4 +1,5 @@
-//! The only contracts that the trader ever talks to, and the few things it asks of them.
+//! The contracts that the trader swaps with, and the few things it asks of them. The only others
+//! that it talks to are those in [`crate::gmx`].
 //!
 //! Every swap pays the wallet that sent it. There is no function that sends anything elsewhere.
 

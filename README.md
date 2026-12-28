@@ -209,6 +209,22 @@ Coinbase's prices of every hour, because GMX does not tell how much was traded, 
 | `CRYPTO_STRATEGY_START` | `5000` | Play money of each strategy. `0` turns them off. |
 | `CRYPTO_STRATEGY_LOSS_LIMIT` | `0.25` | The fall from the highest value that stops a strategy. |
 
+### The Crypto page
+
+`/crypto` on the dashboard is the one page for all crypto accounts. The list of accounts has two
+parts, real money and play money. They are never added together, and the page always names the one
+that it shows.
+
+- The graph has the value of the account and, below it on the same time axis, what would be lost if
+  the price hit every stop, and what is in positions without a stop.
+- The chart of a coin marks each entry and exit at its time, each stop as a line with the steps that
+  it took, and each target as an area. A strategy without a target says so.
+- `/crypto/real`, `/crypto/wallet`, `/crypto/play`, `/crypto/gmx`, `/crypto/dydx` and
+  `/crypto/<strategy>` show one account or one sum, and a coin can follow, as in `/crypto/play/ETH`.
+- "Connect a wallet" takes a pasted address, or asks a wallet in the browser for its addresses with
+  `eth_requestAccounts`. The page asks a wallet for nothing else: no signature, no transaction, no
+  approval, no other network. A test in `frontend/tests/crypto.spec.ts` watches over that.
+
 ### The history of the crypto accounts
 
 `quant-api` writes down about every five minutes what each crypto account is worth and what is at
@@ -226,10 +242,46 @@ days one line for each hour is kept.
 `/api/v1/crypto/balances/{account}?range=day|week|month|all` returns it, thinned for a screen. The
 accounts `real` and `play` are the sums of each kind. The two are never added together.
 
+### Real wallets to look at
+
+The dashboard shows the wallet of `CRYPTO_WALLET`, which the trading program uses, and up to 20 more
+that a person connects. Only their public addresses are known here, so none of them can be used.
+
+- The addresses are in `wallets.db`, next to the file of `CRYPTO_DB_PATH`, together with the names
+  and the order. They are in no log, no monitoring figure and no alert.
+- A wallet's history begins when it is connected. Removing the wallet deletes its history, unless the
+  person keeps it for later.
+- Each network is one question to a public node: ETH and the well-known tokens in
+  `quant-rs/quant-api/src/networks.rs`, at GMX's prices. Other tokens, NFTs and deposits in other
+  apps are not counted. The dashboard says so.
+- A network that is off or silent is named next to the value. While one is silent, the history has a
+  gap.
+
+Arbitrum is always on. `CRYPTO_NETWORKS=ethereum,base` turns on the others. The
+[crypto gateway](crypto-egress/) has to let their nodes through first, `ethereum-rpc.publicnode.com:443`
+and `base-rpc.publicnode.com:443`. Their operator then sees the addresses.
+
+### Stops and targets
+
+A position that a person opens with play money can have a stop, a target, or both. They can also be
+set later. At dYdX's prices a stop is needed from the start.
+
+- A stop is at least 0.3% away from the price, and in front of the price at which GMX itself would
+  close the position. A new position loses at most 5% of its account there. A stop may follow the
+  price, as those of the breakouts do. Later it can only be moved closer.
+- A target is an area between two prices on the winning side. When the price reaches its nearer edge,
+  the server only shows it, closes half, or closes all: the person chooses. It acts once.
+- The server looks every 5 seconds. A price that jumps over a stop or a target is taken as it is.
+
+The rules of the strategies have no targets. Instead `way_out` of a position is the price at which its
+rule gets out at the next decision, whatever other prices do. It is worked out with the rule itself
+after each decision. It is missing where the rule cannot say it yet.
+
 ### A second paper account, at dYdX's prices
 
-`/crypto/dydx` on the dashboard is a paper account for BTC, ETH and SOL with the prices and rules of
-dYdX. It is play money and stays that: dYdX's perpetuals are not open to people in the United States.
+"By hand, dYdX's prices" on the Crypto page is a paper account for BTC, ETH and SOL with the prices
+and rules of dYdX. It is play money and stays that: dYdX's perpetuals are not open to people in the
+United States.
 There is no key, no wallet and no code that could send an order, and none may be added.
 
 - An order is filled with the orders that wait in dYdX's order book at that moment, one after the
@@ -258,7 +310,8 @@ a way around its rules on where people live. If dYdX refuses to answer, the page
 `quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_targets` in
 `coins.rs`. It is a program of its own because it holds the private key. Once a day it swaps between
 USDC, BTC and ETH on Uniswap. It cannot borrow, bet on a falling price, or send money to any other
-address: there is no code for it.
+address: there is no code for it. Of a position that its owner has opened by hand on GMX it can
+change the stop and the take-profit, and close it. It cannot open one or add to it.
 
 - It only watches and logs what it would do, until it gets `--live`.
 - A swap has to pay at least 99.2% of Coinbase's price, or nothing is sent. When it sells everything,
@@ -267,7 +320,8 @@ address: there is no code for it.
   puts in or takes out does not count as a gain or a loss.
 - Buying is limited to $60 at once and $100 a day (`WALLET_MOST_PER_BUY`, `WALLET_MOST_PER_DAY`), so
   a larger deposit is put to work over days. Selling has no limit.
-- The dashboard can tell it "to cash", "trade again" and "buy this breakout", and nothing else.
+- The dashboard can tell it "to cash", "trade again", "buy this breakout" and "change this position
+  on GMX", and nothing else.
   `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
 
 A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to the daily rule
@@ -286,6 +340,29 @@ and apart from its coins. **The rule behind it is not proven.**
   `quant_wallet_moment_past_its_stop_seconds` tells for how long that has been so.
 - What the owner puts into the wallet belongs to the daily rule. What they take out comes from the
   daily rule's coins first, and then from the breakout's.
+
+The owner's positions in BTC and ETH on GMX can be made smaller or safer from the dashboard: set, move
+or remove one stop and one take-profit for all of the position, or close a part or all of it.
+
+- Nothing happens by itself. One press makes at most one order, and it is never tried again. If the
+  ether is short, the program first unwraps a little of its own WETH.
+- The dashboard sends the position's key, the kind of change, and a price or a part. The program reads
+  the position from the chain and checks the rest. A stop has to be on the losing side of the price
+  and before the liquidation.
+- Every order that it can make closes a part or all of a position that is there now, and pays the
+  wallet itself.
+- A stop is an order at GMX, so it also works while the program is down. GMX's keepers carry it out.
+  It has no limit for the price, like a stop from GMX's own page, so it also works in a crash, and
+  then sells for less than the stop. **GMX does not promise that a stop is carried out.** A
+  liquidation can come first.
+- A close and a take-profit get at most 1% less than the price. Otherwise GMX cancels a close, and
+  freezes a take-profit until it is moved. The page shows both.
+- A part that is closed leaves the collateral in the position, so its leverage only falls.
+- An order locks a fee for GMX's keepers, about three times what they need. GMX gives the rest back.
+- "To cash" does not close positions on GMX. What GMX pays counts as money that the owner put in.
+- GMX replaces its contracts a few times a year. Then changes are refused, with the reason, until
+  the addresses in `quant-wallet/src/gmx.rs` are updated. Orders that wait at GMX still work.
+- `quant_wallet_positions_without_a_stop` counts the positions that have no stop.
 
 Run it where nobody else gets in, by the digest of its image, with the key, the address and the token
 as files (see `quant-wallet --help`).

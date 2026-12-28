@@ -1,0 +1,1496 @@
+//! The positions that the owner has opened on GMX, and what the owner wants of them.
+//!
+//! One press of a button makes at most one order. Whatever happens on the way, nothing is tried a
+//! second time without another press. The dashboard names a position, a kind of change, and a price
+//! or a part; everything else is found out here.
+//!
+//! A stop is an order that waits at GMX. So it also works while this program is down.
+
+use std::collections::HashMap;
+
+use super::{moments::No, *};
+use crate::{
+    book::{Asked, Progress},
+    chain::hex,
+    gmx::{Change, Kind, Look, Outcome, Pending, Position, Terms},
+    prices::HOUR,
+};
+
+/// In milliseconds. After this the prices are not those that the owner said yes to.
+const SENDS_WITHIN: i64 = 5 * 60_000;
+/// In milliseconds. The same part of a position closed twice within this time is a double click.
+const SAME_CLOSE: i64 = 60_000;
+/// GMX changes its fees and its contracts a few times in a year.
+const TERMS_LAST: Duration = Duration::from_secs(600);
+/// More work than any of the changes is for the network.
+const MOST_WORK: u128 = 3_500_000;
+const SHOWN: usize = 30;
+/// Blocks that are searched at once, a little less than a day. The public node still allows three
+/// days, and refuses a week.
+const PIECE: u64 = 250_000;
+/// Searches in one look. They take about a second, and are enough for a week.
+const PIECES: u32 = 8;
+/// The wallet's own stops wait while it searches.
+const SEARCHES_FOR: Duration = Duration::from_secs(10);
+
+/// What it knows of GMX and of the coins, and does not ask at every look.
+#[derive(Default)]
+pub struct Known {
+    terms: Option<(Instant, Terms)>,
+    /// The hour in which it was found out, and how far each coin goes on a normal day.
+    days: [Option<(i64, f64)>; COINS.len()],
+    /// By the number of the change: those whose order GMX does not have any more, until it is known
+    /// what became of it. After a restart the search begins again.
+    gone: HashMap<i64, Gone>,
+}
+
+struct Gone {
+    /// From this block on there is nothing about the order.
+    searched: u64,
+    /// The one that was not tried for longest is the next, so none holds up the others.
+    tried: Instant,
+}
+
+/// A position for the dashboard. All in dollars.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PositionView {
+    /// GMX's key, to name it with.
+    pub key: String,
+    pub symbol: String,
+    pub long: bool,
+    /// When it was opened, or added to for the last time, in milliseconds. The entry is the mean of
+    /// all that was added.
+    pub entered_at: i64,
+    pub size: f64,
+    pub entry: f64,
+    pub price: f64,
+    /// After all costs, also those of closing it.
+    pub gain: f64,
+    pub costs: f64,
+    /// What it pays when all of it is closed now.
+    pub brings: f64,
+    /// Coins that it stands for, and how much more it pays when the price is a dollar higher. They
+    /// tell what a stop at another price would bring.
+    pub tokens: f64,
+    pub per_dollar: f64,
+    /// Where GMX closes it.
+    pub liquidation: Option<f64>,
+    pub orders: Vec<OrderView>,
+    /// How far the price goes on a normal day, as a fraction, and the stop that follows from it.
+    pub normal_day: Option<f64>,
+    pub sensible_stop: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OrderView {
+    pub kind: Kind,
+    pub price: f64,
+    /// The part of the position that it closes.
+    pub share: f64,
+    /// GMX tried it and could not.
+    pub frozen: bool,
+    /// The price that it gets within seconds, or that it is about to be removed.
+    pub becomes: Option<f64>,
+    pub leaves: bool,
+}
+
+impl PositionView {
+    fn new(position: &Position, day: Option<f64>) -> Self {
+        let order = |order: &gmx::Order| OrderView {
+            kind: order.kind,
+            price: order.price,
+            share: order.share,
+            frozen: order.frozen,
+            becomes: match order.pending {
+                Some(Pending::Move(price)) => Some(price),
+                _ => None,
+            },
+            leaves: order.pending == Some(Pending::Remove),
+        };
+        Self {
+            key: hex(&position.key),
+            symbol: COINS[position.coin].into(),
+            long: position.long,
+            entered_at: position.entered_at * 1000,
+            size: position.size,
+            entry: position.entry(),
+            price: position.price,
+            gain: position.gain(),
+            costs: position.costs,
+            brings: position.brings,
+            tokens: position.tokens,
+            per_dollar: position.per_dollar,
+            liquidation: position.liquidation,
+            orders: position.orders.iter().map(order).collect(),
+            normal_day: day,
+            sensible_stop: day.map(|day| position.sensible_stop(day)),
+        }
+    }
+
+    /// GMX does something to one of its orders within seconds.
+    pub fn is_changing(&self) -> bool {
+        let mut orders = self.orders.iter();
+        orders.any(|order| order.leaves || order.becomes.is_some())
+    }
+}
+
+/// What the owner wanted, for the dashboard.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChangeView {
+    pub id: i64,
+    pub position: String,
+    pub symbol: String,
+    pub long: bool,
+    pub change: &'static str,
+    /// The price in dollars, or the part to close.
+    pub amount: Option<f64>,
+    pub at: i64,
+    pub state: Progress,
+    pub why: Option<String>,
+    /// Dollars that GMX paid to the wallet for it.
+    pub paid: Option<f64>,
+    pub ended_at: Option<i64>,
+    /// GMX does not have its order any more, and it is not known yet what became of it.
+    pub gone: bool,
+    /// Its order is one that waits for a price.
+    #[serde(skip)]
+    waits: bool,
+}
+
+impl ChangeView {
+    /// Something happens to it within seconds. A stop can wait for weeks.
+    pub fn is_on_its_way(&self) -> bool {
+        let placed = self.state == Progress::Placed && !self.waits && !self.gone;
+        self.state == Progress::Asked || placed
+    }
+}
+
+/// Whether there is enough ether for a change.
+#[derive(Debug, PartialEq)]
+enum Ether {
+    Enough,
+    /// There will be, with some of the ether that the daily rule trades.
+    FillUp,
+    /// With the reason for the person who asked.
+    Short(String),
+}
+
+fn describe(change: Change, symbol: &str) -> String {
+    match change {
+        Change::Stop(price) => format!("set the stop of {symbol} on GMX to {price:.2}"),
+        Change::TakeProfit(price) => {
+            format!("set the take-profit of {symbol} on GMX to {price:.2}")
+        }
+        Change::Close(share) => format!("close {:.0}% of {symbol} on GMX", share * 100.0),
+        Change::RemoveStop => format!("remove the stop of {symbol} on GMX"),
+        Change::RemoveTakeProfit => format!("remove the take-profit of {symbol} on GMX"),
+    }
+}
+
+impl Trader {
+    // ── What a person can do ──────────────────────────────────────────────────
+
+    /// Makes a position smaller or safer. Asking twice for the same makes one order.
+    pub async fn change_position(&self, key: &str, change: Change) -> Result<(), No> {
+        let refuse = |why: &str| Err(No::Refused(why.into()));
+        if !self.live {
+            return refuse("The wallet's program only watches for now, and changes nothing");
+        }
+        if self.is_asked(&self.book(), key, change)? {
+            return Ok(());
+        }
+        let look = async {
+            let block = self.node.block().await?;
+            let seen = self.look(block).await?;
+            let look = gmx::look(&self.node, self.me, &seen.prices, block);
+            let (look, terms, base_fee) =
+                tokio::try_join!(look, self.terms(), self.node.base_fee())?;
+            anyhow::Ok((seen, look, terms, base_fee))
+        };
+        let (mut seen, look, terms, base_fee) = match look.await {
+            Ok(found) => found,
+            Err(error) => {
+                warn!("could not look at a position: {error:#}");
+                return Err(No::Refused(format!("Nothing was changed: {error}")));
+            }
+        };
+        let position = look.positions.iter().find(|known| hex(&known.key) == key);
+        let Some(position) = position else {
+            return match look.trouble {
+                Some(trouble) => refuse(&format!("Nothing was changed: {trouble}")),
+                None => refuse("The wallet does not have this position any more"),
+            };
+        };
+        position.known_for(change).map_err(No::Refused)?;
+        if position.has(change) {
+            return Ok(());
+        }
+        position.check(change).map_err(No::Refused)?;
+        self.set_apart(&mut seen)?;
+        let action = position.action(change, terms, base_fee);
+        if let Ether::Short(why) = self.ether_for(&seen, action.value, base_fee) {
+            return Err(No::Refused(why));
+        }
+        {
+            // Somebody else may have asked in the meantime.
+            let book = self.book();
+            if self.is_asked(&book, key, change)? {
+                return Ok(());
+            }
+            let of = (key, COINS[position.coin], position.long);
+            book.ask_change(of, change, now())?;
+        }
+        info!(
+            "a person wants to {}",
+            describe(change, COINS[position.coin])
+        );
+        self.show_book()?;
+        self.hurry.notify_one();
+        Ok(())
+    }
+
+    /// Whether the same is on its way already. Refuses when something else is.
+    fn is_asked(&self, book: &Book, key: &str, change: Change) -> Result<bool, No> {
+        for asked in book.changes(SHOWN)? {
+            if asked.position != key {
+                continue;
+            }
+            // Whatever became of an order that is gone, it is over, and holds up nothing.
+            let gone = self.is_gone(&asked);
+            let on_its_way = asked.state == Progress::Asked
+                || (asked.state == Progress::Placed && !asked.change.waits() && !gone);
+            if on_its_way {
+                if asked.change == change {
+                    return Ok(true);
+                }
+                let why = "Something else is changed there right now. Wait until that is done";
+                return Err(No::Refused(why.into()));
+            }
+            // After all of it there is nothing to close twice, and a new position has the same key.
+            let part = matches!(change, Change::Close(share) if share < 1.0);
+            let again = part && asked.change == change;
+            let over = asked.state == Progress::Done || gone;
+            if again && over && now() - asked.at < SAME_CLOSE {
+                let why = "The same part was closed a moment ago. Wait a minute to close more";
+                return Err(No::Refused(why.into()));
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_gone(&self, asked: &Asked) -> bool {
+        asked.state == Progress::Placed && self.known().gone.contains_key(&asked.id)
+    }
+
+    pub(super) fn show_changes(&self, book: &Book) -> Result<Vec<ChangeView>> {
+        let show = |asked: Asked| {
+            let (change, amount) = asked.change.name();
+            ChangeView {
+                id: asked.id,
+                gone: self.is_gone(&asked),
+                position: asked.position,
+                symbol: asked.symbol,
+                long: asked.long,
+                change,
+                amount,
+                waits: asked.change.waits(),
+                at: asked.at,
+                state: asked.state,
+                why: asked.why,
+                paid: asked.paid,
+                ended_at: asked.ended_at,
+            }
+        };
+        Ok(book.changes(SHOWN)?.into_iter().map(show).collect())
+    }
+
+    // ── Doing it ──────────────────────────────────────────────────────────────
+
+    /// Looks at the positions and does what the owner wants of them. Says whether it sent something.
+    /// Trouble with GMX is shown, and holds up nothing else that the wallet has to do. Trouble with
+    /// one order or one change holds up no other either.
+    pub(super) async fn tend_positions(&self, seen: &Seen, block: u64) -> bool {
+        let dropped = self.drop_old_changes();
+        // With an old wish still in the file nothing is done for any.
+        let may_send = dropped.is_ok();
+        let mut troubles = vec![dropped.err()];
+        let mut sent = false;
+        match gmx::look(&self.node, self.me, &seen.prices, block).await {
+            Ok(mut look) => {
+                troubles.push(self.note_orders(&look, block).err());
+                self.show_positions(&look).await;
+                if may_send {
+                    match self.next_change(&look, seen).await {
+                        Ok(done) => sent = done,
+                        Err(error) => troubles.push(Some(error)),
+                    }
+                }
+                troubles.push(look.trouble.take().map(anyhow::Error::msg));
+                // The rest can wait for the next look, which comes soon then.
+                if !sent {
+                    troubles.push(self.follow_orders(seen).await.err());
+                }
+            }
+            Err(error) => troubles.push(Some(error)),
+        }
+        let problem = troubles.into_iter().flatten().next();
+        let problem = problem.map(|error| format!("{error:#}"));
+        if let Some(problem) = &problem {
+            if self.view().positions_problem.as_ref() != Some(problem) {
+                warn!("with the positions on GMX: {problem}");
+            }
+        }
+        self.change_view(|view| view.positions_problem = problem);
+        sent
+    }
+
+    /// An old wish must not be done at a new price, also when GMX cannot be seen for long.
+    fn drop_old_changes(&self) -> Result<()> {
+        let asked = self.book().asked_changes()?;
+        for old in asked {
+            if let Some(why) = self.is_over(&old) {
+                self.fail(old.id, &why)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Why nothing may be sent any more for what the owner wanted. Missing if it may.
+    fn is_over(&self, asked: &Asked) -> Option<String> {
+        if !self.live {
+            Some("The wallet's program only watches now".into())
+        } else if now() - asked.at > SENDS_WITHIN {
+            let problem = self.view().positions_problem.unwrap_or_default();
+            let why = format!("It could not be done within five minutes. {problem}");
+            Some(why.trim().into())
+        } else {
+            None
+        }
+    }
+
+    async fn show_positions(&self, look: &Look) {
+        let days = self.normal_days(&look.positions).await;
+        let shown = (look.positions.iter())
+            .map(|position| PositionView::new(position, days[position.coin]))
+            .collect();
+        self.change_view(|view| {
+            (view.positions, view.other_positions) = (Some(shown), look.others);
+        });
+    }
+
+    /// Does the first of the changes that is possible.
+    async fn next_change(&self, look: &Look, seen: &Seen) -> Result<bool> {
+        let asked = self.book().asked_changes()?;
+        if look.positions.is_empty() && asked.is_empty() {
+            return Ok(false);
+        }
+        let (terms, base_fee) = tokio::try_join!(self.terms(), self.node.base_fee())?;
+        let fee = WETH.amount(terms.fee(base_fee)) * seen.prices[ETHER];
+        self.change_view(|view| view.order_fee = Some(fee));
+        let mut trouble = None;
+        for asked in asked {
+            match self
+                .make_change(&asked, look, seen, (terms, base_fee))
+                .await
+            {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                // Nothing was sent for it, so the next look can try it again.
+                Err(error) => {
+                    trouble.get_or_insert(error);
+                }
+            }
+        }
+        trouble.map_or(Ok(false), Err)
+    }
+
+    /// Says whether it sent something. Without that, and without trouble, the change is over.
+    async fn make_change(
+        &self,
+        asked: &Asked,
+        look: &Look,
+        seen: &Seen,
+        (terms, base_fee): (Terms, u128),
+    ) -> Result<bool> {
+        // The position and the price may have moved since the owner said yes.
+        let mut positions = look.positions.iter();
+        let Some(position) = positions.find(|known| hex(&known.key) == asked.position) else {
+            if let Some(trouble) = &look.trouble {
+                anyhow::bail!("{trouble}");
+            }
+            self.fail(asked.id, "The position was closed in the meantime")?;
+            return Ok(false);
+        };
+        (position.known_for(asked.change)).map_err(anyhow::Error::msg)?;
+        if position.has(asked.change) {
+            (self.book()).end_change(asked.id, Progress::Done, None, None, now())?;
+            return Ok(false);
+        }
+        if let Err(why) = position.check(asked.change) {
+            self.fail(asked.id, &why)?;
+            return Ok(false);
+        }
+        let action = position.action(asked.change, terms, base_fee);
+        let mut step = Step {
+            why: describe(asked.change, &asked.symbol),
+            trade: None,
+            moment: None,
+            change: Some(asked.id),
+            action,
+        };
+        match self.ether_for(seen, step.action.value, base_fee) {
+            Ether::Enough => {}
+            Ether::FillUp => {
+                step = Step {
+                    why: "get ether ready for a change on GMX".into(),
+                    trade: None,
+                    moment: None,
+                    change: None,
+                    action: unwrap(KEEP_ETHER),
+                }
+            }
+            Ether::Short(why) => {
+                self.fail(asked.id, &why)?;
+                return Ok(false);
+            }
+        }
+        // The last moment before something is signed for it, also for the ether that it needs.
+        if let Some(why) = self.is_over(asked) {
+            self.fail(asked.id, &why)?;
+            return Ok(false);
+        }
+        // A wallet that is stopped, or on its way out, still lets its owner close a position.
+        self.send(step, seen, true).await?;
+        Ok(true)
+    }
+
+    fn fail(&self, id: i64, why: &str) -> Result<()> {
+        info!("a change on GMX is not done: {why}");
+        (self.book()).end_change(id, Progress::Failed, Some(why), None, now())
+    }
+
+    // ── What became of the orders ─────────────────────────────────────────────
+
+    /// Writes down which orders still wait at GMX, and remembers which do not.
+    fn note_orders(&self, look: &Look, block: u64) -> Result<()> {
+        let placed = self.book().placed_changes()?;
+        let known = self.known().gone.keys().copied().collect::<Vec<_>>();
+        for over in known {
+            if !placed.iter().any(|placed| placed.id == over) {
+                self.known().gone.remove(&over);
+            }
+        }
+        for placed in placed {
+            let Some(order) = placed.order else {
+                self.fail(placed.id, "GMX's order for it is not known")?;
+                continue;
+            };
+            if look.orders.contains(&order) {
+                self.known().gone.remove(&placed.id);
+                self.book().still_waits(placed.id, block)?;
+                let mut orders = look.positions.iter().flat_map(|known| &known.orders);
+                // Otherwise it would hold up everything else that the owner wants of the position.
+                if orders.any(|known| known.key == order && known.expired) {
+                    let why = "GMX's keepers did not do it within five minutes. Closing again \
+                               takes the old order back";
+                    self.fail(placed.id, why)?;
+                }
+            } else if block > placed.block {
+                let gone = || Gone {
+                    searched: block + 1,
+                    tried: Instant::now(),
+                };
+                self.known().gone.entry(placed.id).or_insert_with(gone);
+            }
+        }
+        Ok(())
+    }
+
+    /// Finds out what became of the orders that GMX does not have any more. The search goes on at
+    /// the next look where it ends at this one.
+    async fn follow_orders(&self, seen: &Seen) -> Result<()> {
+        let placed = self.book().placed_changes()?;
+        let mut gone: Vec<_> = {
+            let known = self.known();
+            let with_time = |placed: Asked| Some((known.gone.get(&placed.id)?.tried, placed));
+            placed.into_iter().filter_map(with_time).collect()
+        };
+        gone.sort_by_key(|(tried, _)| *tried);
+        let all = async {
+            let (mut pieces, mut trouble) = (PIECES, None);
+            for (_, placed) in gone {
+                if let Err(error) = self.follow(&placed, &mut pieces, seen).await {
+                    trouble.get_or_insert(error.context(format!(
+                        "could not find out what became of the order to {}, and tries again",
+                        describe(placed.change, &placed.symbol)
+                    )));
+                }
+            }
+            trouble.map_or(Ok(()), Err)
+        };
+        let done = timeout(SEARCHES_FOR, all).await;
+        done.context("the Arbitrum node takes too long to say what became of an order")?
+    }
+
+    /// Searches from the newest block back to the last one in which the order was seen.
+    async fn follow(&self, placed: &Asked, pieces: &mut u32, seen: &Seen) -> Result<()> {
+        let order = placed.order.context("an order without its key")?;
+        while *pieces > 0 {
+            *pieces -= 1;
+            let searched = {
+                let mut known = self.known();
+                let gone = known.gone.get_mut(&placed.id);
+                let gone = gone.context("an order that is not looked for")?;
+                gone.tried = Instant::now();
+                gone.searched
+            };
+            let from = searched.saturating_sub(PIECE).max(placed.block);
+            let outcome = gmx::outcome(&self.node, order, (from, searched - 1)).await?;
+            if outcome.is_some() || from == placed.block {
+                return self.end_order(placed, outcome, seen).await;
+            }
+            if let Some(gone) = self.known().gone.get_mut(&placed.id) {
+                gone.searched = from;
+            }
+        }
+        Ok(())
+    }
+
+    async fn end_order(&self, placed: &Asked, outcome: Option<Outcome>, seen: &Seen) -> Result<()> {
+        let removes = matches!(placed.change, Change::RemoveStop | Change::RemoveTakeProfit);
+        let (state, why, paid) = match outcome {
+            Some(Outcome::Withdrawn(_)) if removes => (Progress::Done, None, None),
+            Some(Outcome::Executed(_)) if removes => {
+                let why = "GMX carried the order out before it was removed";
+                (Progress::Failed, Some(why.into()), None)
+            }
+            Some(Outcome::Executed(hash)) => {
+                let receipt = self.node.receipt(&hash).await?;
+                let receipt = receipt.context("the node has no receipt for GMX's order")?;
+                let mut paid = USDC.amount(receipt.received(USDC.address, self.me)?);
+                for (token, price) in TOKENS.into_iter().zip(seen.prices) {
+                    paid += token.amount(receipt.received(token.address, self.me)?) * price;
+                }
+                (Progress::Done, None, Some(paid))
+            }
+            Some(Outcome::Withdrawn(why)) => (Progress::Ended, Some(why.to_string()), None),
+            Some(Outcome::Refused(why)) => {
+                let why = format!("GMX did not do it. {why}");
+                (Progress::Failed, Some(why), None)
+            }
+            None => {
+                let why = "GMX does not have it any more. Its own page shows why";
+                (Progress::Ended, Some(why.into()), None)
+            }
+        };
+        let what = describe(placed.change, &placed.symbol);
+        info!(
+            "GMX, to {what}: {state:?} {}",
+            why.as_deref().unwrap_or_default()
+        );
+        (self.book()).end_change(placed.id, state, why.as_deref(), paid, now())
+    }
+
+    /// What has to be there: GMX's fee, the most that the network can take, and enough to sell the
+    /// wallet's own coins afterwards, if it has any.
+    fn ether_for(&self, seen: &Seen, value: u128, base_fee: u128) -> Ether {
+        let sells = (0..COINS.len())
+            .any(|coin| TOKENS[coin].amount(seen.has.coins[coin]) * seen.prices[coin] >= SMALLEST);
+        let stays = if sells { LOW_ETHER } else { 0 };
+        let needed = value + MOST_WORK * base_fee * 2 + stays;
+        let dollars = |units: u128| WETH.amount(units) * seen.prices[ETHER];
+        if dollars(value) > DEAREST_FEE_OUT {
+            Ether::Short(format!(
+                "GMX's keepers would cost up to ${:.2} now, because the network is busy. Try again \
+                 later, or use GMX's own page",
+                dollars(value)
+            ))
+        } else if seen.has.ether >= needed {
+            Ether::Enough
+        } else if seen.of_the_rule(ETHER) >= KEEP_ETHER && seen.has.ether + KEEP_ETHER >= needed {
+            Ether::FillUp
+        } else {
+            Ether::Short(format!(
+                "The wallet has ${:.2} of ether for fees, and this needs ${:.2}: for GMX's keepers, \
+                 for the network, and to sell the wallet's own coins later. Send it a little ether",
+                dollars(seen.has.ether),
+                dollars(needed)
+            ))
+        }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn terms(&self) -> Result<Terms> {
+        let known = self.known().terms;
+        if let Some((_, terms)) = known.filter(|(at, _)| at.elapsed() < TERMS_LAST) {
+            return Ok(terms);
+        }
+        let terms = Terms::read(&self.node).await?;
+        self.known().terms = Some((Instant::now(), terms));
+        Ok(terms)
+    }
+
+    /// How far each coin that has a position goes on a normal day. It changes slowly, so once in a
+    /// day is enough. Without it there is no stop to suggest, and everything else works.
+    async fn normal_days(&self, positions: &[Position]) -> [Option<f64>; COINS.len()] {
+        let hour = now() / HOUR;
+        for (coin, symbol) in COINS.into_iter().enumerate() {
+            let known = self.known().days[coin];
+            let fresh = known.is_some_and(|(at, _)| hour - at < 24);
+            if fresh || !positions.iter().any(|position| position.coin == coin) {
+                continue;
+            }
+            match self.coinbase.hours(symbol, hour * HOUR).await {
+                Ok(hours) => {
+                    let day = hourly::normal_day(&hours).filter(|day| *day > 0.0);
+                    self.known().days[coin] = day.map(|day| (hour, day));
+                }
+                Err(error) => warn!("no normal day of {symbol}: {error:#}"),
+            }
+        }
+        self.known().days.map(|day| day.map(|(_, day)| day))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{extract::State, http::StatusCode, Json, Router};
+    use serde_json::{json, Value};
+
+    use super::{super::tests::trader_at, *};
+    use crate::{
+        chain::{call_data, from_hex, keccak, uint, Address, Word},
+        gmx::tests::note,
+    };
+
+    const ETHER_PRICE: f64 = 2_000.0;
+    const MARKET: Address = Address::new("70d95587d40A2caf56bd97485aB3Eec10Bee6336");
+    const ORDER: Word = [5; 32];
+
+    /// The public node works for this many blocks, and refuses some more.
+    const NODE_SEARCHES: u64 = 866_220;
+    const DAY_OF_BLOCKS: u64 = 288_740;
+
+    /// What the chain has. The wallet has $20 of ether for fees, $50 of dollars and maybe a long
+    /// position of $100 with $50 behind it. A second one is short.
+    struct Chain {
+        block: u64,
+        positions: u128,
+        /// Orders that wait, and whether they can be read.
+        orders: Vec<(Word, bool)>,
+        /// The searches for notes, and whether all are refused as too many.
+        searches: Vec<(u64, u64)>,
+        is_busy: bool,
+        /// So many transactions are refused before one is tried.
+        refuses: u32,
+        /// Transactions get into the chain.
+        mines: bool,
+        ether: u128,
+        coins: u128,
+        base_fee: u128,
+        /// GMX's notes about the order.
+        notes: Vec<Value>,
+        /// What a transaction paid to the wallet, in dollars.
+        paid: u128,
+        sent: Vec<String>,
+    }
+
+    struct Pretend {
+        chain: Arc<Mutex<Chain>>,
+        trader: Trader,
+        address: String,
+        folder: tempfile::TempDir,
+    }
+
+    async fn pretend(live: bool) -> Pretend {
+        let chain = Arc::new(Mutex::new(Chain {
+            block: 9,
+            positions: 1,
+            orders: Vec::new(),
+            searches: Vec::new(),
+            is_busy: false,
+            refuses: 0,
+            mines: true,
+            ether: 10_000_000_000_000_000,
+            coins: 0,
+            base_fee: 20_000_000,
+            notes: Vec::new(),
+            paid: 0,
+            sent: Vec::new(),
+        }));
+        let folder = tempfile::TempDir::new().unwrap();
+        let app = Router::new().fallback(answer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let trader = trader_at(&folder, &address, live);
+        let app = app.with_state((chain.clone(), trader.me));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Pretend {
+            chain,
+            trader,
+            address,
+            folder,
+        }
+    }
+
+    async fn answer(
+        State((chain, me)): State<(Arc<Mutex<Chain>>, Address)>,
+        request: axum::extract::Request,
+    ) -> (StatusCode, Json<Value>) {
+        let fine = |answer: Value| (StatusCode::OK, Json(answer));
+        let path = request.uri().path().to_owned();
+        if path.ends_with("ticker") {
+            let price = if path.contains("ETH") {
+                ETHER_PRICE
+            } else {
+                50_000.0
+            };
+            let price = price.to_string();
+            return fine(json!({ "bid": price, "ask": price, "time": Utc::now() }));
+        }
+        let body = axum::body::to_bytes(request.into_body(), 1 << 20).await;
+        let Ok(asked) = serde_json::from_slice::<Value>(&body.unwrap()) else {
+            return fine(json!([]));
+        };
+        let mut chain = chain.lock().unwrap();
+        let result = match asked["method"].as_str().unwrap() {
+            "eth_blockNumber" => json!(format!("{:#x}", chain.block)),
+            "eth_getBalance" => json!(format!("{:#x}", chain.ether)),
+            "eth_getTransactionCount" => json!("0x3"),
+            "eth_estimateGas" if chain.refuses > 0 => {
+                chain.refuses -= 1;
+                return fine(json!({ "error": { "message": "execution reverted" } }));
+            }
+            "eth_estimateGas" => json!("0x100000"),
+            "eth_getBlockByNumber" => {
+                json!({ "baseFeePerGas": format!("{:#x}", chain.base_fee), "timestamp": "0x64" })
+            }
+            "eth_getLogs" => {
+                let of = |value: &Value| {
+                    let digits = value.as_str().unwrap().trim_start_matches("0x");
+                    u64::from_str_radix(digits, 16).unwrap()
+                };
+                let what = &asked["params"][0];
+                let (from, to) = (of(&what["fromBlock"]), of(&what["toBlock"]));
+                chain.searches.push((from, to));
+                if chain.is_busy {
+                    let error = json!({ "error": { "code": 429, "message": "too many" } });
+                    return (StatusCode::TOO_MANY_REQUESTS, Json(error));
+                }
+                if to > chain.block || to - from > NODE_SEARCHES {
+                    return fine(json!({ "error": { "message": "log query timed out" } }));
+                }
+                let mut notes = chain.notes.clone();
+                notes.retain(|note| (from..=to).contains(&of(&note["blockNumber"])));
+                json!(notes)
+            }
+            "eth_getTransactionReceipt" if !chain.mines => Value::Null,
+            "eth_getTransactionReceipt" => {
+                let transfer = hex(&keccak(b"Transfer(address,address,uint256)"));
+                json!({
+                    "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1",
+                    "blockNumber": "0x9",
+                    "logs": [{
+                        "address": USDC.address.to_string(),
+                        "topics": [transfer, hex(&MARKET.word()), hex(&me.word())],
+                        "data": hex(&uint(chain.paid * 1_000_000)),
+                    }],
+                })
+            }
+            "eth_sendRawTransaction" => {
+                let raw = asked["params"][0].as_str().unwrap().to_owned();
+                chain.sent.push(raw);
+                json!(hex(&[1; 32]))
+            }
+            _ => {
+                let (to, data) = (&asked["params"][0]["to"], &asked["params"][0]["data"]);
+                let data = from_hex(data.as_str().unwrap()).unwrap();
+                json!(hex(&words(&chain, me, to.as_str().unwrap(), &data).concat()))
+            }
+        };
+        fine(json!({ "result": result }))
+    }
+
+    fn words(chain: &Chain, me: Address, to: &str, data: &[u8]) -> Vec<Word> {
+        let asks = |signature: &str| data[..4] == call_data(signature, &[]);
+        let dollars = |n: u128| uint(n * 10u128.pow(30));
+        if asks("getAccountPositions(address,address,uint256,uint256)") {
+            let mut list = vec![uint(32), uint(chain.positions)];
+            for number in 0..chain.positions {
+                list.extend([me.word(), MARKET.word(), USDC.address.word()]);
+                list.extend([dollars(100), uint(5 * 10u128.pow(16)), uint(50_000_000)]);
+                list.extend([uint(0); 8]);
+                list.extend([uint(90), uint(0), uint(0), uint(0)]);
+                list.push(uint((number == 0).into()));
+            }
+            list
+        } else if asks("getAccountOrders(address,address,uint256,uint256)") {
+            let count = chain.orders.len() as u128;
+            let mut list = vec![uint(32), uint(count)];
+            list.extend((0..count).map(|at| uint(32 * (count + at * 28))));
+            for (key, readable) in &chain.orders {
+                // A stop at $1,800 for all of the position, as the first one is.
+                let mut order = [uint(0); 19];
+                order[0] = uint(19 * 32);
+                order[1] = if *readable { uint(6) } else { [0xff; 32] };
+                order[3] = [0xff; 32];
+                order[5] = uint(1_800 * 10u128.pow(12));
+                (order[14], order[17]) = (uint(1), uint(1));
+                let who = [me, me, Address([0; 20]), Address([0; 20]), Address([0; 20])];
+                list.extend([*key, uint(64)]);
+                list.extend(order);
+                list.extend(who.map(|who| who.word()));
+                list.extend([MARKET.word(), USDC.address.word()]);
+            }
+            list
+        } else if data.len() > 400 {
+            // What would be left of the collateral, and what has to be.
+            vec![uint(0), uint(160), dollars(49), dollars(1), dollars(1)]
+        } else if to == USDC.address.to_string() {
+            vec![uint(50_000_000)]
+        } else if to == WETH.address.to_string() {
+            vec![uint(chain.coins)]
+        } else if to == WBTC.address.to_string() {
+            vec![uint(0)]
+        } else if asks("getUint(bytes32)") {
+            vec![uint(1_000_000)]
+        } else if asks("hasRole(address,bytes32)") {
+            vec![uint(1)]
+        } else {
+            vec![uint(0)]
+        }
+    }
+
+    impl Pretend {
+        fn chain(&self) -> MutexGuard<'_, Chain> {
+            self.chain.lock().unwrap()
+        }
+
+        /// GMX's key of the position in this wallet.
+        async fn key(&self) -> String {
+            let look = gmx::look(
+                &self.trader.node,
+                self.trader.me,
+                &[50_000.0, ETHER_PRICE],
+                9,
+            );
+            hex(&look.await.unwrap().positions[0].key)
+        }
+
+        async fn ask(&self, change: Change) -> Result<(), String> {
+            let key = self.key().await;
+            match self.trader.change_position(&key, change).await {
+                Ok(()) => Ok(()),
+                Err(No::Refused(why)) => Err(why),
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+
+        /// One look, as the program takes it.
+        async fn tend(&self) -> bool {
+            let block = self.chain().block;
+            let seen = self.trader.look(block).await.unwrap();
+            let sent = self.trader.tend_positions(&seen, block).await;
+            self.trader.show_book().unwrap();
+            sent
+        }
+
+        /// As the program comes back after a crash: with its file, and nothing else.
+        fn restart(&mut self, live: bool) {
+            self.trader = trader_at(&self.folder, &self.address, live);
+        }
+
+        /// Whatever was wrong with the file or with the order of things: the queue without the look
+        /// that drops old wishes first.
+        async fn straight_to_the_queue(&self) -> Result<bool> {
+            let seen = self.trader.look(9).await.unwrap();
+            let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, 9).await;
+            self.trader.next_change(&look.unwrap(), &seen).await
+        }
+
+        /// What the last look has searched, the newest first, without gaps.
+        fn searched(&self) -> Option<(u64, u64)> {
+            let searches = std::mem::take(&mut self.chain().searches);
+            for pair in searches.windows(2) {
+                assert_eq!(pair[0].0, pair[1].1 + 1, "{searches:?}");
+            }
+            assert!(searches.len() <= PIECES as usize);
+            Some((searches.last()?.0, searches.first()?.1))
+        }
+
+        fn problem(&self) -> String {
+            self.trader.view().positions_problem.unwrap_or_default()
+        }
+
+        fn last(&self) -> Asked {
+            self.trader.book().changes(1).unwrap().remove(0)
+        }
+
+        /// A change whose order GMX has.
+        fn placed(&self, change: Change) {
+            self.placed_at(change, "0xaa", 5);
+        }
+
+        fn placed_at(&self, change: Change, position: &str, block: u64) {
+            let mut book = self.trader.book();
+            book.ask_change((position, "ETH", true), change, now())
+                .unwrap();
+            let id = book.changes(1).unwrap()[0].id;
+            let sent = crate::book::Sent {
+                id: 0,
+                at: now(),
+                why: "a test".into(),
+                trade: None,
+                moment: None,
+                change: Some(id),
+                nonce: 1,
+                hash: "0xaa".into(),
+                raw: "0x02".into(),
+            };
+            book.note_sent(&sent).unwrap();
+            let sent = book.waiting().unwrap().unwrap();
+            book.settle(&sent, crate::book::End::Changed(ORDER), 0.0, block, None)
+                .unwrap();
+        }
+    }
+
+    fn gmx_note(name: &str, data: &[u8]) -> Value {
+        let topics = [
+            keccak(b"EventLog2(...)"),
+            keccak(name.as_bytes()),
+            ORDER,
+            [0; 32],
+        ];
+        json!({
+            "topics": topics.map(|topic| hex(&topic)),
+            "data": hex(data),
+            "transactionHash": hex(&[2; 32]),
+            "blockNumber": "0x7",
+        })
+    }
+
+    #[tokio::test]
+    async fn asking_twice_makes_one_transaction_and_something_else_has_to_wait() {
+        let wallet = pretend(true).await;
+        let stop = Change::Stop(1_900.0);
+        let (one, two) = tokio::join!(wallet.ask(stop), wallet.ask(stop));
+        assert_eq!((one, two), (Ok(()), Ok(())));
+        assert_eq!(wallet.ask(stop).await, Ok(()));
+        let other = wallet.ask(Change::Close(1.0)).await.unwrap_err();
+        assert!(other.contains("Something else is changed"), "{other}");
+        assert_eq!(wallet.trader.book().changes(9).unwrap().len(), 1);
+
+        assert!(wallet.tend().await);
+        assert_eq!(wallet.chain().sent.len(), 1);
+        let sent = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(sent.change, Some(1));
+        let view = wallet.trader.view();
+        let shown = &view.positions.unwrap()[0];
+        assert_eq!((shown.symbol.as_str(), shown.long), ("ETH", true));
+        assert_eq!(shown.entered_at, 90_000);
+        assert!((shown.entry - 2_000.0).abs() < 1e-9 && (shown.brings - 49.0).abs() < 1e-9);
+        assert!((shown.liquidation.unwrap() - 1_040.0).abs() < 1e-6);
+        assert!(view.order_fee.unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn the_wrong_position_or_price_is_refused_and_nothing_is_written_down() {
+        let wallet = pretend(true).await;
+        let stop = Change::Stop(1_900.0);
+        let answer = wallet.trader.change_position("0xbb", stop).await;
+        assert!(matches!(answer, Err(No::Refused(why)) if why.contains("not have this position")));
+        for (change, why) in [
+            (Change::Stop(2_100.0), "below the price"),
+            (Change::Stop(1_000.0), "comes too late"),
+            (Change::TakeProfit(1_900.0), "above the price"),
+            (Change::Close(2.0), "at most all of it"),
+        ] {
+            let answer = wallet.ask(change).await.unwrap_err();
+            assert!(answer.contains(why), "{answer}");
+        }
+        // There is no stop, so there is nothing to remove.
+        assert_eq!(wallet.ask(Change::RemoveStop).await, Ok(()));
+        assert!(wallet.trader.book().changes(9).unwrap().is_empty());
+        assert!(!wallet.tend().await);
+        assert!(wallet.chain().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_program_that_only_watches_changes_nothing_and_drops_what_was_asked_before() {
+        let wallet = pretend(false).await;
+        let why = wallet.ask(Change::Close(1.0)).await.unwrap_err();
+        assert!(why.contains("only watches"));
+        let of = ("0xaa", "ETH", true);
+        (wallet.trader.book())
+            .ask_change(of, Change::Close(1.0), now())
+            .unwrap();
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.last().state, Progress::Failed);
+        assert!(wallet.chain().sent.is_empty());
+        assert!(wallet.trader.view().positions.is_some(), "it still shows");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_wallet_still_takes_a_stop_and_a_close() {
+        let wallet = pretend(true).await;
+        (wallet.trader.book())
+            .stop(now(), StopReason::Person)
+            .unwrap();
+        assert_eq!(wallet.ask(Change::Close(0.5)).await, Ok(()));
+        assert!(wallet.tend().await);
+        assert_eq!(wallet.chain().sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_is_old_or_has_no_position_any_more_is_dropped() {
+        let wallet = pretend(true).await;
+        let key = wallet.key().await;
+        for (position, asked_at, why) in [
+            (key.as_str(), now() - SENDS_WITHIN - 1_000, "five minutes"),
+            ("0xaa", now(), "closed in the meantime"),
+        ] {
+            let of = (position, "ETH", true);
+            (wallet.trader.book())
+                .ask_change(of, Change::Stop(1_900.0), asked_at)
+                .unwrap();
+            assert!(!wallet.tend().await);
+            let last = wallet.last();
+            assert_eq!(last.state, Progress::Failed);
+            assert!(last.why.as_ref().unwrap().contains(why), "{last:?}");
+        }
+        assert!(wallet.chain().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn too_little_ether_is_refused_and_some_of_the_rules_is_used_first() {
+        let wallet = pretend(true).await;
+        wallet.chain().ether = 100_000_000_000_000;
+        let stop = Change::Stop(1_900.0);
+        let why = wallet.ask(stop).await.unwrap_err();
+        assert!(why.contains("Send it a little ether"), "{why}");
+
+        wallet.chain().coins = 10 * KEEP_ETHER;
+        assert_eq!(wallet.ask(stop).await, Ok(()));
+        assert!(wallet.tend().await);
+        let sent = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(sent.change, None, "first it gets the ether ready");
+        assert_eq!(wallet.last().state, Progress::Asked);
+
+        let wallet = pretend(true).await;
+        wallet.chain().base_fee = 2_000_000_000;
+        let why = wallet.ask(stop).await.unwrap_err();
+        assert!(why.contains("the network is busy"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn says_what_became_of_an_order_that_gmx_does_not_have_any_more() {
+        let cancelled = |reason: &[u8]| {
+            let data = note(6, "reason", reason);
+            vec![gmx_note("OrderCancelled", &data)]
+        };
+        let executed = vec![gmx_note("OrderExecuted", &[])];
+        let by_owner = cancelled(b"USER_INITIATED_CANCEL");
+        for (change, notes, state, paid) in [
+            (
+                Change::Stop(1_900.0),
+                executed.clone(),
+                Progress::Done,
+                Some(42.0),
+            ),
+            (
+                Change::Stop(1_900.0),
+                by_owner.clone(),
+                Progress::Ended,
+                None,
+            ),
+            (
+                Change::Close(1.0),
+                cancelled(b"A REASON"),
+                Progress::Failed,
+                None,
+            ),
+            (Change::RemoveStop, by_owner, Progress::Done, None),
+            (Change::RemoveStop, executed, Progress::Failed, None),
+            (Change::Stop(1_900.0), Vec::new(), Progress::Ended, None),
+        ] {
+            let wallet = pretend(true).await;
+            {
+                let mut chain = wallet.chain();
+                (chain.notes, chain.paid) = (notes, 42);
+            }
+            wallet.placed(change);
+            assert!(!wallet.tend().await);
+            let last = wallet.last();
+            assert_eq!((last.state, last.paid), (state, paid), "{change:?}");
+            let gives_reason = state != Progress::Done;
+            assert_eq!(last.why.is_some(), gives_reason, "{last:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_part_is_not_closed_twice_by_a_double_click() {
+        let wallet = pretend(true).await;
+        let key = wallet.key().await;
+        let half = Change::Close(0.5);
+        wallet.ask(half).await.unwrap();
+        (wallet.trader.book())
+            .end_change(1, Progress::Done, None, None, now())
+            .unwrap();
+        let why = wallet.ask(half).await.unwrap_err();
+        assert!(why.contains("a moment ago"));
+        // GMX gives a new position the key of the one that was closed.
+        for id in [2, 3] {
+            assert_eq!(wallet.ask(Change::Close(1.0)).await, Ok(()));
+            assert_eq!((wallet.last().id, &wallet.last().position), (id, &key));
+            (wallet.trader.book())
+                .end_change(id, Progress::Done, None, None, now())
+                .unwrap();
+        }
+    }
+
+    fn executed_in(block: u64) -> Vec<Value> {
+        let mut note = gmx_note("OrderExecuted", &[]);
+        note["blockNumber"] = json!(format!("{block:#x}"));
+        vec![note]
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_was_watched_for_thirty_days_is_followed_with_one_short_search() {
+        let wallet = pretend(true).await;
+        wallet.placed(Change::Stop(1_800.0));
+        wallet.chain().orders = vec![(ORDER, true)];
+        // It would ask for the hourly prices again at each look, and there are none here.
+        wallet.trader.known().days = [Some((now() / HOUR, 0.03)); COINS.len()];
+        for day in 1..=30 {
+            wallet.chain().block = day * DAY_OF_BLOCKS;
+            assert!(!wallet.tend().await);
+            assert_eq!(wallet.searched(), None);
+        }
+        let seen = 30 * DAY_OF_BLOCKS;
+        assert_eq!(
+            (wallet.last().state, wallet.last().block),
+            (Progress::Placed, seen)
+        );
+        let view = wallet.trader.view();
+        assert!(!view.changes[0].gone && view.positions.unwrap()[0].orders.len() == 1);
+        {
+            let mut chain = wallet.chain();
+            (chain.block, chain.paid) = (seen + 240, 42);
+            chain.orders.clear();
+            chain.notes = executed_in(seen + 100);
+        }
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.searched(), Some((seen, seen + 240)));
+        let last = wallet.last();
+        assert_eq!((last.state, last.paid), (Progress::Done, Some(42.0)));
+        assert_eq!(wallet.problem(), "");
+    }
+
+    /// The program was away for 30 days, so the search is long. It is cut off in the middle.
+    #[tokio::test]
+    async fn a_long_search_goes_on_at_the_next_look_and_ends_also_after_a_restart() {
+        let mut wallet = pretend(true).await;
+        wallet.placed(Change::Stop(1_800.0));
+        let now = 30 * DAY_OF_BLOCKS;
+        {
+            let mut chain = wallet.chain();
+            (chain.block, chain.paid) = (now, 42);
+            chain.notes = executed_in(now - 12 * PIECE);
+        }
+        for starts_again in [false, true] {
+            assert!(!wallet.tend().await);
+            let newest = Some((now + 1 - 8 * PIECE, now));
+            assert_eq!(wallet.searched(), newest, "{starts_again}");
+            let view = wallet.trader.view();
+            assert!(view.positions.is_some() && view.positions_problem.is_none());
+            assert!(view.changes[0].gone && !view.changes[0].is_on_its_way());
+            assert_eq!(wallet.last().state, Progress::Placed);
+            if !starts_again {
+                wallet.restart(true);
+            }
+        }
+        assert!(!wallet.tend().await);
+        let next = Some((now + 1 - 13 * PIECE, now - 8 * PIECE));
+        assert_eq!(wallet.searched(), next);
+        let last = wallet.last();
+        assert_eq!((last.state, last.paid), (Progress::Done, Some(42.0)));
+        assert!(!wallet.trader.view().changes[0].gone);
+    }
+
+    #[tokio::test]
+    async fn an_order_without_any_note_is_over_only_after_all_blocks_are_searched() {
+        let wallet = pretend(true).await;
+        wallet.placed(Change::Stop(1_800.0));
+        let now = 30 * DAY_OF_BLOCKS;
+        wallet.chain().block = now;
+        let mut open = now + 1;
+        // 35 pieces, 8 at a look.
+        for look in 1..=5 {
+            assert_eq!(wallet.last().state, Progress::Placed, "{look}");
+            assert!(!wallet.tend().await);
+            let (from, to) = wallet.searched().unwrap();
+            assert_eq!(to + 1, open);
+            open = from;
+            wallet.chain().block += 40;
+        }
+        assert_eq!(open, 5, "back to the block that it was made in");
+        let last = wallet.last();
+        assert_eq!(last.state, Progress::Ended);
+        assert!(last.why.unwrap().contains("Its own page shows why"));
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_say_what_became_of_an_order_holds_up_no_other_change() {
+        let wallet = pretend(true).await;
+        let key = wallet.key().await;
+        wallet.placed_at(Change::Close(1.0), &key, 5);
+        {
+            let mut chain = wallet.chain();
+            (chain.is_busy, chain.paid) = (true, 42);
+            chain.notes = executed_in(7);
+        }
+        // A close that may still be going on is waited for.
+        let stop = Change::Stop(1_900.0);
+        assert!(wallet
+            .ask(stop)
+            .await
+            .unwrap_err()
+            .contains("Something else"));
+
+        assert!(!wallet.tend().await);
+        let problem = wallet.problem();
+        assert!(problem.contains("could not find out what became of the order to close 100%"));
+        assert!(problem.contains("too many"), "{problem}");
+        let view = wallet.trader.view();
+        assert_eq!(view.positions.unwrap().len(), 1);
+        assert!(view.changes[0].gone);
+
+        assert_eq!(wallet.ask(stop).await, Ok(()));
+        assert!(wallet.tend().await, "it is sent");
+        assert_eq!(wallet.chain().sent.len(), 1);
+        let sent = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(sent.change, Some(2));
+        let end = crate::book::End::Changed([6; 32]);
+        (wallet.trader.book())
+            .settle(&sent, end, 0.0, 8, None)
+            .unwrap();
+
+        {
+            let mut chain = wallet.chain();
+            chain.is_busy = false;
+            chain.orders = vec![([6; 32], true)];
+        }
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.problem(), "");
+        let changes = wallet.trader.book().changes(2).unwrap();
+        assert_eq!(changes[0].state, Progress::Placed);
+        assert_eq!(
+            (changes[1].state, changes[1].paid),
+            (Progress::Done, Some(42.0))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_order_that_cannot_be_read_hides_nothing_and_is_not_taken_for_gone() {
+        let wallet = pretend(true).await;
+        wallet.placed(Change::Stop(1_800.0));
+        wallet.chain().orders = vec![(ORDER, false), ([6; 32], true)];
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.searched(), None);
+        assert_eq!(wallet.last().state, Progress::Placed);
+        assert!(wallet
+            .problem()
+            .contains("could not read one of the orders"));
+        let shown = wallet.trader.view().positions.unwrap();
+        assert_eq!((shown.len(), shown[0].orders.len()), (1, 1));
+
+        // Nobody can say which stops there are. Closing needs none of them.
+        for change in [Change::Stop(1_900.0), Change::RemoveTakeProfit] {
+            let why = wallet.ask(change).await.unwrap_err();
+            assert!(why.contains("cannot be read now"), "{why}");
+        }
+        assert_eq!(wallet.ask(Change::Close(1.0)).await, Ok(()));
+        assert!(wallet.tend().await);
+    }
+
+    #[tokio::test]
+    async fn an_order_that_waits_without_a_position_is_not_taken_for_gone() {
+        let wallet = pretend(true).await;
+        wallet.placed(Change::Close(1.0));
+        {
+            let mut chain = wallet.chain();
+            (chain.positions, chain.orders) = (0, vec![(ORDER, true)]);
+        }
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.searched(), None);
+        assert_eq!(
+            (wallet.last().state, wallet.last().block),
+            (Progress::Placed, 9)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_that_cannot_be_sent_holds_up_no_other() {
+        let wallet = pretend(true).await;
+        wallet.chain().positions = 2;
+        assert!(!wallet.tend().await);
+        for position in wallet.trader.view().positions.unwrap() {
+            let done = wallet
+                .trader
+                .change_position(&position.key, Change::Close(1.0))
+                .await;
+            assert!(done.is_ok());
+        }
+        wallet.chain().refuses = 1;
+        assert!(wallet.tend().await);
+        let sent = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(sent.change, Some(2));
+        assert!(wallet.problem().is_empty());
+        assert_eq!(wallet.trader.book().asked_changes().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn while_an_old_wish_cannot_be_dropped_nothing_is_sent_and_the_rest_goes_on() {
+        let wallet = pretend(true).await;
+        wallet.placed(Change::Close(1.0));
+        {
+            let mut chain = wallet.chain();
+            (chain.positions, chain.notes, chain.paid) = (2, executed_in(7), 42);
+        }
+        let look = gmx::look(
+            &wallet.trader.node,
+            wallet.trader.me,
+            &[50_000.0, 2_000.0],
+            9,
+        );
+        let keys = look.await.unwrap().positions;
+        let keys = keys.iter().map(|position| hex(&position.key));
+        // The first is too old, and the second is not.
+        for (key, age) in keys.zip([SENDS_WITHIN + 1_000, 0]) {
+            (wallet.trader.book())
+                .ask_change((&key, "ETH", true), Change::Close(1.0), now() - age)
+                .unwrap();
+        }
+        let file = rusqlite::Connection::open(wallet.folder.path().join("wallet.db")).unwrap();
+        file.execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE ON changes WHEN NEW.state = 'failed'
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END",
+        )
+        .unwrap();
+
+        assert!(!wallet.tend().await);
+        assert!(wallet.chain().sent.is_empty());
+        assert!(wallet.trader.book().waiting().unwrap().is_none());
+        assert!(wallet.problem().contains("the disk is full"));
+        assert_eq!(wallet.trader.view().positions.unwrap().len(), 2);
+        let changes = wallet.trader.book().changes(3).unwrap();
+        let states = [0, 1, 2].map(|at| changes[at].state);
+        let asked = Progress::Asked;
+        assert_eq!(
+            states,
+            [asked, asked, Progress::Done],
+            "orders are followed"
+        );
+
+        file.execute_batch("DROP TRIGGER broken").unwrap();
+        assert!(wallet.tend().await);
+        let changes = wallet.trader.book().changes(3).unwrap();
+        assert_eq!(changes[1].state, Progress::Failed);
+        let sent = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(sent.change, Some(3), "only the one that is not too old");
+        assert_eq!(wallet.chain().sent.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_old_wish_that_reaches_the_queue_is_not_sent_nor_is_ether_made_ready_for_it() {
+        for ether_is_short in [false, true] {
+            let wallet = pretend(true).await;
+            if ether_is_short {
+                let mut chain = wallet.chain();
+                (chain.ether, chain.coins) = (100_000_000_000_000, 10 * KEEP_ETHER);
+            }
+            let key = wallet.key().await;
+            let ask = |age: i64| {
+                let of = (key.as_str(), "ETH", true);
+                let asked = Change::Stop(1_900.0);
+                wallet.trader.book().ask_change(of, asked, now() - age)
+            };
+            ask(SENDS_WITHIN + 1_000).unwrap();
+            assert!(!wallet.straight_to_the_queue().await.unwrap());
+            assert!(wallet.chain().sent.is_empty());
+            let last = wallet.last();
+            assert_eq!(last.state, Progress::Failed);
+            assert!(last.why.unwrap().contains("within five minutes"));
+
+            // The same way sends one that is not too old.
+            ask(0).unwrap();
+            assert!(wallet.straight_to_the_queue().await.unwrap());
+            assert_eq!(wallet.chain().sent.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wish_that_reaches_the_queue_of_a_program_that_only_watches_is_not_sent() {
+        let wallet = pretend(false).await;
+        let key = wallet.key().await;
+        (wallet.trader.book())
+            .ask_change((&key, "ETH", true), Change::Close(1.0), now())
+            .unwrap();
+        assert!(!wallet.straight_to_the_queue().await.unwrap());
+        assert!(wallet.chain().sent.is_empty());
+        let last = wallet.last();
+        assert_eq!(last.state, Progress::Failed);
+        assert!(last.why.unwrap().contains("only watches"));
+    }
+
+    #[tokio::test]
+    async fn a_program_that_only_watches_signs_nothing_whoever_asks_it_to() {
+        for (live, transactions) in [(true, 1), (false, 0)] {
+            let wallet = pretend(live).await;
+            let seen = wallet.trader.look(9).await.unwrap();
+            let step = Step {
+                why: "make its ether ready to trade".into(),
+                trade: None,
+                moment: None,
+                change: None,
+                action: wrap(1),
+            };
+            let done = wallet.trader.send(step, &seen, true).await;
+            assert_eq!(done.is_ok(), live);
+            assert_eq!(wallet.chain().sent.len(), transactions);
+            let written = wallet.trader.book().waiting().unwrap();
+            assert_eq!(written.is_some(), live, "nothing is written down either");
+            if let Err(error) = done {
+                assert!(error.to_string().contains("only watches"), "{error}");
+            }
+        }
+    }
+
+    /// It was written down before a crash. Nobody knows whether it got out.
+    #[tokio::test]
+    async fn a_program_that_only_watches_follows_an_old_transaction_and_does_not_send_it() {
+        for (live, transactions) in [(true, 2), (false, 1)] {
+            let mut wallet = pretend(true).await;
+            wallet.chain().mines = false;
+            wallet.ask(Change::Close(1.0)).await.unwrap();
+            assert!(wallet.tend().await);
+            assert_eq!(wallet.chain().sent.len(), 1);
+
+            wallet.restart(live);
+            let sent = wallet.trader.book().waiting().unwrap().unwrap();
+            wallet.trader.settle(&sent).await.unwrap();
+            assert_eq!(wallet.chain().sent.len(), transactions, "live: {live}");
+            assert!(wallet.trader.book().waiting().unwrap().is_some());
+
+            wallet.chain().mines = true;
+            wallet.trader.settle(&sent).await.unwrap();
+            assert!(wallet.trader.book().waiting().unwrap().is_none());
+            assert_eq!(wallet.chain().sent.len(), transactions);
+        }
+    }
+}

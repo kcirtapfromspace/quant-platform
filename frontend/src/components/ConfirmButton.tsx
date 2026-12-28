@@ -1,6 +1,7 @@
 import { useRef, useState, type ReactNode } from 'react';
 import type { QueryKey } from '@tanstack/react-query';
 import { accountQuery, useAccountChange } from '../lib/account';
+import { Dialog } from './Dialog';
 import { WarningIcon } from './WarningIcon';
 
 interface Props<T> {
@@ -16,6 +17,10 @@ interface Props<T> {
   act: () => Promise<T>;
   /** The data that the answer of `act` replaces. The stock account when missing. */
   shownBy?: QueryKey;
+  /** Runs when the question opens. */
+  onAsk?: () => void;
+  /** Something in the question has to be put right first. */
+  blocked?: boolean;
 }
 
 /** A button that says what it is going to do to the account, and does it only after a yes. */
@@ -30,6 +35,7 @@ export function ConfirmButton<T>(props: Props<T>) {
         type="button"
         onClick={() => {
           change.reset();
+          props.onAsk?.();
           setAsking(true);
         }}
       >
@@ -37,17 +43,8 @@ export function ConfirmButton<T>(props: Props<T>) {
         {about && <span className="unseen"> {about}</span>}
       </button>
       {asking && (
-        <dialog
-          ref={(dialog) => {
-            if (!dialog || dialog.open) return;
-            dialog.showModal();
-            // Pressing Enter twice must change nothing.
-            keep.current?.focus();
-          }}
-          aria-label={question}
-          onClose={() => setAsking(false)}
-        >
-          <h2>{question}</h2>
+        // Pressing Enter twice must change nothing.
+        <Dialog title={question} onClose={() => setAsking(false)} focus={keep}>
           {children}
           {change.isError && (
             <p className="warning" role="alert">
@@ -58,14 +55,14 @@ export function ConfirmButton<T>(props: Props<T>) {
             <button
               type="button"
               className="main"
-              disabled={change.isPending}
+              disabled={change.isPending || props.blocked}
               onClick={() => change.mutate(undefined, { onSuccess: () => setAsking(false) })}
             >
               {change.isPending ? 'One moment…' : confirm}
             </button>
             <button ref={keep}>{cancel}</button>
           </form>
-        </dialog>
+        </Dialog>
       )}
     </>
   );

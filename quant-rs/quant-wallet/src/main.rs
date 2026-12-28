@@ -6,10 +6,14 @@
 //! of the two when the owner says so, and sells it at its stop. It takes no loans, bets on no
 //! falling price, and has no function that sends money to another address.
 //!
+//! The owner may have positions on GMX, opened by hand. The program can make them smaller or safer
+//! when the owner says so, and has no way to open one or to add to it.
+//!
 //! Without `--live` it only watches and says what it would do.
 
 mod book;
 mod chain;
+mod gmx;
 mod prices;
 mod server;
 mod trader;

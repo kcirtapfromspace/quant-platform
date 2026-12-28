@@ -2,7 +2,7 @@
 name = "quant-wallet"
 version = "0.1.0"
 edition = "2021"
-description = "Trades one real wallet: plain swaps between dollars, BTC and ETH on Arbitrum, and nothing else"
+description = "Trades one real wallet: plain swaps between dollars, BTC and ETH on Arbitrum, and what makes its positions on GMX smaller or safer"
 
 [dependencies]
 quant-crypto-egress = { path = "../quant-crypto-egress" }

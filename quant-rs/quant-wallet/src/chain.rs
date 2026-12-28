@@ -78,12 +78,60 @@ pub fn uint(value: u128) -> Word {
     word
 }
 
-fn number(word: &[u8]) -> Result<u128> {
+pub fn number(word: &[u8]) -> Result<u128> {
     ensure!(
         word.len() == 32 && word[..16].iter().all(|byte| *byte == 0),
         "the node sent a number that is too large"
     );
     Ok(u128::from_be_bytes(word[16..].try_into()?))
+}
+
+/// What a contract answers when it is more than one number: words, and places of longer things that
+/// are counted from where the word stands that names them.
+#[derive(Clone, Copy)]
+pub struct Answer<'a>(pub &'a [u8]);
+
+impl<'a> Answer<'a> {
+    pub fn word(self, at: usize) -> Result<Word> {
+        let bytes = self.0.get(32 * at..32 * at + 32);
+        Ok(bytes
+            .context("a contract sent a short answer")?
+            .try_into()?)
+    }
+
+    pub fn number(self, at: usize) -> Result<u128> {
+        number(&self.word(at)?)
+    }
+
+    pub fn address(self, at: usize) -> Result<Address> {
+        Ok(Address(self.word(at)?[12..].try_into()?))
+    }
+
+    pub fn yes(self, at: usize) -> Result<bool> {
+        Ok(self.number(at)? != 0)
+    }
+
+    /// The longer thing whose place is in this word.
+    pub fn follow(self, at: usize) -> Result<Self> {
+        let start = usize::try_from(self.number(at)?)?;
+        let rest = self.0.get(start..);
+        rest.map(Self).context("a contract sent a short answer")
+    }
+
+    /// The items of a list whose length and places are here.
+    pub fn items(self) -> Result<Vec<Self>> {
+        let rest = Self(self.0.get(32..).unwrap_or_default());
+        let count = usize::try_from(self.number(0)?)?;
+        ensure!(count <= rest.0.len() / 32, "a contract sent a short answer");
+        (0..count).map(|at| rest.follow(at)).collect()
+    }
+
+    /// The bytes of a text whose length is here.
+    pub fn bytes(self) -> Result<&'a [u8]> {
+        let length = usize::try_from(self.number(0)?)?;
+        let rest = self.0.get(32..).unwrap_or_default();
+        rest.get(..length).context("a contract sent a short answer")
+    }
 }
 
 /// The start of a call's data: which function, and its fixed-size arguments.
@@ -246,6 +294,10 @@ impl Receipt {
         })
     }
 
+    pub fn logs(&self) -> &[Value] {
+        &self.logs
+    }
+
     /// How much of a token arrived at an address.
     pub fn received(&self, token: Address, by: Address) -> Result<u128> {
         self.moved(token, None, Some(by))
@@ -350,12 +402,40 @@ impl Node {
     }
 
     async fn first_word(&self, contract: Address, data: &[u8], at: Option<u64>) -> Result<Word> {
+        Answer(&self.call(contract, data, at).await?).word(0)
+    }
+
+    /// The same, with all of the answer.
+    pub async fn call(&self, contract: Address, data: &[u8], at: Option<u64>) -> Result<Vec<u8>> {
         let at = at.map_or("latest".into(), |block| format!("{block:#x}"));
         let params = json!([{ "to": contract.to_string(), "data": hex(data) }, at]);
         let answer = self.ask("eth_call", params).await?;
-        let bytes = from_hex(answer.as_str().unwrap_or_default())?;
-        let word = bytes.get(..32).context("a contract sent a short answer")?;
-        Ok(word.try_into()?)
+        from_hex(answer.as_str().unwrap_or_default())
+    }
+
+    /// What a contract noted between two blocks. A topic that is missing can be anything.
+    pub async fn notes(
+        &self,
+        contract: Address,
+        topics: &[Option<Word>],
+        (from, to): (u64, u64),
+    ) -> Result<Vec<Value>> {
+        let topics: Vec<_> = (topics.iter())
+            .map(|topic| topic.map(|topic| hex(&topic)))
+            .collect();
+        let params = json!([{
+            "address": contract.to_string(), "topics": topics,
+            "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
+        }]);
+        let notes = self.ask("eth_getLogs", params).await?;
+        Ok(notes.as_array().cloned().unwrap_or_default())
+    }
+
+    /// When a block was made, in seconds. This machine's clock may be wrong.
+    pub async fn time(&self, block: u64) -> Result<u128> {
+        let ask = json!([format!("{block:#x}"), false]);
+        let block = self.ask("eth_getBlockByNumber", ask).await?;
+        quantity(&block["timestamp"])
     }
 
     pub async fn base_fee(&self) -> Result<u128> {

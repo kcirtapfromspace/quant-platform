@@ -11,3 +11,4 @@ pub mod risk;
 pub mod signals;
 pub mod strategies;
 pub mod strategy_results;
+pub mod wallets;

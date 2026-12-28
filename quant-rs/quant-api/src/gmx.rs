@@ -4,13 +4,14 @@
 //! Every request here only reads. Of a wallet it knows the public address and never a key, and
 //! there is nothing that sends a transaction.
 
-use std::{collections::HashMap, fmt, str::FromStr, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
-use anyhow::{anyhow, bail, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use reqwest::Client;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use tiny_keccak::{Hasher, Keccak};
+
+use crate::node::{address, int, keccak, to_int, uint, Block, Node, Wallet, Word};
 
 const API: &str = "https://arbitrum-api.gmxinfra.io";
 const RPC: &str = "https://arb1.arbitrum.io/rpc";
@@ -260,7 +261,8 @@ pub struct Candle {
 pub struct Gmx {
     http: Client,
     api: String,
-    rpc: String,
+    /// GMX's contracts are on Arbitrum.
+    pub node: Node,
 }
 
 impl Gmx {
@@ -270,7 +272,8 @@ impl Gmx {
         let http = quant_crypto_egress::client(&[&api, &rpc])?
             .timeout(Duration::from_secs(10))
             .build()?;
-        Ok(Self { http, api, rpc })
+        let node = Node::with(http.clone(), "Arbitrum", rpc);
+        Ok(Self { http, api, node })
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -292,6 +295,22 @@ impl Gmx {
                 })
                 .collect(),
         ))
+    }
+
+    /// How far each price has moved in 24 hours, as a fraction, by GMX's name for the token.
+    pub async fn day_changes(&self) -> Result<HashMap<String, f64>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Day {
+            token_symbol: String,
+            open: f64,
+            close: f64,
+        }
+        let days: Vec<Day> = self.get("/prices/24h").await?;
+        let known = days.into_iter().filter(|day| day.open > 0.0);
+        Ok(known
+            .map(|day| (day.token_symbol, day.close / day.open - 1.0))
+            .collect())
     }
 
     /// Funding and borrowing together, by symbol. A positive rate in GMX's answer is a cost.
@@ -457,53 +476,23 @@ impl Gmx {
 
     /// The network's price for one unit of work, in ether.
     pub async fn price_of_work(&self) -> Result<f64> {
-        let price = self.ask("eth_gasPrice", json!([])).await?;
+        let price = self.node.ask("eth_gasPrice", json!([])).await?;
         Ok(u128::from_str_radix(price.trim_start_matches("0x"), 16)? as f64 / 1e18)
-    }
-
-    /// The newest block. What is asked about the same block belongs together: money that is on its
-    /// way from the wallet into a position is never seen twice, and never missing.
-    pub async fn block(&self) -> Result<Block> {
-        self.ask("eth_blockNumber", json!([])).await.map(Block)
-    }
-
-    /// What a wallet has of the coin that pays for transactions.
-    pub async fn ether(&self, wallet: &Wallet, at: &Block) -> Result<f64> {
-        let words = self
-            .ask("eth_getBalance", json!([wallet.to_string(), at.0]))
-            .await?;
-        // This answer is a plain number, not filled up to a whole word.
-        let hex = words.trim_start_matches("0x");
-        Ok(u128::from_str_radix(hex, 16)? as f64 / 1e18)
-    }
-
-    pub async fn balance(
-        &self,
-        wallet: &Wallet,
-        token: &str,
-        decimals: i32,
-        at: &Block,
-    ) -> Result<f64> {
-        let words = self
-            .call_at(token, "balanceOf(address)", &[address(&wallet.0)], at)
-            .await?;
-        let raw = to_int(words.first().context("a token sent an empty answer")?)?;
-        Ok(raw as f64 / 10f64.powi(decimals))
     }
 
     /// What a wallet has at GMX: its open positions in any market, and the money in its orders.
     pub async fn owned(&self, wallet: &Wallet, prices: &Prices, at: &Block) -> Result<AtGmx> {
         let words = [
             address(DATA_STORE),
-            address(&wallet.0),
+            wallet.word(),
             uint(0),
             uint(MOST_POSITIONS),
         ];
         let positions = "getAccountPositions(address,address,uint256,uint256)";
         let orders = "getAccountOrders(address,address,uint256,uint256)";
         let (positions, orders) = tokio::try_join!(
-            self.call_at(READER, positions, &words, at),
-            self.call_at(ORDER_READER, orders, &words, at)
+            self.node.call(READER, positions, &words, at),
+            self.node.call(ORDER_READER, orders, &words, at)
         )?;
         // Where the list starts, its length, and then every position.
         let count = to_int(positions.get(1).context("GMX sent a short answer")?)? as usize;
@@ -534,65 +523,8 @@ impl Gmx {
 
     /// Asks a contract without changing anything (`eth_call`).
     async fn call(&self, contract: &str, signature: &str, words: &[Word]) -> Result<Vec<Word>> {
-        let newest = Block("latest".into());
-        self.call_at(contract, signature, words, &newest).await
-    }
-
-    async fn call_at(
-        &self,
-        contract: &str,
-        signature: &str,
-        words: &[Word],
-        at: &Block,
-    ) -> Result<Vec<Word>> {
-        let mut data = String::from("0x");
-        for byte in keccak(signature.as_bytes())[..4]
-            .iter()
-            .chain(words.iter().flatten())
-        {
-            data.push_str(&format!("{byte:02x}"));
-        }
-        let question = json!([{ "to": format!("0x{contract}"), "data": data }, at.0]);
-        to_words(&self.ask("eth_call", question).await?)
-    }
-
-    async fn ask(&self, method: &str, params: Value) -> Result<String> {
-        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let answer = self.http.post(&self.rpc).json(&request).send().await;
-        let answer = answer.map_err(|error| error.without_url())?;
-        let answer = answer.error_for_status().map_err(|e| e.without_url())?;
-        let answer: Value = answer.json().await.map_err(|error| error.without_url())?;
-        match answer["result"].as_str() {
-            Some(result) => Ok(result.into()),
-            None => bail!("The Arbitrum node refused: {}", answer["error"]["message"]),
-        }
-    }
-}
-
-/// The number of a block, as the node writes it.
-pub struct Block(String);
-
-/// The public address of a wallet, which is enough to look at it and to do nothing else.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Wallet(String);
-
-impl FromStr for Wallet {
-    type Err = anyhow::Error;
-
-    fn from_str(text: &str) -> Result<Self> {
-        let hex = text.trim().strip_prefix("0x").unwrap_or_default();
-        // A private key has 64 digits. It must not get here, so the message does not repeat it.
-        ensure!(
-            hex.len() == 40 && hex.bytes().all(|digit| digit.is_ascii_hexdigit()),
-            "a wallet's address is 0x and 40 digits"
-        );
-        Ok(Self(hex.into()))
-    }
-}
-
-impl fmt::Display for Wallet {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "0x{}", self.0)
+        let newest = Block::newest();
+        self.node.call(contract, signature, words, &newest).await
     }
 }
 
@@ -815,67 +747,12 @@ fn fill(market: &Market, words: &[Word], impact: usize) -> Result<Fill> {
     })
 }
 
-// How contracts take and give numbers: each fills 32 bytes, highest first.
-type Word = [u8; 32];
-
-fn keccak(bytes: &[u8]) -> Word {
-    let mut hash = Keccak::v256();
-    let mut word = [0; 32];
-    hash.update(bytes);
-    hash.finalize(&mut word);
-    word
-}
-
-fn uint(value: u128) -> Word {
-    let mut word = [0; 32];
-    word[16..].copy_from_slice(&value.to_be_bytes());
-    word
-}
-
-fn int(value: i128) -> Word {
-    let mut word = [if value < 0 { 0xff } else { 0 }; 32];
-    word[16..].copy_from_slice(&value.to_be_bytes());
-    word
-}
-
-fn address(hex: &str) -> Word {
-    let mut word = [0; 32];
-    for (byte, at) in word[12..].iter_mut().zip((0..40).step_by(2)) {
-        *byte = u8::from_str_radix(&hex[at..at + 2], 16).expect("addresses are checked before");
-    }
-    word
-}
-
 /// Where the text starts, its length, and its letters filled up to a whole number of words.
 fn text(name: &str) -> Vec<u8> {
     let mut bytes = [uint(32), uint(name.len() as u128)].concat();
     bytes.extend(name.as_bytes());
     bytes.resize(bytes.len().next_multiple_of(32), 0);
     bytes
-}
-
-fn to_int(word: &Word) -> Result<i128> {
-    let (high, low) = word.split_at(16);
-    let value = i128::from_be_bytes(low.try_into()?);
-    let filler = if value < 0 { 0xff } else { 0 };
-    ensure!(
-        high.iter().all(|byte| *byte == filler),
-        "GMX sent a number that is too large"
-    );
-    Ok(value)
-}
-
-fn to_words(hex: &str) -> Result<Vec<Word>> {
-    let hex = hex.trim_start_matches("0x");
-    ensure!(
-        hex.is_ascii() && hex.len().is_multiple_of(64),
-        "GMX sent an answer of an odd length"
-    );
-    let mut words = vec![[0; 32]; hex.len() / 64];
-    for (at, byte) in words.iter_mut().flatten().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * at..2 * at + 2], 16)?;
-    }
-    Ok(words)
 }
 
 /// Dollars in GMX's unit, exact to a millionth of a dollar.
@@ -897,49 +774,10 @@ fn tokens(value: f64, market: &Market) -> Result<i128> {
 mod tests {
     use super::*;
 
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
     #[test]
-    fn numbers_travel_as_contracts_expect_them() {
-        assert_eq!(hex(&uint(258))[60..], *"0102");
-        assert_eq!(hex(&int(-1)), "f".repeat(64));
-        for value in [0, 1, -1, i128::MAX, i128::MIN, -30_000 * 10i128.pow(30)] {
-            assert_eq!(to_int(&int(value)).unwrap(), value);
-        }
-        // Larger than any amount here. Cutting it off would turn it into a different number.
-        let mut large = uint(5);
-        large[3] = 1;
-        assert!(to_int(&large).is_err());
-        assert!(to_int(&uint(u128::MAX)).is_err());
-    }
-
-    #[test]
-    fn names_hash_as_on_the_chain() {
-        // The hash of nothing, as Ethereum defines it. SHA3-256 has another one.
-        assert!(hex(&keccak(b"")).starts_with("c5d2460186f7233c"));
-        assert_eq!(hex(&keccak(b"getUint(bytes32)")[..4]), "bd02d0f5");
+    fn texts_fill_whole_words() {
         assert_eq!(text("MIN_COLLATERAL_USD").len(), 3 * 32);
         assert_eq!(text("MIN_COLLATERAL_FACTOR_FOR_LIQUIDATION").len(), 4 * 32);
-    }
-
-    #[test]
-    fn a_wallet_is_an_address_and_never_a_key() {
-        let address = format!("0x{}", "aB".repeat(20));
-        assert_eq!(address.parse::<Wallet>().unwrap().to_string(), address);
-        let key = format!("0x{}", "ab".repeat(32));
-        for wrong in [
-            "",
-            "0x",
-            &address[2..],
-            &address[..41],
-            "0xé".repeat(14).as_str(),
-            &key,
-        ] {
-            let error = wrong.parse::<Wallet>().unwrap_err().to_string();
-            assert!(!error.contains("abab"), "{error}");
-        }
     }
 
     #[test]
