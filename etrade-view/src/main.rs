@@ -98,9 +98,10 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     let written = etrade.clone();
     tokio::spawn(async move {
+        // At once after a start: the graph needs the prices.
         loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
             written.write_down().await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
         }
     });
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", PORT)).await?;

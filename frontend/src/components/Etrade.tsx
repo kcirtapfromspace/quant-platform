@@ -339,7 +339,7 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
               rows={waiting}
               columns={[
                 ...waitingColumns,
-                ...(inside ? [cancelColumn(place)] : []),
+                ...(inside ? [cancelColumn(place, setNews)] : []),
               ]}
               rowKey={({ id, symbol }) => `${id} ${symbol}`}
               sortedBy={{ label: 'Since', descending: true }}
@@ -543,14 +543,31 @@ const waitingColumns: Column<Waiting>[] = [
   { label: 'State', value: (o) => o.status, show: (o) => sentence(o.status.toLowerCase()) },
 ];
 
-const cancelColumn = (place: Place): Column<Waiting> => ({
+const cancelColumn = (place: Place, onNews: (news: string) => void): Column<Waiting> => ({
   label: 'Cancel',
-  show: (order) => <Cancel order={order} place={place} />,
+  show: (order) => <Cancel order={order} place={place} onNews={onNews} />,
 });
 
-function Cancel({ order, place }: { order: Waiting; place: Place }) {
+interface CancelProps {
+  order: Waiting;
+  place: Place;
+  onNews: (news: string) => void;
+}
+
+function Cancel({ order, place, onNews }: CancelProps) {
   if (order.status === 'CANCEL_REQUESTED') return <span className="muted">Being cancelled</span>;
   const what = `${actionOf(order.action).toLowerCase()} ${count(order.quantity)} ${order.symbol}`;
+  const cancel = async () => {
+    const view = await cancelWaiting(place, order.account.id, order.id);
+    const { orders } = view.accounts.find(({ id }) => id === order.account.id) ?? {};
+    const isGone = orders?.every(({ id }) => id !== order.id);
+    onNews(
+      isGone
+        ? `The order to ${what} is cancelled.`
+        : `E*TRADE has been asked to cancel the order to ${what}. It can still be done until it is gone from the waiting orders.`,
+    );
+    return view;
+  };
   return (
     <ConfirmButton
       label="Cancel"
@@ -558,7 +575,8 @@ function Cancel({ order, place }: { order: Waiting; place: Place }) {
       question={`Cancel the order to ${what}?`}
       confirm="Cancel the order"
       cancel="Keep it"
-      act={() => cancelWaiting(place, order.account.id, order.id)}
+      act={cancel}
+      onAsk={() => onNews('')}
       shownBy={etradeQuery(place).queryKey}
     >
       <p>

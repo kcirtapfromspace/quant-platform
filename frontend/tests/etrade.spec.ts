@@ -184,9 +184,19 @@ test('an unclear answer cannot be answered with a second press', async ({ page }
   expect(sent.filter(({ path }) => path === '/orders/send')).toHaveLength(1);
 });
 
+/** The accounts with the order for VTI in another state, or without it. */
+const withOrder = (status?: string): Etrade => ({
+  ...ON,
+  accounts: ON.accounts.map((account) => ({
+    ...account,
+    orders: (account.orders ?? []).flatMap((order) => (status ? [{ ...order, status }] : [])),
+  })),
+});
+
 test('sets a stop, buys, and cancels an order', async ({ page }) => {
   const sent = await open(page, ON, {
     '/orders/preview': (route) => route.fulfill({ json: PREVIEW }),
+    '/orders/cancel': (route) => route.fulfill({ json: withOrder() }),
   });
   const dialog = page.getByRole('dialog');
   await part(page).getByRole('button', { name: 'Stop for INTC' }).click();
@@ -210,6 +220,7 @@ test('sets a stop, buys, and cancels an order', async ({ page }) => {
   await part(page).getByRole('button', { name: 'Cancel sell 20 VTI' }).click();
   await dialog.getByRole('button', { name: 'Cancel the order' }).click();
   await expect(dialog).toBeHidden();
+  await expect(part(page).getByRole('status')).toHaveText('The order to sell 20 VTI is cancelled.');
   const account = 'aaaaaaaaaaaa';
   expect(sent).toEqual([
     {
@@ -222,6 +233,16 @@ test('sets a stop, buys, and cancels an order', async ({ page }) => {
     },
     { path: '/orders/cancel', body: { account, order: 96 } },
   ]);
+});
+
+test('says that an order can still be done while E*TRADE cancels it', async ({ page }) => {
+  await open(page, ON, {
+    '/orders/cancel': (route) => route.fulfill({ json: withOrder('CANCEL_REQUESTED') }),
+  });
+  await part(page).getByRole('button', { name: 'Cancel sell 20 VTI' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel the order' }).click();
+  await expect(part(page).getByRole('status')).toContainText('It can still be done until it is gone');
+  await expect(part(page).getByText('Being cancelled')).toBeVisible();
 });
 
 test('practice has a login of its own', async ({ page }) => {
