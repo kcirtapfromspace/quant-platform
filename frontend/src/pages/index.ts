@@ -4,6 +4,7 @@ import { DYDX, PLAY, usualAccount } from '../lib/accounts';
 import { balancesQuery, FIRST_RANGE, stopsQuery } from '../lib/balances';
 import { coinResultsQuery, cryptoQuery, strategyTradesQuery } from '../lib/crypto';
 import { dydxQuery } from '../lib/dydx';
+import { etradeQuery } from '../lib/etrade';
 import { code, type Code } from '../lib/loadCode';
 import { historyQuery, quotesQuery, riskSnapshotQuery, signalsQuery } from '../lib/queries';
 import { strategiesQuery } from '../lib/strategies';
@@ -67,6 +68,7 @@ export const pages: Page[] = [
       void client.prefetchQuery(signalsQuery);
       void client.prefetchQuery(accountQuery);
       void client.prefetchQuery(riskSnapshotQuery);
+      void client.prefetchQuery(etradeQuery('real'));
       return client.prefetchQuery(quotesQuery);
     },
   },

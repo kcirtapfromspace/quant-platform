@@ -1,19 +1,20 @@
-//! Shows the owner's accounts at E*TRADE on the quant dashboard, at `/etrade/`. See README.md.
+//! The owner's accounts at E*TRADE, for the quant dashboard. See README.md.
 //!
 //! In front of it is a gate, which lets only the owner's requests through. It takes everything out of
 //! them that this program does not need, such as the trading server's API key and the cookie of the
 //! dashboard, and adds a password of its own. Without that password this program answers nobody.
 
 mod etrade;
+mod history;
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{ensure, Context};
 use axum::{
-    extract::{Request, State},
+    extract::{Path as Part, Query, Request, State},
     http::{header, Method, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -22,18 +23,30 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::signal::unix::{signal, SignalKind};
 
-use etrade::{Etrade, Keys, Refused, View};
+use etrade::{
+    orders::{Preview, Sent, Wish},
+    Etrade, Keys, Refused, Rules, View,
+};
+use history::{Balances, Event, History, Range};
 
 const PORT: u16 = 8099;
 /// Where the cluster puts the key: the files `key` and `secret`.
 const KEY_FOLDER: &str = "/key";
+/// The key of E*TRADE's sandbox. Practicing is off without it.
+const PRACTICE_FOLDER: &str = "/practice";
+const HISTORY_FILE: &str = "/history/etrade.db";
 /// The password that this program shares with the gate.
 const PASSWORD_FILE: &str = "/gate/password";
 const PASSWORD_HEADER: &str = "x-etrade-gate";
 /// A shorter one is a mistake.
 const SHORTEST_PASSWORD: usize = 32;
-/// The page has its script and style in itself, and may load nothing else.
-const PAGE_RULES: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// There is nothing here for a browser to show.
+const PAGE_RULES: &str = "default-src 'none'; frame-ancestors 'none'";
+/// Where the accounts are in the dashboard.
+const IN_THE_DASHBOARD: &str = "/#etrade";
+/// One order buys for this many dollars at most, unless LARGEST_BUY says something else.
+const LARGEST_BUY: f64 = 1_000.0;
+const EVENTS_SHOWN: u32 = 500;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -49,10 +62,44 @@ async fn main() -> anyhow::Result<()> {
         password.len() >= SHORTEST_PASSWORD,
         "the gate's password is too short"
     );
-    let etrade = Etrade::new(Keys::from_folder(Path::new(KEY_FOLDER))?)?;
+    let practice = Path::new(PRACTICE_FOLDER);
+    let practice = practice
+        .join("key")
+        .exists()
+        .then(|| Keys::from_folder(practice))
+        .transpose()?;
+    let rules = Rules {
+        // Only this one word, so that a typing mistake sends nothing.
+        sends_orders: std::env::var("REAL_ORDERS").is_ok_and(|v| v == "on"),
+        largest_buy: match std::env::var("LARGEST_BUY") {
+            Ok(dollars) => dollars.parse().context("LARGEST_BUY is not a number")?,
+            Err(_) => LARGEST_BUY,
+        },
+        has_practice: practice.is_some(),
+    };
+    ensure!(
+        rules.largest_buy.is_finite() && rules.largest_buy >= 0.0,
+        "LARGEST_BUY is not a number of dollars"
+    );
+    // The accounts matter more than their history, so they go on without it.
+    let history = History::open(Path::new(HISTORY_FILE))
+        .inspect_err(|error| tracing::error!("there is no history: {error:#}"));
+    let keys = Keys::from_folder(Path::new(KEY_FOLDER))?;
+    let etrade = Arc::new(Etrade::new(keys, rules, history.ok())?);
+    let practice = practice
+        .map(|keys| Etrade::practice(keys, rules))
+        .transpose()?;
+    let written = etrade.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            written.write_down().await;
+        }
+    });
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", PORT)).await?;
-    println!("E*TRADE is ready for {host}/etrade/");
-    let app = router(etrade, Gate { host, password });
+    let orders = if rules.sends_orders { "on" } else { "off" };
+    println!("E*TRADE is ready for {host}, with real orders {orders}");
+    let app = router(etrade, practice.map(Arc::new), Gate { host, password });
     axum::serve(listener, app)
         .with_graceful_shutdown(stop())
         .await?;
@@ -72,22 +119,37 @@ struct Gate {
 }
 
 /// Everything is below `/etrade/`, because the dashboard's address sends only that here.
-fn router(etrade: Etrade, gate: Gate) -> Router {
-    Router::new()
-        .route("/etrade", get(|| async { Redirect::permanent("/etrade/") }))
-        .route("/etrade/", get(page))
-        .route("/etrade/accounts", get(accounts))
-        .route("/etrade/login", post(begin_login))
-        .route("/etrade/login/finish", post(finish_login))
-        .route("/etrade/logout", post(log_out))
-        .fallback(|| async { StatusCode::NOT_FOUND })
+fn router(etrade: Arc<Etrade>, practice: Option<Arc<Etrade>>, gate: Gate) -> Router {
+    let to_the_dashboard = || async { Redirect::temporary(IN_THE_DASHBOARD) };
+    let mut all = Router::new()
+        .route("/etrade", get(to_the_dashboard))
+        .route("/etrade/", get(to_the_dashboard))
+        .nest("/etrade", place(etrade));
+    if let Some(practice) = practice {
+        all = all.nest("/etrade/practice", place(practice));
+    }
+    all.fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(
             Arc::new(gate),
             only_through_the_gate,
         ))
-        .with_state(Arc::new(etrade))
         // For the cluster, which only wants to know whether the program runs.
         .route("/health", get(|| async { "ok" }))
+}
+
+/// The same for the real accounts and for the sandbox, each with a login of its own.
+fn place(etrade: Arc<Etrade>) -> Router {
+    Router::new()
+        .route("/accounts", get(accounts))
+        .route("/login", post(begin_login))
+        .route("/login/finish", post(finish_login))
+        .route("/logout", post(log_out))
+        .route("/orders/preview", post(preview))
+        .route("/orders/send", post(send))
+        .route("/orders/cancel", post(cancel))
+        .route("/balances/{account}", get(balances))
+        .route("/events/{account}", get(events))
+        .with_state(etrade)
 }
 
 impl Gate {
@@ -142,10 +204,6 @@ struct Code {
 
 type Shared = State<Arc<Etrade>>;
 
-async fn page() -> Html<&'static str> {
-    Html(include_str!("page.html"))
-}
-
 async fn accounts(State(etrade): Shared) -> Json<View> {
     Json(etrade.view().await)
 }
@@ -165,6 +223,77 @@ async fn finish_login(
 
 async fn log_out(State(etrade): Shared) -> Json<View> {
     Json(etrade.log_out().await)
+}
+
+/// What an order would do. Nothing is sent to the market.
+async fn preview(State(etrade): Shared, Json(wish): Json<Wish>) -> Result<Json<Preview>, Refused> {
+    etrade.prepare(wish).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct Yes {
+    /// Of the preview that the person has seen.
+    id: String,
+}
+
+/// Goes on when the browser goes away: an order that is on its way must not be half done.
+async fn send(State(etrade): Shared, Json(Yes { id }): Json<Yes>) -> Result<Json<Sent>, Refused> {
+    let sent = tokio::spawn(async move { etrade.send(&id).await });
+    finished(sent.await)
+}
+
+#[derive(Deserialize)]
+struct Order {
+    account: String,
+    order: i64,
+}
+
+async fn cancel(
+    State(etrade): Shared,
+    Json(Order { account, order }): Json<Order>,
+) -> Result<Json<View>, Refused> {
+    let done = tokio::spawn(async move { etrade.cancel(&account, order).await });
+    finished(done.await)
+}
+
+fn finished<T>(
+    done: Result<Result<T, Refused>, tokio::task::JoinError>,
+) -> Result<Json<T>, Refused> {
+    let broken = "This program broke down. Look at the waiting orders before you try again";
+    done.unwrap_or_else(|_| Err(Refused(broken.into())))
+        .map(Json)
+}
+
+#[derive(Deserialize)]
+struct Span {
+    range: Range,
+}
+
+async fn balances(
+    State(etrade): Shared,
+    Part(account): Part<String>,
+    Query(Span { range }): Query<Span>,
+) -> Result<Json<Balances>, Refused> {
+    let now = chrono::Utc::now().timestamp_millis();
+    from_history(&etrade, |history| history.balances(&account, range, now))
+}
+
+async fn events(
+    State(etrade): Shared,
+    Part(account): Part<String>,
+) -> Result<Json<Vec<Event>>, Refused> {
+    from_history(&etrade, |history| history.events(&account, EVENTS_SHOWN))
+}
+
+fn from_history<T: Default>(
+    etrade: &Etrade,
+    read: impl FnOnce(&History) -> anyhow::Result<T>,
+) -> Result<Json<T>, Refused> {
+    let found = etrade.history().map_or_else(|| Ok(T::default()), read);
+    found.map(Json).map_err(|error| {
+        tracing::warn!("cannot read the history: {error:#}");
+        Refused("The history cannot be read".into())
+    })
 }
 
 #[cfg(test)]

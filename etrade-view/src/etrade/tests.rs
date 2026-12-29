@@ -18,20 +18,27 @@ const ACCOUNT_KEY: &str = "JIdOIAcSpwR1Jva7RQBraQ";
 
 /// What the made-up E*TRADE does, and what it was asked.
 #[derive(Default)]
-struct Server {
-    asked: Vec<String>,
+pub(super) struct Server {
+    pub asked: Vec<String>,
+    /// The bodies of the orders, in the same order.
+    pub bodies: Vec<Value>,
+    /// What comes back for an order: a preview, or one that is placed.
+    pub preview: Option<Value>,
+    pub placed: Option<(u16, Value)>,
+    pub waiting: Option<Value>,
+    pub events: Vec<Value>,
     nonces: HashSet<String>,
-    asleep: bool,
-    login_over: bool,
+    pub asleep: bool,
+    pub login_over: bool,
     broken: Option<u16>,
     /// There is a second account, and its balance answers with this error.
     second: Option<u16>,
     /// The first one does as well.
     first_too: bool,
-    positions: Vec<Value>,
+    pub positions: Vec<Value>,
 }
 
-type Shared = Arc<Lock<Server>>;
+pub(super) type Shared = Arc<Lock<Server>>;
 
 fn parts(header: &str) -> Vec<(String, String)> {
     let parts = header.strip_prefix("OAuth realm=\"\",").unwrap().split(',');
@@ -48,7 +55,14 @@ fn parts(header: &str) -> Vec<(String, String)> {
 }
 
 async fn answer(State(server): State<Shared>, request: Request) -> Response {
+    let (request, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, 100_000).await.unwrap();
+    let request = Request::from_parts(request, axum::body::Body::empty());
     let mut server = server.lock().unwrap();
+    if !body.is_empty() {
+        assert_eq!(request.headers()[header::CONTENT_TYPE], "application/json");
+        server.bodies.push(serde_json::from_slice(&body).unwrap());
+    }
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
     server.asked.push(format!("{} {path}", request.method()));
@@ -72,7 +86,11 @@ async fn answer(State(server): State<Shared>, request: Request) -> Response {
     let signed: Vec<_> = oauth.iter().map(|(n, v)| (&n[..], v.clone())).collect();
     let token_secret = if token.is_empty() { "" } else { TOKEN_SECRET };
     let address = format!("http://{host}{path}");
-    assert_eq!(given, signature(&address, &signed, SECRET, token_secret));
+    let method = request.method();
+    assert_eq!(
+        given,
+        signature(method, &address, &signed, SECRET, token_secret)
+    );
 
     if let Some(status) = server.broken {
         return Status::from_u16(status).unwrap().into_response();
@@ -131,6 +149,35 @@ async fn answer(State(server): State<Shared>, request: Request) -> Response {
             json!({ "PortfolioResponse": { "AccountPortfolio": [{ "accountId": "840104290",
                 "Position": server.positions[page - 1], "totalPages": server.positions.len() }] } })
         }
+        "JIdOIAcSpwR1Jva7RQBraQ/orders.json" => {
+            assert_eq!(query, "count=100&status=OPEN");
+            match &server.waiting {
+                Some(waiting) => waiting.clone(),
+                None => return Status::NO_CONTENT.into_response(),
+            }
+        }
+        "JIdOIAcSpwR1Jva7RQBraQ/orders/preview.json" => {
+            assert_eq!(request.method(), "POST");
+            server.preview.clone().unwrap()
+        }
+        "JIdOIAcSpwR1Jva7RQBraQ/orders/place.json" => {
+            assert_eq!(request.method(), "POST");
+            let (status, answer) = server.placed.clone().unwrap();
+            return (Status::from_u16(status).unwrap(), axum::Json(answer)).into_response();
+        }
+        "JIdOIAcSpwR1Jva7RQBraQ/orders/cancel.json" => {
+            assert_eq!(request.method(), "PUT");
+            json!({ "CancelOrderResponse": { "orderId": 96 } })
+        }
+        "JIdOIAcSpwR1Jva7RQBraQ/transactions.json" => {
+            if server.events.is_empty() {
+                return Status::NO_CONTENT.into_response();
+            }
+            let at = part_of(&url, "marker").unwrap_or(0);
+            let next = (at + 1 < server.events.len()).then(|| (at + 1).to_string());
+            json!({ "TransactionListResponse": { "Transaction": server.events[at],
+                "moreTransactions": next.is_some(), "marker": next } })
+        }
         other => panic!("nobody may ask for {other}"),
     };
     axum::Json(json).into_response()
@@ -141,33 +188,46 @@ fn part_of(url: &Url, name: &str) -> Option<usize> {
     pairs.find(|(n, _)| n == name)?.1.parse().ok()
 }
 
-fn position(id: i64, symbol: &str, quantity: f64, cost: f64) -> Value {
+pub(super) const RULES: Rules = Rules {
+    sends_orders: true,
+    largest_buy: 1_000.0,
+    has_practice: false,
+};
+
+pub(super) fn position(id: i64, symbol: &str, quantity: f64, cost: f64) -> Value {
     json!({ "positionId": id, "Product": { "symbol": symbol, "securityType": "EQ" },
             "symbolDescription": "a longer name", "quantity": quantity, "marketValue": 134.09,
             "daysGain": -3.92, "totalCost": cost, "totalGain": 134.09 - cost,
             "Quick": { "lastTrade": 44.7, "quoteStatus": "DELAYED" } })
 }
 
-async fn server() -> (Shared, Etrade) {
+pub(super) async fn server() -> (Shared, Etrade) {
+    server_with(RULES, None).await
+}
+
+pub(super) async fn server_with(rules: Rules, history: Option<History>) -> (Shared, Etrade) {
     let shared = Shared::default();
     let app = Router::new().fallback(answer).with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (shared, Etrade::at(&address, Keys::made_up()).unwrap())
+    (
+        shared,
+        Etrade::at(&address, Keys::made_up(), rules, history).unwrap(),
+    )
 }
 
-async fn log_in(etrade: &Etrade) -> View {
+pub(super) async fn log_in(etrade: &Etrade) -> View {
     etrade.begin_login().await.unwrap();
     etrade.finish_login(" WXYZ89 ").await.unwrap()
 }
 
 /// The next look asks again.
-async fn later(etrade: &Etrade) {
+pub(super) async fn later(etrade: &Etrade) {
     etrade.session.lock().await.looked = None;
 }
 
-fn asked(server: &Shared) -> Vec<String> {
+pub(super) fn asked(server: &Shared) -> Vec<String> {
     std::mem::take(&mut server.lock().unwrap().asked)
 }
 
@@ -186,34 +246,48 @@ fn signs_the_example_of_the_standard() {
     .map(|(name, value)| (name, value.to_owned()));
     let address = "http://photos.example.net/photos";
     assert_eq!(
-        signature(address, &signed, "kd94hf93k423kf44", "pfkkdhi9sl3r4s00"),
+        signature(
+            &Method::GET,
+            address,
+            &signed,
+            "kd94hf93k423kf44",
+            "pfkkdhi9sl3r4s00"
+        ),
         "MdpQcU8iPSUjWoN/UDMsK2sui9I="
     );
 }
 
 #[test]
-fn has_one_address_and_no_way_to_an_order() {
+fn has_two_addresses_and_only_one_way_to_an_order() {
     assert_eq!(ETRADE, "https://api.etrade.com");
+    assert_eq!(SANDBOX, "https://apisb.etrade.com");
     let code = include_str!("../etrade.rs");
-    assert_eq!(
-        code.matches("https://").count(),
-        2,
-        "E*TRADE and its login page"
+    assert_eq!(code.matches("https://").count(), 3, "and the login page");
+    // The pages that change something are asked for by the module of the orders, each of them once.
+    let without_spaces = |code: &str| code.split_whitespace().collect::<String>();
+    let (code, orders) = (
+        without_spaces(code),
+        without_spaces(include_str!("orders.rs")),
     );
-    // Orders are at /v1/accounts/…/orders, and are sent with POST and PUT.
-    for forbidden in [
-        "/orders",
-        "orders/",
-        "preview.json",
-        "place.json",
-        ".post(",
-        ".put(",
-        ".delete(",
-        ".request(",
-        "Method::",
-    ] {
-        assert!(!code.contains(forbidden), "{forbidden}");
+    for page in ["Preview", "Place", "Cancel"] {
+        let asks = format!("Page::{page}{{account:&key,");
+        let times = |code: &str| code.matches(&asks).count();
+        assert_eq!((times(&code), times(&orders)), (0, 1), "{page}");
     }
+}
+
+#[test]
+fn practice_never_reaches_the_real_accounts() {
+    let off = Rules {
+        sends_orders: false,
+        ..RULES
+    };
+    let real = Etrade::new(Keys::made_up(), off, None).unwrap();
+    assert!(!real.is_practice() && !real.rules.sends_orders);
+    let practice = Etrade::practice(Keys::made_up(), off).unwrap();
+    assert!(practice.is_practice() && practice.rules.sends_orders);
+    assert_eq!(practice.address, SANDBOX);
+    assert!(practice.history.is_none());
 }
 
 #[test]
@@ -334,6 +408,7 @@ async fn a_person_logs_in_looks_and_logs_out() {
             "GET /v1/accounts/JIdOIAcSpwR1Jva7RQBraQ/balance.json",
             "GET /v1/accounts/JIdOIAcSpwR1Jva7RQBraQ/portfolio.json",
             "GET /v1/accounts/JIdOIAcSpwR1Jva7RQBraQ/portfolio.json",
+            "GET /v1/accounts/JIdOIAcSpwR1Jva7RQBraQ/orders.json",
         ]
     );
 
@@ -449,4 +524,133 @@ async fn one_account_that_fails_does_not_hide_the_others() {
     later(&etrade).await;
     let view = etrade.view().await;
     assert!(!view.logged_in && view.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn reads_options_purchases_and_stops() {
+    let (server, etrade) = server().await;
+    let mut fund = position(1, "VTI", 10.0, 100.0);
+    fund["Product"]["securitySubType"] = json!("ETF");
+    fund["positionLot"] = json!([
+        { "acquiredDate": 1_767_330_000_000_i64, "remainingQty": 4, "totalCost": 40, "totalGain": 14 },
+        { "acquiredDate": 1_704_258_000_000_i64, "remainingQty": 6, "totalCost": 0, "totalGain": 80 },
+    ]);
+    let mut option = position(2, "AAA", 1.0, 300.0);
+    option["Product"] = json!({ "symbol": "AAA", "securityType": "OPTN", "callPut": "PUT",
+        "expiryYear": 27, "expiryMonth": 1, "expiryDay": 15, "strikePrice": 95.5 });
+    option["symbolDescription"] = json!("AAA Jan 15 '27 $95.50 Put");
+    let mut stock = position(3, "AAA", 5.0, 100.0);
+    stock["dateAcquired"] = json!(-68_400_000);
+    let mut bond = position(4, "912828XX", 1.0, 100.0);
+    bond["Product"]["securityType"] = json!("BOND");
+    {
+        let mut server = server.lock().unwrap();
+        server.positions = vec![json!([fund, option, stock, bond])];
+        // One of something can come without a list, and a number as a text.
+        server.waiting = Some(
+            json!({ "OrdersResponse": { "Order": { "orderId": "96", "OrderDetail": {
+            "status": "OPEN", "stopPrice": "40.5", "limitPrice": 0, "orderTerm": "GOOD_UNTIL_CANCEL",
+            "Instrument": { "Product": { "symbol": "AAA", "securityType": "EQ" },
+                "orderAction": "SELL", "orderedQuantity": 5, "filledQuantity": 0 } } } } }),
+        );
+    }
+    let view = log_in(&etrade).await;
+    let account = &view.accounts[0];
+    let [fund, option, stock, bond] = &account.positions[..] else {
+        panic!("{account:?}")
+    };
+    let day = |text: &str| text.parse::<NaiveDate>().unwrap();
+    assert_eq!(fund.kind, Kind::Fund);
+    let lots: Vec<_> = fund
+        .lots
+        .iter()
+        .map(|l| (l.bought, l.quantity, l.gain))
+        .collect();
+    assert_eq!(
+        lots,
+        [
+            (day("2024-01-03"), 6.0, None),
+            (day("2026-01-02"), 4.0, Some(14.0))
+        ]
+    );
+    assert_eq!((option.kind, &*option.symbol), (Kind::Option, "AAA"));
+    assert_eq!(option.name, "AAA Jan 15 '27 $95.50 Put");
+    let terms = option.option.as_ref().unwrap();
+    assert_eq!(
+        (terms.call, terms.strike, terms.expires),
+        (false, 95.5, day("2027-01-15"))
+    );
+    // The stop is for the shares, and not for the option of the same company.
+    assert_eq!((stock.stop, option.stop), (Some(40.5), None));
+    assert!(stock.lots.is_empty(), "a date before 1970 is none");
+    assert_eq!(bond.kind, Kind::Other);
+    let [order] = account.orders.as_deref().unwrap() else {
+        panic!("{account:?}")
+    };
+    assert_eq!(
+        (order.id, order.limit, order.until_cancelled),
+        (96, None, true)
+    );
+}
+
+#[test]
+fn knows_which_accounts_are_taxed_every_year() {
+    for (kind, mode, taxed) in [
+        ("INDIVIDUAL", "MARGIN", true),
+        ("JTWROS", "CASH", true),
+        ("CONTRIBUTORY", "IRA", false),
+        ("ROTHIRA", "CASH", false),
+        ("ROTH_INDIVIDUAL_K", "CASH", false),
+        ("IRA_ROLLOVER", "CASH", false),
+        ("PROFIT_SHARING", "CASH", false),
+    ] {
+        assert_eq!(is_taxable(Some(kind), Some(mode)), taxed, "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn writes_down_values_and_what_happened() {
+    let (server, etrade) = server_with(RULES, Some(History::in_memory())).await;
+    let event = |id: i64, kind: &str, product: Value, amount: f64| {
+        json!({ "transactionId": id, "transactionDate": 1_797_570_000_000_i64, "amount": amount,
+            "transactionType": kind, "description": "ACH REFID:1234",
+            "brokerage": { "product": product, "quantity": 2, "price": 5 } })
+    };
+    server.lock().unwrap().events = vec![
+        json!([event(1, "Bought", json!({ "symbol": "AAA" }), -10.0)]),
+        json!(event(2, "Transfer", json!({}), 500.0)),
+    ];
+    let view = log_in(&etrade).await;
+    let id = &view.accounts[0].id;
+    let history = etrade.history().unwrap();
+    let asks = |server: &Shared| {
+        asked(server)
+            .iter()
+            .filter(|page| page.contains("transactions"))
+            .count()
+    };
+    assert_eq!(asks(&server), 0, "nobody has to wait for it at the login");
+    etrade.write_down().await;
+    assert_eq!(asks(&server), 2);
+    let events = history.events(id, 10).unwrap();
+    let told: Vec<_> = events
+        .iter()
+        .map(|e| (&*e.kind, e.symbol.as_deref(), e.amount))
+        .collect();
+    assert_eq!(
+        told,
+        [("Transfer", None, 500.0), ("Bought", Some("AAA"), -10.0)]
+    );
+    let now = Utc::now().timestamp_millis();
+    for account in [id, crate::history::ALL] {
+        let balances = history
+            .balances(account, crate::history::Range::Day, now)
+            .unwrap();
+        assert_eq!(balances.points.len(), 1);
+        assert_eq!(balances.points[0].value, 101_527.04);
+    }
+    // Once a day is enough for what happened.
+    later(&etrade).await;
+    etrade.write_down().await;
+    assert_eq!(asks(&server), 0);
 }

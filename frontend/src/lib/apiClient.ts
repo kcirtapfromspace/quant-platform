@@ -22,7 +22,7 @@ async function authFetch(path: string, body?: unknown): Promise<Response> {
           headers: { ...headers, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         };
-  const res = await fetch(`${API_V1}${path}`, options).catch(() => {
+  const res = await fetch(path, options).catch(() => {
     throw new ApiError('The API could not be reached.');
   });
   if (res.status === 401) {
@@ -36,10 +36,15 @@ async function authFetch(path: string, body?: unknown): Promise<Response> {
 export class ApiError extends Error {}
 
 /** Reads one answer of the API. */
-export const apiGet = <T>(path: string): Promise<T> => answerOf<T>(authFetch(path));
+export const apiGet = <T>(path: string): Promise<T> => answerFrom<T>(`${API_V1}${path}`);
 
 /** Sends something to the API, and reads the answer. */
 export const apiPost = <T>(path: string, body: unknown): Promise<T> =>
+  post<T>(`${API_V1}${path}`, body);
+
+/** The same for the other program at this address: the one with the accounts at E*TRADE. */
+export const answerFrom = <T>(path: string): Promise<T> => answerOf<T>(authFetch(path));
+export const post = <T>(path: string, body: unknown): Promise<T> =>
   answerOf<T>(authFetch(path, body));
 
 async function answerOf<T>(request: Promise<Response>): Promise<T> {

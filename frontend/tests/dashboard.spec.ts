@@ -23,6 +23,7 @@ import type {
 import type { Dydx } from '../src/lib/dydx';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
+import { LOGGED_OUT } from './etradeData';
 
 const API_KEY = 'test-key';
 const LAST_DAY = Date.UTC(2026, 2, 27);
@@ -690,6 +691,8 @@ async function mockApi(page: Page, { acceptedKey = () => API_KEY, answers = {} }
       return route.fulfill({ json: HISTORY });
     return route.fulfill({ status: 404, json: { error: `no answer for ${path}` } });
   });
+  // A program of its own. Its part of the overview has tests in etrade.spec.ts.
+  await page.route('**/etrade/accounts', (route) => route.fulfill({ json: LOGGED_OUT }));
   return { requests, feeds };
 }
 
@@ -2222,21 +2225,14 @@ test('loads the page again when its code is gone, but not forever', async ({ pag
   expect(loads).toBe(2);
 });
 
-test('the menu leads out of the dashboard to E*TRADE, and fits on a phone', async ({ page }) => {
+test('the menu fits on a phone', async ({ page }) => {
   await open(page);
-  await page.route('**/etrade/', (route) =>
-    route.fulfill({ contentType: 'text/html', body: '<h1>The other program</h1>' }),
-  );
   const menu = page.getByRole('navigation', { name: 'Pages' });
-  const link = menu.getByRole('link', { name: 'E*TRADE' });
   for (const width of [320, 360, 800, 1280]) {
     await page.setViewportSize({ width, height: 800 });
-    await expect(link).toBeInViewport({ ratio: 1 });
     const tooWide = await menu.evaluate((element) => element.scrollWidth - element.clientWidth);
     expect(tooWide, `too wide for ${width}`).toBeLessThanOrEqual(0);
   }
-  await link.click();
-  await expect(headline(page)).toHaveText('The other program');
 });
 
 test('an unknown address says so', async ({ page }) => {

@@ -7,6 +7,6 @@ const api = process.env.QUANT_API;
 export default defineConfig({
   plugins: [react()],
   server: {
-    proxy: api ? { '/api': api, '/ws': { target: api, ws: true } } : undefined,
+    proxy: api ? { '/api': api, '/etrade': api, '/ws': { target: api, ws: true } } : undefined,
   },
 });

@@ -76,8 +76,6 @@ function Header() {
             </a>
           );
         })}
-        {/* A program of its own (etrade-view), so the browser leaves the dashboard for it. */}
-        <a href="/etrade/">E*TRADE</a>
       </nav>
       <DataStatus />
       <ThemeButton />

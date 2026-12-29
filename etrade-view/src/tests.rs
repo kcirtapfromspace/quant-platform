@@ -19,8 +19,15 @@ async fn ask_directly(request: axum::http::request::Builder) -> Answer {
         host: HOST.into(),
         password: PASSWORD.into(),
     };
-    let app = router(Etrade::new(Keys::made_up()).unwrap(), gate);
-    let request = request.body(Body::from("{}")).unwrap();
+    let rules = Rules {
+        sends_orders: false,
+        largest_buy: 1_000.0,
+        has_practice: true,
+    };
+    let real = Etrade::new(Keys::made_up(), rules, None).unwrap();
+    let practice = Etrade::practice(Keys::made_up(), rules).unwrap();
+    let app = router(Arc::new(real), Some(Arc::new(practice)), gate);
+    let request = request.body(Body::from(r#"{"id":"none"}"#)).unwrap();
     let answer = app.oneshot(request).await.unwrap();
     let (parts, body) = answer.into_parts();
     let body = body.collect().await.unwrap().to_bytes();
@@ -31,18 +38,24 @@ async fn ask_directly(request: axum::http::request::Builder) -> Answer {
 
 #[tokio::test]
 async fn answers_only_under_the_name_of_the_dashboard() {
-    let (status, headers, body) = ask(Request::get("/etrade/").header("host", HOST)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["cache-control"], "no-store");
-    assert!(body.contains("It cannot trade."));
-
-    let (_, headers, _) = ask(Request::get("/etrade").header("host", HOST)).await;
-    assert_eq!(headers["location"], "/etrade/");
+    // The accounts are in the dashboard now. Old bookmarks lead there.
+    for old in ["/etrade", "/etrade/"] {
+        let (_, headers, _) = ask(Request::get(old).header("host", HOST)).await;
+        assert_eq!(headers["location"], "/#etrade");
+        assert_eq!(headers["cache-control"], "no-store");
+    }
 
     let (_, _, body) = ask(Request::get("/etrade/accounts").header("host", HOST)).await;
     let view: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["logged_in"], false);
     assert_eq!(view["accounts"], json!([]));
+    assert_eq!(
+        (&view["sends_orders"], &view["has_practice"]),
+        (&json!(false), &json!(true))
+    );
+    let practice = Request::get("/etrade/practice/accounts").header("host", HOST);
+    let view: serde_json::Value = serde_json::from_str(&ask(practice).await.2).unwrap();
+    assert_eq!(view["sends_orders"], true);
 
     for host in [
         "elsewhere.example",
@@ -58,7 +71,15 @@ async fn answers_only_under_the_name_of_the_dashboard() {
 
 #[tokio::test]
 async fn takes_nothing_that_another_website_could_send() {
-    for path in ["/etrade/login", "/etrade/login/finish", "/etrade/logout"] {
+    for path in [
+        "/etrade/login",
+        "/etrade/login/finish",
+        "/etrade/logout",
+        "/etrade/orders/preview",
+        "/etrade/orders/send",
+        "/etrade/orders/cancel",
+        "/etrade/practice/orders/send",
+    ] {
         for kind in ["text/plain", "application/x-www-form-urlencoded"] {
             let request = Request::post(path).header("host", HOST);
             let (status, _, _) = ask(request.header("content-type", kind)).await;
@@ -74,18 +95,27 @@ async fn takes_nothing_that_another_website_could_send() {
 }
 
 #[tokio::test]
-async fn has_no_page_for_orders() {
-    for path in [
-        "/etrade/orders",
-        "/etrade/orders/preview",
-        "/etrade/orders/place",
-        "/orders",
-    ] {
-        for request in [Request::get(path), Request::post(path)] {
-            let request = request.header("host", HOST).header("content-type", JSON);
-            assert_eq!(ask(request).await.0, StatusCode::NOT_FOUND, "{path}");
-        }
-    }
+async fn sends_no_real_order_while_that_is_switched_off() {
+    let send = |path| {
+        Request::post(path)
+            .header("host", HOST)
+            .header("content-type", JSON)
+    };
+    let (status, _, body) = ask(send("/etrade/orders/send")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("switched off"), "{body}");
+    // In the sandbox it is on, and there is no preview to say yes to.
+    let (status, _, body) = ask(send("/etrade/practice/orders/send")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body.contains("ask for a new one"), "{body}");
+}
+
+#[tokio::test]
+async fn reads_a_history_that_is_not_there_as_empty() {
+    let (status, _, body) =
+        ask(Request::get("/etrade/balances/all?range=week").header("host", HOST)).await;
+    let balances: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, &balances["points"]), (StatusCode::OK, &json!([])));
 }
 
 #[tokio::test]
@@ -101,6 +131,9 @@ async fn answers_nobody_who_comes_around_the_gate() {
         "/etrade/login",
         "/etrade/login/finish",
         "/etrade/logout",
+        "/etrade/orders/send",
+        "/etrade/balances/all",
+        "/etrade/practice/accounts",
         "/etrade/anything",
         "/",
     ];

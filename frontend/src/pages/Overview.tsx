@@ -3,6 +3,7 @@ import { AccountNotice } from '../components/AccountNotice';
 import { Change } from '../components/Change';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { DataTable, type Column } from '../components/DataTable';
+import { Etrade } from '../components/Etrade';
 import { Gain } from '../components/Gain';
 import { ScoreBar } from '../components/ScoreBar';
 import { Section } from '../components/Section';
@@ -44,6 +45,7 @@ export default function Overview() {
     <>
       <title>Overview – Quant</title>
       <MarketDay />
+      <Etrade />
       <div className="columns">
         <section>
           <h2>Strongest signals</h2>

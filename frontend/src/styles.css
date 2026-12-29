@@ -772,6 +772,43 @@
     gap: var(--s3);
   }
 
+  /* The accounts at E*TRADE, a part of the overview. */
+  .etrade {
+    scroll-margin-top: 5.5rem;
+    /* A login needs no more room than its words. */
+    & > button,
+    & > section > button {
+      justify-self: start;
+    }
+    & .code {
+      max-width: 20rem;
+    }
+    & .table {
+      max-height: 26rem;
+    }
+    & td .answers {
+      flex-wrap: nowrap;
+      gap: var(--s2);
+    }
+  }
+  .advice {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+    gap: var(--s4);
+    & > li {
+      display: grid;
+      align-content: start;
+      gap: var(--s2);
+      padding: var(--s4);
+      border: 1px solid var(--line);
+      border-radius: 0.375rem;
+      background: var(--surface);
+    }
+    & h4 .muted {
+      font-weight: 400;
+    }
+  }
+
   /* Like the list of accounts in a wallet: the name and the value, and what sets it apart. */
   .accounts {
     display: grid;

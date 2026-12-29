@@ -26,12 +26,17 @@ interface Props {
   now: Pick<Account, 'value' | 'exposure' | 'at'>;
   /** Whether plain coins count as something without a stop. */
   coins: boolean;
+  /** Where the values come from. The crypto accounts when missing. */
+  query?: typeof balancesQuery;
+  /** When a value is written down. */
+  when?: string;
 }
 
 /** What an account was worth, and under it how much of that was at risk at the same time. */
-export function BalanceChart({ of, name, now, coins }: Props) {
+export function BalanceChart(props: Props) {
+  const { of, name, now, coins, query = balancesQuery, when = 'every five minutes' } = props;
   const [range, setRange] = useState(FIRST_RANGE);
-  const { data: balances } = useSuspenseQuery(balancesQuery(of, range));
+  const { data: balances } = useSuspenseQuery(query(of, range));
   const { label, days } = ranges.find(({ value }) => value === range)!;
   const current =
     now.value !== null && now.at !== null
@@ -62,8 +67,7 @@ export function BalanceChart({ of, name, now, coins }: Props) {
       <div className="chart">
         {choices}
         <p className="muted">
-          There is no line for this time yet. The value is written down every five minutes from now
-          on.
+          There is no line for this time yet. The value is written down {when} from now on.
         </p>
       </div>
     );
@@ -151,7 +155,7 @@ export function BalanceChart({ of, name, now, coins }: Props) {
         reading={(i) => <Reading at={timeOf(i)} point={slots[i]} />}
       />
       <figcaption>
-        <Origin since={balances.since} points={balances.points} />
+        <Origin since={balances.since} points={balances.points} when={when} />
         {moves.length > 0 && (
           <small>
             Arrows mark money that you moved in or out. It counts as neither a gain nor a loss.
@@ -172,11 +176,12 @@ export function BalanceChart({ of, name, now, coins }: Props) {
   );
 }
 
-function Origin({ since, points }: { since: number | null; points: Point[] }) {
+function Origin(props: { since: number | null; points: Point[]; when: string }) {
+  const { since, points, when } = props;
   const guessed = points.some((point) => point.worked_out);
   return (
     <small>
-      {since ? `Written down since ${moment(since)}, every five minutes.` : ''} Shares are of the
+      {since ? `Written down since ${moment(since)}, ${when}.` : ''} Shares are of the
       account at that time.{' '}
       {guessed &&
         'The dashed part before is worked out from the books of the account, for the times without a position.'}
