@@ -2,12 +2,24 @@ use axum::{
     extract::{Path, Query, State},
     Json,
 };
-use chrono::Local;
+use chrono::{DateTime, Days, Local, NaiveDate, NaiveTime, TimeDelta, Timelike, Utc};
+use chrono_tz::America::New_York;
 use quant_data::{LatestBar, OhlcvRecord};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::{error::ApiResult, AppState};
+use crate::{
+    alpaca::{DailyBar, Every, Prices},
+    error::{ApiError, ApiResult},
+    AppState,
+};
+
+/// Alpaca's free plan has prices after 15 minutes.
+const DELAY: TimeDelta = TimeDelta::minutes(16);
+/// A bit more than the two years for which E*TRADE says what happened.
+const DAYS_BACK: u64 = 740;
+const HOURS_BACK: u64 = 8;
+const MOST_SYMBOLS: usize = 100;
 
 #[derive(Deserialize)]
 pub struct HistoryParams {
@@ -29,6 +41,25 @@ pub struct OhlcvBarView {
     pub low: f64,
     pub close: f64,
     pub volume: f64,
+}
+
+#[derive(Deserialize)]
+pub struct PastParams {
+    /// With commas between them.
+    symbols: String,
+    every: Every,
+}
+
+/// What a stock cost at the end of a day or an hour.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Close {
+    /// In milliseconds.
+    pub at: i64,
+    /// For a share of today.
+    pub close: f64,
+    /// How many shares of today one share of that day has become. Only for days.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares: Option<f64>,
 }
 
 fn range_days(range: &str) -> i64 {
@@ -136,6 +167,103 @@ pub async fn get_ohlcv(
     Ok(Json(bars))
 }
 
+/// Past prices of any stocks that trade in the United States, also of those that the store does not
+/// have: two years of days, or a week of hours. A stock that nobody knows is missing in the answer.
+pub async fn get_past(
+    State(state): State<Arc<AppState>>,
+    Query(PastParams { symbols, every }): Query<PastParams>,
+) -> ApiResult<Json<HashMap<String, Vec<Close>>>> {
+    let mut symbols: Vec<String> = symbols
+        .split(',')
+        // One symbol that Alpaca does not understand would cost the answer for all of them.
+        .filter(|s| (1..=10).contains(&s.len()))
+        .filter(|s| s.chars().all(|c| c.is_ascii_uppercase() || c == '.'))
+        .map(str::to_string)
+        .collect();
+    symbols.sort();
+    symbols.dedup();
+    if symbols.len() > MOST_SYMBOLS {
+        return Err(ApiError::Refused("These are too many stocks.".into()));
+    }
+    if symbols.is_empty() {
+        return Ok(Json(HashMap::new()));
+    }
+    let Some(alpaca) = state.controls.alpaca() else {
+        let text = "Past prices come from Alpaca, and it is not connected.";
+        return Err(ApiError::Unavailable(text.into()));
+    };
+    let until = Utc::now() - DELAY;
+    let back = match every {
+        Every::Day => DAYS_BACK,
+        Every::Hour => HOURS_BACK,
+    };
+    let from = until.date_naive() - Days::new(back);
+    let ask = |prices| alpaca.bars(&symbols, every, prices, from, until);
+    let answers = match every {
+        Every::Hour => ask(Prices::ForSharesOfToday)
+            .await
+            .map(|hours| (hours, HashMap::new())),
+        Every::Day => tokio::try_join!(ask(Prices::ForSharesOfToday), ask(Prices::Paid)),
+    };
+    let (of_today, mut paid) = answers.map_err(|error| {
+        tracing::warn!("no past prices: {error:#}");
+        ApiError::Unavailable(format!("{error}."))
+    })?;
+    let closes = of_today.into_iter().map(|(symbol, bars)| {
+        let paid = paid.remove(&symbol).unwrap_or_default();
+        let closes = match every {
+            Every::Day => days(&bars, &paid, until),
+            Every::Hour => hours(&bars, until),
+        };
+        (symbol, closes)
+    });
+    Ok(Json(closes.collect()))
+}
+
+fn days(bars: &[DailyBar], paid: &[DailyBar], until: DateTime<Utc>) -> Vec<Close> {
+    let paid: HashMap<NaiveDate, f64> = paid
+        .iter()
+        .map(|bar| (bar.start.date_naive(), bar.close))
+        .collect();
+    let closing = NaiveTime::from_hms_opt(16, 0, 0).expect("a time");
+    bars.iter()
+        .filter(|bar| bar.close > 0.0)
+        .filter_map(|bar| {
+            let day = bar.start.date_naive();
+            let end = day
+                .and_time(closing)
+                .and_local_timezone(New_York)
+                .single()?;
+            Some(Close {
+                at: end.with_timezone(&Utc).min(until).timestamp_millis(),
+                close: bar.close,
+                shares: paid.get(&day).map(|paid| four_digits(paid / bar.close)),
+            })
+        })
+        .collect()
+}
+
+/// Both prices are rounded, so 10 for 1 comes out as 10.0003.
+fn four_digits(ratio: f64) -> f64 {
+    let scale = 10_f64.powi(3 - ratio.log10().floor() as i32);
+    (ratio * scale).round() / scale
+}
+
+/// Only those of a session.
+fn hours(bars: &[DailyBar], until: DateTime<Utc>) -> Vec<Close> {
+    bars.iter()
+        .filter(|bar| bar.close > 0.0)
+        .filter(|bar| (9..16).contains(&bar.start.with_timezone(&New_York).hour()))
+        .map(|bar| Close {
+            at: (bar.start + TimeDelta::hours(1))
+                .min(until)
+                .timestamp_millis(),
+            close: bar.close,
+            shares: None,
+        })
+        .collect()
+}
+
 pub async fn get_watchlist(State(state): State<Arc<AppState>>) -> ApiResult<Json<Vec<String>>> {
     let db_path = state.db_path.clone();
 
@@ -154,6 +282,14 @@ pub async fn get_watchlist(State(state): State<Arc<AppState>>) -> ApiResult<Json
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_is_a_round_number() {
+        assert_eq!(four_digits(900.43 / 90.04), 10.0);
+        assert_eq!(four_digits(1.0), 1.0);
+        assert_eq!(four_digits(100.0 / 66.67), 1.5);
+        assert_eq!(four_digits(0.05), 0.05);
+    }
 
     #[test]
     fn the_whole_bar_is_adjusted_like_its_close() {

@@ -1,7 +1,16 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import type { Etrade } from '../src/lib/etrade';
-import { BALANCES, EVENTS, INSIDE, LOGGED_OUT, NOW, PREVIEW } from './etradeData';
+import {
+  BALANCES,
+  DAY_AFTER,
+  EVENTS,
+  INSIDE,
+  LOGGED_OUT,
+  LONG,
+  NOW,
+  PREVIEW,
+} from './etradeData';
 
 interface Asked {
   path: string;
@@ -35,7 +44,7 @@ async function open(page: Page, view: Etrade, answers: Record<string, (route: Ro
     if (path.startsWith('/events/')) return route.fulfill({ json: EVENTS });
     if (path === '/practice/accounts') return route.fulfill({ json: { ...LOGGED_OUT, sends_orders: true } });
     if (path === '/login/finish') now = INSIDE;
-    if (path === '/logout') now = LOGGED_OUT;
+    if (path === '/logout') now = { ...INSIDE, logged_in: false };
     return route.fulfill({ json: now });
   });
   await page.goto('/');
@@ -62,6 +71,36 @@ test('logs in with a code, and out again', async ({ page, context }) => {
   ]);
   await part(page).getByRole('button', { name: 'Log out of E*TRADE' }).click();
   await expect(part(page).getByRole('button', { name: 'Log in at E*TRADE' })).toBeVisible();
+  // They stay, like those of every other account here.
+  await expect(part(page).getByText('$17,400.00')).toBeVisible();
+});
+
+test('keeps the accounts, their graph and their risk without a login', async ({ page }) => {
+  const sent = await open(page, DAY_AFTER, {
+    '/balances/all': (route) => route.fulfill({ json: LONG }),
+  });
+  await expect(part(page).getByText('You are logged out. This is what you held on')).toBeVisible();
+  await expect(part(page).getByText('at the prices of')).toBeVisible();
+  await expect(part(page).getByText('$17,400.00')).toBeVisible();
+  await expect(part(page).getByText('since the previous close')).toBeVisible();
+  await expect(part(page).getByText('12.3%, since')).toBeVisible();
+  await expect(part(page).getByText('28.4%')).toBeVisible();
+  await expect(part(page).getByRole('img', { name: /^The value of all accounts/ })).toBeVisible();
+  // Worked out, written down, and worked out again.
+  await expect(part(page).locator('path.chosen')).toHaveCount(3);
+  await expect(part(page).locator('path.chosen.worked')).toHaveCount(2);
+  await expect(part(page).getByText('The dashed parts are worked out')).toBeVisible();
+  const held = part(page).getByRole('region', { name: 'Positions at E*TRADE' });
+  await expect(held.getByRole('row')).toHaveCount(5);
+  await expect(part(page).getByRole('button', { name: 'Cancel sell 20 VTI' })).toBeHidden();
+  await expect(part(page).getByRole('button', { name: 'Log out of E*TRADE' })).toBeHidden();
+
+  // An order needs a login, and the button leads there.
+  await part(page).getByRole('button', { name: 'Sell INTC', exact: true }).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(part(page).getByRole('status')).toContainText('Log in at E*TRADE first');
+  await expect(part(page).getByRole('button', { name: 'Log in at E*TRADE' })).toBeFocused();
+  expect(sent).toEqual([]);
 });
 
 test('says why a login did not work', async ({ page }) => {
@@ -196,6 +235,19 @@ test('practice has a login of its own', async ({ page }) => {
   await expect(part(page).getByRole('alert')).toContainText('Not today');
   expect(sent.map(({ path }) => path)).toEqual(['/practice/login']);
 });
+
+for (const width of [1280, 360]) {
+  test(`is accessible and fits without a login, ${width}`, async ({ page }, info) => {
+    await page.setViewportSize({ width, height: 900 });
+    await open(page, DAY_AFTER, { '/balances/all': (route) => route.fulfill({ json: LONG }) });
+    await expect(part(page).getByRole('img', { name: /^The value of/ })).toBeVisible();
+    const { violations } = await new AxeBuilder({ page }).analyze();
+    expect(violations.map(({ id, nodes }) => [id, nodes.map((n) => n.html)])).toEqual([]);
+    const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    expect(wide).toBeLessThanOrEqual(0);
+    await page.screenshot({ path: info.outputPath('logged-out.png'), fullPage: true });
+  });
+}
 
 for (const colorScheme of ['light', 'dark'] as const) {
   for (const width of [1280, 360]) {

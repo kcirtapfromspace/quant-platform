@@ -6,6 +6,7 @@
 
 mod etrade;
 mod history;
+mod prices;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -28,6 +29,7 @@ use etrade::{
     Etrade, Keys, Refused, Rules, View,
 };
 use history::{Balances, Event, History, Range};
+use prices::Prices;
 
 const PORT: u16 = 8099;
 /// Where the cluster puts the key: the files `key` and `secret`.
@@ -84,8 +86,13 @@ async fn main() -> anyhow::Result<()> {
     // The accounts matter more than their history, so they go on without it.
     let history = History::open(Path::new(HISTORY_FILE))
         .inspect_err(|error| tracing::error!("there is no history: {error:#}"));
+    // The gate answers there. Without it the accounts keep the prices of the last login.
+    let prices = match std::env::var("PRICES") {
+        Ok(address) => Some(Prices::new(&address)?),
+        Err(_) => None,
+    };
     let keys = Keys::from_folder(Path::new(KEY_FOLDER))?;
-    let etrade = Arc::new(Etrade::new(keys, rules, history.ok())?);
+    let etrade = Arc::new(Etrade::new(keys, rules, history.ok(), prices)?);
     let practice = practice
         .map(|keys| Etrade::practice(keys, rules))
         .transpose()?;
@@ -274,22 +281,20 @@ async fn balances(
     Part(account): Part<String>,
     Query(Span { range }): Query<Span>,
 ) -> Result<Json<Balances>, Refused> {
-    let now = chrono::Utc::now().timestamp_millis();
-    from_history(&etrade, |history| history.balances(&account, range, now))
+    readable(etrade.balances(&account, range))
 }
 
 async fn events(
     State(etrade): Shared,
     Part(account): Part<String>,
 ) -> Result<Json<Vec<Event>>, Refused> {
-    from_history(&etrade, |history| history.events(&account, EVENTS_SHOWN))
+    readable(match etrade.history() {
+        Some(history) => history.events(&account, EVENTS_SHOWN),
+        None => Ok(vec![]),
+    })
 }
 
-fn from_history<T: Default>(
-    etrade: &Etrade,
-    read: impl FnOnce(&History) -> anyhow::Result<T>,
-) -> Result<Json<T>, Refused> {
-    let found = etrade.history().map_or_else(|| Ok(T::default()), read);
+fn readable<T>(found: anyhow::Result<T>) -> Result<Json<T>, Refused> {
     found.map(Json).map_err(|error| {
         tracing::warn!("cannot read the history: {error:#}");
         Refused("The history cannot be read".into())

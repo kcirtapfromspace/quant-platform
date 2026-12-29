@@ -1,5 +1,5 @@
 import type { Balances } from '../src/lib/balances';
-import type { Etrade, EtradeEvent, Holding, Preview } from '../src/lib/etrade';
+import type { Etrade, EtradeEvent, Holding, Preview, Risk } from '../src/lib/etrade';
 
 export const NOW = Date.UTC(2026, 11, 29, 17, 30);
 const DAY = 86_400_000;
@@ -10,9 +10,21 @@ export const LOGGED_OUT: Etrade = {
   largest_buy: 1_000,
   has_practice: true,
   updated_at: null,
+  priced_at: null,
   problem: null,
   accounts: [],
   advice: [],
+  risk: {},
+};
+
+const RISK: Risk = {
+  since: NOW - 700 * DAY,
+  highest: 21_000,
+  highest_at: NOW - 200 * DAY,
+  fall: 0.123,
+  best_at: NOW - 200 * DAY,
+  largest_fall: 0.284,
+  volatility: 0.31,
 };
 
 const holding = (id: number, symbol: string, more: Partial<Holding>): Holding => ({
@@ -109,6 +121,15 @@ export const INSIDE: Etrade = {
       sell: 100,
     },
   ],
+  risk: { all: RISK, aaaaaaaaaaaa: RISK, bbbbbbbbbbbb: { ...RISK, fall: 0, volatility: null } },
+};
+
+/** The day after: E*TRADE has ended the login, and the accounts are still there. */
+export const DAY_AFTER: Etrade = {
+  ...INSIDE,
+  logged_in: false,
+  updated_at: NOW - DAY,
+  priced_at: NOW - 16 * 60_000,
 };
 
 export const PREVIEW: Preview = {
@@ -134,6 +155,25 @@ export const BALANCES: Balances = {
   highest: { at: NOW - DAY, value: 17_900 },
   lowest: { at: NOW - 4 * DAY, value: 16_600 },
   moves: [{ at: NOW - 3 * DAY, amount: 500 }],
+};
+
+/** Two years of days that are worked out, a week with a login, and a day without one. */
+export const LONG: Balances = {
+  since: NOW - 8 * DAY,
+  step: 2 * DAY,
+  points: Array.from({ length: 351 }, (_, i) => {
+    const at = NOW - 700 * DAY + i * 2 * DAY;
+    return {
+      at,
+      value: 19_000 + 2_000 * Math.sin(i / 40) - i * 5,
+      exposure: { long: 14_000, short: 0, at_stops: at > NOW - 9 * DAY ? 800 : 0, without_stop: 9_000 },
+      worked_out: at < NOW - 8 * DAY || at > NOW - 2 * DAY,
+      gap: false,
+    };
+  }),
+  highest: { at: NOW - 570 * DAY, value: 20_680 },
+  lowest: { at: NOW - 220 * DAY, value: 15_800 },
+  moves: [{ at: NOW - 300 * DAY, amount: -2_500 }],
 };
 
 export const EVENTS: EtradeEvent[] = [

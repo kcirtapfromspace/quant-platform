@@ -22,6 +22,8 @@ use crate::error::ApiError;
 const TRADING: &str = "https://paper-api.alpaca.markets/v2";
 const DATA: &str = "https://data.alpaca.markets/v2";
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Of prices for one question. Alpaca decides how much is on a page.
+const MOST_PAGES: usize = 100;
 
 #[derive(Clone)]
 pub struct Alpaca {
@@ -130,6 +132,47 @@ impl Alpaca {
             .collect())
     }
 
+    /// Prices of the past, from all exchanges. The free plan has them after 15 minutes, so `until`
+    /// has to be longer ago than that. A stock without prices is missing in the answer.
+    pub async fn bars(
+        &self,
+        symbols: &[String],
+        every: Every,
+        prices: Prices,
+        from: NaiveDate,
+        until: DateTime<Utc>,
+    ) -> anyhow::Result<HashMap<String, Vec<DailyBar>>> {
+        let mut query = vec![
+            ("feed", "sip".to_string()),
+            ("symbols", symbols.join(",")),
+            ("timeframe", every.name().to_string()),
+            ("adjustment", prices.name().to_string()),
+            ("start", from.to_string()),
+            (
+                "end",
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            ),
+            ("limit", "10000".to_string()),
+        ];
+        let first = query.len();
+        let mut all: HashMap<String, Vec<DailyBar>> = HashMap::new();
+        for _ in 0..MOST_PAGES {
+            let address = format!("{}/stocks/bars", self.data);
+            let page: BarPage = self
+                .get(reqwest::Url::parse_with_params(&address, &query)?.into())
+                .await?;
+            for (symbol, bars) in page.bars.unwrap_or_default() {
+                all.entry(symbol).or_default().extend(bars);
+            }
+            let Some(next) = page.next_page_token else {
+                return Ok(all);
+            };
+            query.truncate(first);
+            query.push(("page_token", next));
+        }
+        anyhow::bail!("Alpaca has too many prices for one question")
+    }
+
     /// Orders that can still be filled, of one stock or of all.
     pub async fn open_orders(&self, symbol: Option<&str>) -> anyhow::Result<Vec<Order>> {
         let one = symbol.map(|symbol| format!("&symbols={symbol}"));
@@ -198,6 +241,45 @@ impl Alpaca {
         let url = format!("{}/positions/{symbol}", self.trading);
         self.change(self.http.delete(url)).await.map(drop)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    Day,
+    Hour,
+}
+
+impl Every {
+    fn name(self) -> &'static str {
+        match self {
+            Every::Day => "1Day",
+            Every::Hour => "1Hour",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Prices {
+    /// As they were paid.
+    Paid,
+    /// For the shares of today: a split since then is taken into account.
+    ForSharesOfToday,
+}
+
+impl Prices {
+    fn name(self) -> &'static str {
+        match self {
+            Prices::Paid => "raw",
+            Prices::ForSharesOfToday => "split",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BarPage {
+    bars: Option<HashMap<String, Vec<DailyBar>>>,
+    next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -324,10 +406,11 @@ pub struct Quote {
     pub ask: f64,
 }
 
-/// A regular session, without the trades before it opens and after it closes.
+/// A regular session, without the trades before it opens and after it closes. [`Alpaca::bars`] has
+/// hours in the same form, also those outside of a session.
 #[derive(Debug, Deserialize)]
 pub struct DailyBar {
-    /// Midnight in New York, which is the same day in UTC.
+    /// For a day midnight in New York, which is the same day in UTC.
     #[serde(rename = "t")]
     pub start: DateTime<Utc>,
     #[serde(rename = "o")]

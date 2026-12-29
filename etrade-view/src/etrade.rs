@@ -10,10 +10,12 @@
 
 pub mod advice;
 pub mod orders;
+pub mod past;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -33,7 +35,10 @@ use sha1::{Digest, Sha1};
 use tokio::sync::Mutex;
 use tracing::warn;
 
-use crate::history::{Event, History};
+use crate::{
+    history::{Balances, Event, History, Point, Range, Risk, ALL},
+    prices::{day_of, Prices},
+};
 use advice::Advice;
 use orders::{OpenOrder, Prepared};
 
@@ -51,6 +56,7 @@ const BETWEEN_LINES: Duration = Duration::from_secs(240);
 /// E*TRADE knows what happened in the last two years. In days.
 const OLDEST_EVENT: u64 = 729;
 const MOST_EVENT_PAGES: usize = 100;
+const EVENTS_A_PAGE: usize = 50;
 const PATIENCE: Duration = Duration::from_secs(20);
 const POSITIONS_A_PAGE: &str = "50";
 const MOST_PAGES: u32 = 20;
@@ -65,17 +71,21 @@ pub struct View {
     pub largest_buy: f64,
     /// E*TRADE's sandbox can be used as well.
     pub has_practice: bool,
-    /// When the accounts were like this, in milliseconds.
+    /// When E*TRADE showed the accounts like this, in milliseconds.
     pub updated_at: Option<i64>,
+    /// Without a login: when the prices were like this, if they are newer than that.
+    pub priced_at: Option<i64>,
     /// Why there is nothing newer, if so.
     pub problem: Option<String>,
     pub accounts: Vec<Account>,
     /// What deserves a look, the most urgent first.
     pub advice: Vec<Advice>,
+    /// By the names of the accounts, and [`ALL`] for all of them together.
+    pub risk: BTreeMap<String, Risk>,
 }
 
 /// What E*TRADE does not say is `None`, never 0.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     /// Stands for E*TRADE's key of the account, which stays here.
     pub id: String,
@@ -94,7 +104,7 @@ pub struct Account {
     pub problem: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Stock,
@@ -105,7 +115,7 @@ pub enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Position {
     pub id: i64,
     /// What to call it. For an option its description.
@@ -129,14 +139,14 @@ pub struct Position {
 }
 
 /// What an option is about.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Terms {
     pub call: bool,
     pub strike: f64,
     pub expires: NaiveDate,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lot {
     pub bought: NaiveDate,
     pub quantity: f64,
@@ -285,7 +295,7 @@ impl Page<'_> {
             } => {
                 let day = |day: &NaiveDate| day.format("%m%d%Y").to_string();
                 let mut query = vec![
-                    ("count", "50".into()),
+                    ("count", EVENTS_A_PAGE.to_string()),
                     ("startDate", day(from)),
                     ("endDate", day(to)),
                 ];
@@ -356,8 +366,14 @@ pub struct Etrade {
     rules: Rules,
     /// None in the sandbox, whose accounts are made up.
     history: Option<History>,
+    /// For the times without a login.
+    prices: Option<Prices>,
+    /// The accounts as E*TRADE showed them last, and when. They stay after the login.
+    seen: std::sync::Mutex<Option<Arc<Seen>>>,
     session: Mutex<Session>,
 }
+
+type Seen = (i64, Vec<Account>);
 
 /// What a person may do here.
 #[derive(Clone, Copy, Debug)]
@@ -369,8 +385,13 @@ pub struct Rules {
 
 impl Etrade {
     /// Asks E*TRADE nothing before somebody logs in.
-    pub fn new(keys: Keys, rules: Rules, history: Option<History>) -> Result<Self> {
-        Self::at(ETRADE, keys, rules, history)
+    pub fn new(
+        keys: Keys,
+        rules: Rules,
+        history: Option<History>,
+        prices: Option<Prices>,
+    ) -> Result<Self> {
+        Self::at(ETRADE, keys, rules, history, prices)
     }
 
     /// E*TRADE's sandbox, with a key of its own. There is no real money behind it.
@@ -384,10 +405,22 @@ impl Etrade {
                 ..rules
             },
             None,
+            None,
         )
     }
 
-    fn at(address: &str, keys: Keys, rules: Rules, history: Option<History>) -> Result<Self> {
+    fn at(
+        address: &str,
+        keys: Keys,
+        rules: Rules,
+        history: Option<History>,
+        prices: Option<Prices>,
+    ) -> Result<Self> {
+        let seen = history.as_ref().map(History::kept).transpose();
+        let seen = seen.unwrap_or_else(|error| {
+            warn!("cannot read the last accounts: {error:#}");
+            None
+        });
         let http = reqwest::Client::builder()
             // Not through the gateway for coins: a login must not come from another country.
             .no_proxy()
@@ -402,6 +435,8 @@ impl Etrade {
             keys,
             rules,
             history,
+            prices,
+            seen: std::sync::Mutex::new(seen.flatten().map(Arc::new)),
             session: Mutex::default(),
         })
     }
@@ -477,22 +512,122 @@ impl Etrade {
     }
 
     fn shown(&self, session: &Session) -> View {
-        View {
+        let mut view = View {
             sends_orders: self.rules.sends_orders,
             largest_buy: self.rules.largest_buy,
             has_practice: self.rules.has_practice,
             ..session.view.clone()
+        };
+        let now = Utc::now().timestamp_millis();
+        if let Some(seen) = self.seen().filter(|_| !view.logged_in) {
+            let (at, mut accounts) = (*seen).clone();
+            if let Some(prices) = &self.prices {
+                let known = prices.known();
+                let newest = accounts
+                    .iter_mut()
+                    .filter_map(|account| account.at_prices_of(&known, at, now));
+                view.priced_at = newest.max();
+            }
+            view.advice = advice::advice(&accounts, day_of(now));
+            view.accounts = accounts;
+            view.updated_at = Some(at);
         }
+        view.risk = self.risk(&view).unwrap_or_else(|error| {
+            warn!("cannot work out the risk: {error:#}");
+            BTreeMap::new()
+        });
+        view
+    }
+
+    fn seen(&self) -> Option<Arc<Seen>> {
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.clone()
+    }
+
+    fn risk(&self, view: &View) -> Result<BTreeMap<String, Risk>> {
+        let Some(history) = &self.history else {
+            return Ok(BTreeMap::new());
+        };
+        let at = view.priced_at.or(view.updated_at);
+        let values = view.accounts.iter().map(|a| (a.id.as_str(), a.value));
+        let sum: Option<f64> = view.accounts.iter().map(|a| a.value).sum();
+        let mut risk = BTreeMap::new();
+        for (account, value) in values.chain([(ALL, sum)]) {
+            let found = history.risk(account, &self.worked_out(account)?, at.zip(value))?;
+            risk.extend(found.map(|found| (account.to_owned(), found)));
+        }
+        Ok(risk)
+    }
+
+    /// What an account was worth, also without a login and before the first one.
+    pub fn balances(&self, account: &str, range: Range) -> Result<Balances> {
+        let Some(history) = &self.history else {
+            return Ok(Balances::default());
+        };
+        let now = Utc::now().timestamp_millis();
+        history.balances(account, range, now, &self.worked_out(account)?)
+    }
+
+    /// One account, or [`ALL`].
+    fn worked_out(&self, account: &str) -> Result<BTreeMap<i64, Point>> {
+        let (Some(history), Some(prices), Some(seen)) = (&self.history, &self.prices, self.seen())
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let (at, accounts) = &*seen;
+        let known = prices.known();
+        let mut all = Vec::new();
+        for one in accounts
+            .iter()
+            .filter(|a| account == ALL || a.id == account)
+        {
+            let book = past::Book {
+                account: one,
+                at: *at,
+                events: &history.events(&one.id, u32::MAX)?,
+                // Before E*TRADE was asked, only the time after the look is certain.
+                since: history.since(&one.id)?.unwrap_or(NaiveDate::MAX),
+            };
+            all.push(past::worked_out(&book, &known));
+        }
+        Ok(past::together(&all))
     }
 
     /// Looks again when it is time for another line of the history. This also keeps a login awake.
     pub async fn write_down(&self) {
-        let mut session = self.session.lock().await;
-        let due = |at: Instant| at.elapsed() >= BETWEEN_LINES;
-        if session.token.is_some() && session.looked.is_none_or(due) {
-            self.look(&mut session).await;
+        {
+            let mut session = self.session.lock().await;
+            let due = |at: Instant| at.elapsed() >= BETWEEN_LINES;
+            if session.token.is_some() && session.looked.is_none_or(due) {
+                self.look(&mut session).await;
+            }
+            self.ask_what_happened(&mut session).await;
         }
-        self.ask_what_happened(&mut session).await;
+        // Nobody who looks at the page has to wait for this.
+        if let Some(prices) = &self.prices {
+            match self.shares() {
+                Ok(symbols) => {
+                    let now = Utc::now().timestamp_millis();
+                    prices.refresh(symbols, now).await;
+                }
+                Err(error) => warn!("cannot read what happened: {error:#}"),
+            }
+        }
+    }
+
+    /// Every stock and fund that is or was in the accounts.
+    fn shares(&self) -> Result<BTreeSet<String>> {
+        let (Some(history), Some(seen)) = (&self.history, self.seen()) else {
+            return Ok(BTreeSet::new());
+        };
+        let positions = seen.1.iter().flat_map(|account| &account.positions);
+        let held = positions.filter(|p| p.is_share()).map(|p| p.symbol.clone());
+        let events = history.events(ALL, u32::MAX)?;
+        let traded = events
+            .into_iter()
+            .filter(|e| past::moved(e).is_some_and(|shares| shares != 0.0))
+            .filter_map(|e| e.symbol);
+        Ok(held.chain(traded).collect())
     }
 
     pub fn history(&self) -> Option<&History> {
@@ -519,7 +654,12 @@ impl Etrade {
             };
             match self.events(key, from, today, token).await {
                 Ok(events) => {
-                    if let Err(error) = history.note_events(&account.id, today, &events) {
+                    // Without a name or an amount. An empty list can be an error of E*TRADE.
+                    println!(
+                        "E*TRADE's list for an account has {} entries since {from}",
+                        events.len()
+                    );
+                    if let Err(error) = history.note_events(&account.id, from, today, &events) {
                         warn!("cannot write down what happened: {error:#}");
                     }
                 }
@@ -529,6 +669,8 @@ impl Etrade {
         }
     }
 
+    /// Everything between two days. E*TRADE sends the newest first, at most 50 at once, and does not
+    /// always say how to get the next ones. Then the question is what happened before the last one.
     async fn events(
         &self,
         account: &str,
@@ -536,8 +678,9 @@ impl Etrade {
         to: NaiveDate,
         token: &Token,
     ) -> Result<Vec<Event>, Trouble> {
-        let mut events = Vec::new();
-        let mut marker = None;
+        let mut events: Vec<Event> = Vec::new();
+        let mut known = HashSet::new();
+        let (mut to, mut marker) = (to, None);
         for _ in 0..MOST_EVENT_PAGES {
             let page = Page::Events {
                 account,
@@ -546,25 +689,32 @@ impl Etrade {
                 marker: marker.as_deref(),
             };
             let Some(list) = self.read::<EventList>(page, token).await? else {
-                break;
+                return Ok(events);
             };
             let list = list.response;
-            events.extend(
-                Vec::from(list.events)
-                    .into_iter()
-                    .filter_map(RawEvent::event),
-            );
+            let found = Vec::from(list.events);
+            let full = found.len() >= EVENTS_A_PAGE;
+            let found = found.into_iter().filter_map(RawEvent::event);
+            let new: Vec<Event> = found.filter(|e| known.insert(e.id.clone())).collect();
+            let nothing_new = new.is_empty();
+            events.extend(new);
             marker = list
                 .marker
-                .filter(|m| !m.is_empty() && list.more != Some(false));
-            if marker.is_none() {
+                .filter(|m| !m.is_empty() && list.more != Some(false) && !nothing_new);
+            if marker.is_some() {
+                continue;
+            }
+            if !full {
                 return Ok(events);
             }
+            let oldest = events.iter().map(|e| day_of(e.at)).min();
+            match oldest.filter(|day| *day < to || !nothing_new) {
+                Some(day) => to = day,
+                // More on one day than fit on a page.
+                None => break,
+            }
         }
-        if marker.is_some() {
-            return Err(other("This account has too many entries"));
-        }
-        Ok(events)
+        Err(other("This account has too many entries"))
     }
 
     async fn look_if_old(&self, session: &mut Session) {
@@ -599,17 +749,29 @@ impl Etrade {
                 session.view.updated_at = Some(Utc::now().timestamp_millis());
                 session.view.problem = None;
                 if let Some(history) = &self.history {
-                    let now = Utc::now().timestamp_millis();
-                    if let Err(error) = history.note(now, &session.view.accounts) {
-                        warn!("the history has a gap: {error:#}");
-                    }
+                    self.remember(history, &session.view.accounts);
                 }
             }
-            Err(Trouble::NotAllowed) => {
-                *session = Session::ended(Some("The login has ended. Log in again".into()));
-            }
+            // This is so every midnight. The page says it without a warning.
+            Err(Trouble::NotAllowed) => *session = Session::ended(None),
             Err(Trouble::Refused(text) | Trouble::Other(text)) => session.view.problem = Some(text),
         }
+    }
+
+    fn remember(&self, history: &History, accounts: &[Account]) {
+        let now = Utc::now().timestamp_millis();
+        if let Err(error) = history.note(now, accounts) {
+            warn!("the history has a gap: {error:#}");
+        }
+        // With a hole in it, the last complete one is worth more.
+        if accounts.iter().any(|a| a.problem.is_some()) {
+            return;
+        }
+        if let Err(error) = history.keep(now, accounts) {
+            warn!("these accounts are gone after a restart: {error:#}");
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        *seen = Some(Arc::new((now, accounts.to_vec())));
     }
 
     async fn accounts(&self, token: &Token) -> Result<Found, Trouble> {
@@ -1046,8 +1208,11 @@ impl RawEvent {
     fn event(self) -> Option<Event> {
         let details = self.brokerage;
         let symbol = details.as_ref().and_then(|d| d.product.as_ref());
-        let symbol = symbol.and_then(|p| p["symbol"].as_str()).map(str::trim);
+        let text = |name: &str| symbol.and_then(|p| p[name].as_str()).map(str::trim);
+        let is_share = text("securityType").is_none_or(|t| t.is_empty() || t == "EQ");
+        let symbol = text("symbol");
         Some(Event {
+            is_share,
             id: match self.transaction_id {
                 Value::String(id) => id,
                 Value::Number(id) => id.to_string(),

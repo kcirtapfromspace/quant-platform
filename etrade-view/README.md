@@ -1,7 +1,8 @@
 # E*TRADE on the quant dashboard
 
-The owner's accounts at E*TRADE, for the overview of the dashboard: a login, what is in the accounts,
-what they were worth, what needs a decision, and orders. The dashboard shows it
+The owner's accounts at E*TRADE, for the overview of the dashboard: what is in them, what they are and
+were worth, their risk, what needs a decision, and orders. The accounts stay there without a login at
+E*TRADE, at the prices of today. Only orders and new data need one. The dashboard shows it
 (`../frontend/src/components/Etrade.tsx`), and this small program answers at `/etrade/` on the same
 address, behind the same login. It is a program of its own because it has the key: the trading
 programs in `../quant-rs` do not build, use or contain it.
@@ -23,15 +24,27 @@ cash, and cancel a waiting order. It does not sell short, open options or borrow
 | `/key` | The files `key` and `secret` of E*TRADE's production key |
 | `/practice` | The same of the sandbox key. Without it there is no practice |
 | `/history` | A folder that stays, for `etrade.db` |
+| `PRICES` | Where to ask what stocks cost: `/api/v1/market/past` of `quant-api`, or something that passes the question on. Without it the accounts keep the prices of the last login, and the graph has only what was written down |
 
 Practice is at `/etrade/practice/`, with a login of its own. It knows only E*TRADE's sandbox, which
 answers with made-up accounts and made-up orders, whatever it is asked.
 
 ## History
 
-While somebody is logged in, it writes down the value of each account about every five minutes.
-E*TRADE does not say what an account was worth before that. It does say what happened in the last two
-years, so money that was moved in or out counts as neither a gain nor a loss.
+While somebody is logged in, it writes down the value of each account about every five minutes, and
+keeps the accounts as E*TRADE shows them. The rest is worked out (`src/etrade/past.rs`):
+
+- **After the login** the accounts stay as they were, at the prices of each hour.
+- **Before the first login** it goes back from what is in an account now and undoes what happened, one
+  entry of E*TRADE's list after the other. The list has two years. The prices of those days are for
+  the shares of today, so a split changes nothing.
+
+The line ends where something is not certain: an entry that it does not understand, an option or a
+bond, shares without a purchase, or a day without a price. It never guesses. The next login brings the
+entries of the time in between, and the line for that time is worked out again with them.
+
+Money that was moved in or out counts as neither a gain nor a loss, also not for the risk: how far an
+account is below its best day, its largest fall, and how much it swings.
 
 ## Advice
 

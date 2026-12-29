@@ -24,7 +24,7 @@ async fn ask_directly(request: axum::http::request::Builder) -> Answer {
         largest_buy: 1_000.0,
         has_practice: true,
     };
-    let real = Etrade::new(Keys::made_up(), rules, None).unwrap();
+    let real = Etrade::new(Keys::made_up(), rules, None, None).unwrap();
     let practice = Etrade::practice(Keys::made_up(), rules).unwrap();
     let app = router(Arc::new(real), Some(Arc::new(practice)), gate);
     let request = request.body(Body::from(r#"{"id":"none"}"#)).unwrap();

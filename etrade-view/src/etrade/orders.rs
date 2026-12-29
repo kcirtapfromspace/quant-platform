@@ -89,7 +89,7 @@ pub struct Terms {
 }
 
 /// An order that waits at E*TRADE.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OpenOrder {
     pub id: i64,
     /// E*TRADE's word, such as `OPEN`.

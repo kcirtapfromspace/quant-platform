@@ -30,11 +30,17 @@ interface Props {
   query?: typeof balancesQuery;
   /** When a value is written down. */
   when?: string;
+  /** Where the dashed values come from. */
+  dashed?: string;
 }
+
+const FROM_THE_BOOKS =
+  'The dashed part before is worked out from the books of the account, for the times without a position.';
 
 /** What an account was worth, and under it how much of that was at risk at the same time. */
 export function BalanceChart(props: Props) {
   const { of, name, now, coins, query = balancesQuery, when = 'every five minutes' } = props;
+  const { dashed = FROM_THE_BOOKS } = props;
   const [range, setRange] = useState(FIRST_RANGE);
   const { data: balances } = useSuspenseQuery(query(of, range));
   const { label, days } = ranges.find(({ value }) => value === range)!;
@@ -155,7 +161,7 @@ export function BalanceChart(props: Props) {
         reading={(i) => <Reading at={timeOf(i)} point={slots[i]} />}
       />
       <figcaption>
-        <Origin since={balances.since} points={balances.points} when={when} />
+        <Origin since={balances.since} points={balances.points} when={when} dashed={dashed} />
         {moves.length > 0 && (
           <small>
             Arrows mark money that you moved in or out. It counts as neither a gain nor a loss.
@@ -176,15 +182,14 @@ export function BalanceChart(props: Props) {
   );
 }
 
-function Origin(props: { since: number | null; points: Point[]; when: string }) {
-  const { since, points, when } = props;
+function Origin(props: { since: number | null; points: Point[]; when: string; dashed: string }) {
+  const { since, points, when, dashed } = props;
   const guessed = points.some((point) => point.worked_out);
   return (
     <small>
       {since ? `Written down since ${moment(since)}, ${when}.` : ''} Shares are of the
       account at that time.{' '}
-      {guessed &&
-        'The dashed part before is worked out from the books of the account, for the times without a position.'}
+      {guessed && dashed}
     </small>
   );
 }
@@ -237,15 +242,23 @@ function Lines({ slots, scale }: { slots: (Point | undefined)[]; scale: Scale })
     if (run.length === 1) {
       return <circle key={first.at} cx={x(first.at)} cy={y(first.point.value)} r={2.5} />;
     }
-    // What is worked out comes before what was written down.
-    const written = run.findIndex(({ point }) => !point.worked_out);
-    const split = written < 0 ? run.length - 1 : written;
-    const path = (part: typeof run) => part.length > 1 && `M${part.map(place).join('L')}`;
-    const [before, after] = [path(run.slice(0, split + 1)), path(run.slice(split))];
+    // A line to or from a value that is worked out is not certain either.
+    const parts: { worked: boolean; line: typeof run }[] = [];
+    run.slice(1).forEach((next, i) => {
+      const last = run[i]!;
+      const worked = last.point.worked_out || next.point.worked_out;
+      if (parts.at(-1)?.worked !== worked) parts.push({ worked, line: [last] });
+      parts.at(-1)!.line.push(next);
+    });
     return (
       <g key={first.at}>
-        {before && <path className="chosen worked" d={before} />}
-        {after && <path className="chosen" d={after} />}
+        {parts.map(({ worked, line }) => (
+          <path
+            key={line[0]!.at}
+            className={worked ? 'chosen worked' : 'chosen'}
+            d={`M${line.map(place).join('L')}`}
+          />
+        ))}
       </g>
     );
   });

@@ -790,6 +790,17 @@
       flex-wrap: nowrap;
       gap: var(--s2);
     }
+    & .logged-out {
+      display: grid;
+      justify-items: start;
+      gap: var(--s3);
+      padding: var(--s4);
+      border: 1px solid var(--line);
+      border-radius: 0.375rem;
+      & p {
+        max-width: 65ch;
+      }
+    }
   }
   .advice {
     display: grid;

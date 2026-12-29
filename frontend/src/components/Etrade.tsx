@@ -18,11 +18,13 @@ import {
   type EtradeEvent,
   type Holding,
   type Place,
+  type Risk,
   type WaitingOrder,
 } from '../lib/etrade';
 import type { Exposure } from '../lib/crypto';
-import { count, day, dayOf, moment, money, price, sentence } from '../lib/format';
+import { count, day, dayOf, moment, money, price, sentence, share } from '../lib/format';
 import { BalanceChart } from './BalanceChart';
+import { Change } from './Change';
 import { Choice } from './Choice';
 import { ConfirmButton } from './ConfirmButton';
 import { DataTable, type Column } from './DataTable';
@@ -31,7 +33,10 @@ import { Gain } from './Gain';
 import { Section } from './Section';
 import { WarningIcon } from './WarningIcon';
 
-/** The owner's accounts at E*TRADE: the login, what is in them, and what to do about it. */
+/**
+ * The owner's accounts at E*TRADE: what they are worth, their risk, and what to do about it. They
+ * stay here without a login, at the prices of today. Only orders need one.
+ */
 export function Etrade() {
   const [place, setPlace] = useState<Place>('real');
   return (
@@ -77,13 +82,22 @@ function Inside({ place, onPlace }: { place: Place; onPlace: (place: Place) => v
             ` These numbers are from ${moment(etrade.updated_at)}.`}
         </p>
       )}
-      {etrade.logged_in ? <Accounts etrade={etrade} place={place} /> : <Login place={place} />}
+      {etrade.logged_in || etrade.accounts.length > 0 ? (
+        <Accounts etrade={etrade} place={place} />
+      ) : (
+        <Login place={place}>
+          <p>
+            Log in once, and your accounts stay here. E*TRADE opens in a new tab and shows a code.
+            Your password stays there.
+          </p>
+        </Login>
+      )}
     </>
   );
 }
 
 /** E*TRADE shows a code after its own login, and wants to see it again here. */
-function Login({ place }: { place: Place }) {
+function Login({ place, children }: { place: Place; children: ReactNode }) {
   const client = useQueryClient();
   const [code, setCode] = useState('');
   const begin = useMutation({
@@ -100,16 +114,18 @@ function Login({ place }: { place: Place }) {
   });
   const finish = useMutation({
     mutationFn: () => finishLogin(place, code),
-    onSuccess: (view) => client.setQueryData(etradeQuery(place).queryKey, view),
+    onSuccess: (view) => {
+      client.setQueryData(etradeQuery(place).queryKey, view);
+      return client.invalidateQueries({ queryKey: ['etrade', 'balances'] });
+    },
   });
   const error = finish.error ?? begin.error;
   return (
     <>
-      <p>
-        Log in once a day. E*TRADE opens in a new tab and shows a code. Your password stays there.
-      </p>
+      {children}
       <button
         type="button"
+        id={LOGIN}
         className={begin.data ? undefined : 'main'}
         disabled={begin.isPending}
         onClick={() => {
@@ -162,6 +178,30 @@ function Login({ place }: { place: Place }) {
   );
 }
 
+const LOGIN = 'etrade-login';
+
+/** Between two logins: from when all of this is, and what a login is good for. */
+function LoggedOut({ etrade, place }: { etrade: View; place: Place }) {
+  const { updated_at: seen, priced_at: priced } = etrade;
+  return (
+    <div className="logged-out">
+      <Login place={place}>
+        <p>
+          You are logged out.{' '}
+          {seen && (
+            <>
+              This is what you held on {moment(seen)}
+              {priced ? `, at the prices of ${moment(priced)}` : ''}.{' '}
+            </>
+          )}
+          To trade, or after a trade somewhere else, log in again. E*TRADE ends every login at
+          midnight in New York.
+        </p>
+      </Login>
+    </div>
+  );
+}
+
 const titleOf = ({ name, number }: EtradeAccount) => `${name} ${number}`;
 /** The sum, or null when one of the numbers is not known. */
 const sumOf = (numbers: (number | null)[]) =>
@@ -192,8 +232,16 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
   const value = sumOf(shown.map((account) => account.value));
   const cash = sumOf(shown.map((account) => account.cash));
   const today = holdings.reduce((sum, { day_gain }) => sum + (day_gain ?? 0), 0);
+  const { logged_in: inside, updated_at: seen } = etrade;
+  const risk = etrade.risk[of];
+  /** Orders need a login. Without one the way there is what the button does. */
+  const canStart = () => {
+    setNews(inside ? '' : 'Log in at E*TRADE first. Then press the button again.');
+    if (!inside) document.getElementById(LOGIN)?.focus();
+    return inside;
+  };
   const start = (what: 'close' | 'stop', { account, ...held }: Held, quantity?: number) => {
-    setNews('');
+    if (!canStart()) return;
     const free = freeOf(held, account.orders);
     setPlan({ place, account: account.id, what, held, quantity: Math.min(quantity ?? free, free) });
   };
@@ -219,33 +267,36 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
             </p>
           ),
       )}
-      <div className="quote">
-        <p className="last">{value === null ? 'Value not known' : money(value)}</p>
-        <p>
-          <Gain value={today} /> <span className="muted">today</span>
-        </p>
-      </div>
-      <dl className="facts">
-        <div>
-          <dt>{cash !== null && cash < 0 ? 'Borrowed' : 'Cash'}</dt>
-          <dd>{cash === null ? 'Not known' : money(Math.abs(cash))}</dd>
-        </div>
-      </dl>
       {/* It stays there while it is empty, so that a screen reader notices the change. */}
       <p role="status">{news}</p>
-      <Look advice={advice} holdings={holdings} onStart={start} />
+      {!inside && <LoggedOut etrade={etrade} place={place} />}
+      <div className="quote">
+        <p className="last">{value === null ? 'Value not known' : money(value)}</p>
+        {Math.abs(today) < 0.005 ? (
+          <p className="muted">No change since the previous close</p>
+        ) : (
+          <p>
+            <Gain value={today} />{' '}
+            {value !== null && value - today > 0 && <Change value={today / (value - today)} />}{' '}
+            <span className="muted">since the previous close</span>
+          </p>
+        )}
+      </div>
+      <Facts cash={cash} risk={risk} />
       {place === 'real' && (
         <Section loading="Loading the history…" subject={of}>
           <BalanceChart
             of={of}
             name={one ? titleOf(one) : 'all accounts at E*TRADE'}
-            now={{ value, exposure: exposureOf(holdings), at: etrade.updated_at }}
+            now={{ value, exposure: exposureOf(holdings), at: etrade.priced_at ?? seen }}
             coins={false}
             query={etradeBalancesQuery}
             when="every five minutes while you are logged in"
+            dashed="The dashed parts are worked out from what happened in your accounts and the prices of those days. Old stops are not known there, so everything counts as without a stop."
           />
         </Section>
       )}
+      <Look advice={advice} holdings={holdings} onStart={start} />
       <section>
         <h3>What you hold</h3>
         {holdings.length === 0 ? (
@@ -266,8 +317,7 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
           <button
             type="button"
             onClick={() => {
-              setNews('');
-              setPlan({ place, account: one.id, what: 'buy' });
+              if (canStart()) setPlan({ place, account: one.id, what: 'buy' });
             }}
           >
             Buy…
@@ -289,7 +339,7 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
               rows={waiting}
               columns={[
                 ...waitingColumns,
-                { label: 'Cancel', show: (order) => <Cancel order={order} place={place} /> },
+                ...(inside ? [cancelColumn(place)] : []),
               ]}
               rowKey={({ id, symbol }) => `${id} ${symbol}`}
               sortedBy={{ label: 'Since', descending: true }}
@@ -298,7 +348,7 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
         )
       )}
       {place === 'real' && <Happened of={of} />}
-      <LogOut place={place} />
+      {inside && <LogOut place={place} />}
       {plan && (
         <EtradeOrder
           plan={plan}
@@ -306,6 +356,43 @@ function Accounts({ etrade, place }: { etrade: View; place: Place }) {
           onClose={() => setPlan(undefined)}
           onSent={setNews}
         />
+      )}
+    </>
+  );
+}
+
+function Facts({ cash, risk }: { cash: number | null; risk?: Risk }) {
+  return (
+    <>
+      <dl className="facts">
+        <div>
+          <dt>{cash !== null && cash < 0 ? 'Borrowed' : 'Cash'}</dt>
+          <dd>{cash === null ? 'Not known' : money(Math.abs(cash))}</dd>
+        </div>
+        {risk && (
+          <>
+            <div>
+              <dt>Below its best day</dt>
+              <dd>{risk.fall < 0.0005 ? 'Not now' : `${share(risk.fall)}, since ${dayOf(risk.best_at)}`}</dd>
+            </div>
+            <div>
+              <dt>Largest fall</dt>
+              <dd>{share(risk.largest_fall)}</dd>
+            </div>
+            {risk.volatility !== null && (
+              <div>
+                <dt>Swings in a year</dt>
+                <dd>{share(risk.volatility)}</dd>
+              </div>
+            )}
+          </>
+        )}
+      </dl>
+      {risk && (
+        <small>
+          Falls and swings are since {dayOf(risk.since)}. Money that you moved in or out does not
+          count.
+        </small>
       )}
     </>
   );
@@ -456,6 +543,11 @@ const waitingColumns: Column<Waiting>[] = [
   { label: 'State', value: (o) => o.status, show: (o) => sentence(o.status.toLowerCase()) },
 ];
 
+const cancelColumn = (place: Place): Column<Waiting> => ({
+  label: 'Cancel',
+  show: (order) => <Cancel order={order} place={place} />,
+});
+
 function Cancel({ order, place }: { order: Waiting; place: Place }) {
   if (order.status === 'CANCEL_REQUESTED') return <span className="muted">Being cancelled</span>;
   const what = `${actionOf(order.action).toLowerCase()} ${count(order.quantity)} ${order.symbol}`;
@@ -494,7 +586,7 @@ function Happened({ of }: { of: string }) {
 
 function Events({ of }: { of: string }) {
   const { data: events } = useSuspenseQuery(etradeEventsQuery(of));
-  if (events.length === 0) return <p>Nothing, or E*TRADE has not said it yet.</p>;
+  if (events.length === 0) return <p>Nothing, as far as E*TRADE says.</p>;
   return (
     <DataTable
       caption="What happened at E*TRADE"

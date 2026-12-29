@@ -94,6 +94,26 @@ async fn alpaca(
                 "NVDA": null,
             })
         }
+        "/stocks/bars" => {
+            assert!(query.starts_with("feed=sip&symbols=IBM%2CNFLX&timeframe=1"));
+            let bar = |start: &str, close: f64| json!({"t": start, "o": 1.0, "h": 1.0, "l": 1.0, "c": close, "v": 5, "n": 1, "vw": 1.0});
+            if query.contains("timeframe=1Hour") {
+                assert!(query.contains("adjustment=split"));
+                json!({"next_page_token": null, "bars": {"NFLX": [
+                    // Before the market opens, in its first hour, and after it has closed.
+                    bar("2026-12-24T13:00:00Z", 92.0), bar("2026-12-24T14:00:00Z", 93.0),
+                    bar("2026-12-24T21:00:00Z", 94.0),
+                ]}})
+            } else if query.contains("adjustment=raw") {
+                json!({"next_page_token": null, "bars": {"NFLX": [
+                    bar("2025-11-14T05:00:00Z", 1112.17), bar("2025-11-17T05:00:00Z", 110.29),
+                ]}})
+            } else if query.contains("page_token=bmV4dA%3D%3D") {
+                json!({"next_page_token": null, "bars": {"NFLX": [bar("2025-11-17T05:00:00Z", 110.29)]}})
+            } else {
+                json!({"next_page_token": "bmV4dA==", "bars": {"NFLX": [bar("2025-11-14T05:00:00Z", 111.22)]}})
+            }
+        }
         path => panic!("unexpected request for {path}"),
     };
     (StatusCode::OK, Json(answer))
@@ -168,6 +188,27 @@ async fn metrics(state: &Arc<AppState>) -> String {
     let answer = live::metrics(axum::extract::State(state.clone())).await;
     let body = answer.into_response().into_body();
     String::from_utf8(body.collect().await.unwrap().to_bytes().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn knows_past_prices_of_stocks_that_are_not_in_the_store() {
+    let fixture = started("secret").await;
+    let past =
+        |every: &str| format!("/api/v1/market/past?symbols=NFLX,no-stock,,IBM&every={every}");
+    // Of two pages, with the split between them. IBM has no prices here.
+    assert_eq!(
+        ask(&fixture.state, &past("day")).await,
+        json!({"NFLX": [
+            {"at": 1_763_154_000_000_i64, "close": 111.22, "shares": 10.0},
+            {"at": 1_763_413_200_000_i64, "close": 110.29, "shares": 1.0},
+        ]})
+    );
+    assert_eq!(
+        ask(&fixture.state, &past("hour")).await,
+        json!({"NFLX": [{"at": 1_798_124_400_000_i64, "close": 93.0}]})
+    );
+    let nothing = "/api/v1/market/past?symbols=&every=day";
+    assert_eq!(ask(&fixture.state, nothing).await, json!({}));
 }
 
 #[tokio::test]

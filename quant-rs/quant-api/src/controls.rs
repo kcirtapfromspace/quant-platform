@@ -36,6 +36,11 @@ impl Controls {
     pub fn connect(&self, alpaca: Alpaca) {
         let _ = self.alpaca.set(alpaca);
     }
+
+    /// For questions about prices, which change nothing.
+    pub fn alpaca(&self) -> Option<&Alpaca> {
+        self.alpaca.get()
+    }
 }
 
 /// Runs a change to its end, also when the browser that asked for it is gone, and returns the

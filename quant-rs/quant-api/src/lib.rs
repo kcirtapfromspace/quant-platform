@@ -168,6 +168,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/market/quotes", get(routes::market::get_quotes))
         .route("/market/live", get(routes::account::get_live_prices))
         .route("/market/ohlcv", get(routes::market::get_ohlcv))
+        .route("/market/past", get(routes::market::get_past))
         .route("/watchlist", get(routes::market::get_watchlist))
         .route("/crypto", get(routes::crypto::get_crypto))
         .route("/crypto/history/{symbol}", get(routes::crypto::get_history))

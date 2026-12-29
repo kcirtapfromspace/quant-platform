@@ -27,6 +27,7 @@ pub(super) struct Server {
     pub placed: Option<(u16, Value)>,
     pub waiting: Option<Value>,
     pub events: Vec<Value>,
+    pub no_markers: bool,
     nonces: HashSet<String>,
     pub asleep: bool,
     pub login_over: bool,
@@ -173,6 +174,16 @@ async fn answer(State(server): State<Shared>, request: Request) -> Response {
             if server.events.is_empty() {
                 return Status::NO_CONTENT.into_response();
             }
+            if server.no_markers {
+                // By day, the newest first, and only the first page.
+                let to = url.query_pairs().find(|(n, _)| n == "endDate").unwrap().1;
+                let to = NaiveDate::parse_from_str(&to, "%m%d%Y").unwrap();
+                let day = |e: &&Value| day_of(e["transactionDate"].as_i64().unwrap());
+                let page: Vec<_> = server.events.iter().filter(|e| day(e) <= to).collect();
+                let page = &page[..page.len().min(EVENTS_A_PAGE)];
+                let list = json!({ "TransactionListResponse": { "Transaction": page } });
+                return axum::Json(list).into_response();
+            }
             let at = part_of(&url, "marker").unwrap_or(0);
             let next = (at + 1 < server.events.len()).then(|| (at + 1).to_string());
             json!({ "TransactionListResponse": { "Transaction": server.events[at],
@@ -213,7 +224,7 @@ pub(super) async fn server_with(rules: Rules, history: Option<History>) -> (Shar
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (
         shared,
-        Etrade::at(&address, Keys::made_up(), rules, history).unwrap(),
+        Etrade::at(&address, Keys::made_up(), rules, history, None).unwrap(),
     )
 }
 
@@ -282,7 +293,7 @@ fn practice_never_reaches_the_real_accounts() {
         sends_orders: false,
         ..RULES
     };
-    let real = Etrade::new(Keys::made_up(), off, None).unwrap();
+    let real = Etrade::new(Keys::made_up(), off, None, None).unwrap();
     assert!(!real.is_practice() && !real.rules.sends_orders);
     let practice = Etrade::practice(Keys::made_up(), off).unwrap();
     assert!(practice.is_practice() && practice.rules.sends_orders);
@@ -444,7 +455,7 @@ async fn wakes_up_a_login_and_notices_when_it_is_over() {
     later(&etrade).await;
     let view = etrade.view().await;
     assert!(!view.logged_in && view.accounts.is_empty());
-    assert_eq!(view.problem.unwrap(), "The login has ended. Log in again");
+    assert_eq!(view.problem, None, "this is so every midnight");
     asked(&server);
     etrade.view().await;
     assert!(asked(&server).is_empty(), "it asks without a login");
@@ -642,10 +653,12 @@ async fn writes_down_values_and_what_happened() {
         [("Transfer", None, 500.0), ("Bought", Some("AAA"), -10.0)]
     );
     let now = Utc::now().timestamp_millis();
-    for account in [id, crate::history::ALL] {
-        let balances = history
-            .balances(account, crate::history::Range::Day, now)
-            .unwrap();
+    assert_eq!(
+        history.since(id).unwrap(),
+        Some(day_of(now) - Days::new(OLDEST_EVENT))
+    );
+    for account in [id, ALL] {
+        let balances = etrade.balances(account, Range::Day).unwrap();
         assert_eq!(balances.points.len(), 1);
         assert_eq!(balances.points[0].value, 101_527.04);
     }
@@ -653,4 +666,86 @@ async fn writes_down_values_and_what_happened() {
     later(&etrade).await;
     etrade.write_down().await;
     assert_eq!(asks(&server), 0);
+}
+
+#[tokio::test]
+async fn gets_all_of_the_list_when_etrade_does_not_say_how() {
+    let (server, etrade) = server_with(RULES, Some(History::in_memory())).await;
+    let last = Utc::now().timestamp_millis() - 86_400_000;
+    server.lock().unwrap().no_markers = true;
+    server.lock().unwrap().events = (0..120_i64)
+        .map(|i| {
+            // Three on each day.
+            json!({ "transactionId": i, "transactionDate": last - i / 3 * 86_400_000,
+                "amount": 1, "transactionType": "Dividend" })
+        })
+        .collect();
+    let id = log_in(&etrade).await.accounts[0].id.clone();
+    etrade.write_down().await;
+    let history = etrade.history().unwrap();
+    assert_eq!(history.events(&id, 1_000).unwrap().len(), 120);
+
+    // It cannot be complete when one day has more than a page.
+    let (server, etrade) = server_with(RULES, Some(History::in_memory())).await;
+    server.lock().unwrap().no_markers = true;
+    server.lock().unwrap().events = (0..60_i64)
+        .map(|i| json!({ "transactionId": i, "transactionDate": last, "amount": 1 }))
+        .collect();
+    log_in(&etrade).await;
+    etrade.write_down().await;
+    assert_eq!(etrade.history().unwrap().since(&id).unwrap(), None);
+}
+
+#[tokio::test]
+async fn the_accounts_stay_after_the_login() {
+    let file = std::env::temp_dir().join(format!("etrade-{}.db", uuid::Uuid::new_v4()));
+    let history = || Some(History::open(&file).unwrap());
+    let (server, etrade) = server_with(RULES, history()).await;
+    server.lock().unwrap().positions = vec![json!([position(1, "AAA", 2.0, 80.0)])];
+    let inside = log_in(&etrade).await;
+    assert_eq!(inside.priced_at, None);
+
+    // Midnight.
+    server.lock().unwrap().login_over = true;
+    later(&etrade).await;
+    let after = etrade.view().await;
+    assert!(!after.logged_in && after.problem.is_none());
+    assert_eq!(after.accounts, inside.accounts);
+    assert_eq!(
+        after.updated_at.unwrap() / 1_000,
+        inside.updated_at.unwrap() / 1_000
+    );
+    assert_eq!(after.advice, inside.advice);
+    assert_eq!(after.risk.len(), 2, "the account, and all together");
+    // They are only for looking.
+    let wish = json!({ "account": after.accounts[0].id, "what": "close", "position": 1,
+        "quantity": 1, "limit": 1 });
+    let wish = serde_json::from_value(wish).unwrap();
+    assert!(etrade.prepare(wish).await.is_err());
+
+    // A restart, and this time there are prices.
+    let now = Utc::now().timestamp_millis();
+    let close = |at, close| crate::prices::Close {
+        at,
+        close,
+        shares: None,
+    };
+    let known = crate::prices::Known {
+        days: Arc::new([("AAA".into(), vec![close(now - 3 * 86_400_000, 40.0)])].into()),
+        hours: Arc::new([("AAA".into(), vec![close(now, 50.0)])].into()),
+    };
+    let prices = Some(Prices::made_up(known));
+    let etrade = Etrade::new(Keys::made_up(), RULES, history(), prices).unwrap();
+    let view = etrade.view().await;
+    assert!(!view.logged_in);
+    let (then, held) = (&inside.accounts[0], &view.accounts[0].positions[0]);
+    assert_eq!((held.price, held.value), (Some(50.0), Some(100.0)));
+    assert_eq!(held.day_gain, Some(20.0));
+    let more = 100.0 - then.positions[0].value.unwrap();
+    assert_eq!(view.accounts[0].value, Some(then.value.unwrap() + more));
+    assert_eq!(view.priced_at, Some(now));
+    assert_eq!(view.updated_at, after.updated_at);
+    let points = etrade.balances(ALL, Range::Day).unwrap().points;
+    assert_eq!(points.len(), 1, "written down a moment ago");
+    std::fs::remove_file(file).unwrap();
 }

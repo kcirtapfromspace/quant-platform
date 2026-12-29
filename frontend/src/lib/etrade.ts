@@ -75,10 +75,29 @@ export interface Etrade {
   /** The most that one order may buy for. */
   largest_buy: number;
   has_practice: boolean;
+  /** When E*TRADE showed the accounts like this. They stay after the login. */
   updated_at: number | null;
+  /** Without a login: when the prices were like this, if they are newer than that. */
+  priced_at: number | null;
   problem: string | null;
   accounts: EtradeAccount[];
   advice: Advice[];
+  /** By account, and `ALL` for all of them together. */
+  risk: Record<string, Risk>;
+}
+
+/** Money that the owner moved in or out changes none of it. Shares are fractions. */
+export interface Risk {
+  /** The first day that is known. */
+  since: number;
+  highest: number;
+  highest_at: number;
+  /** Below the best day. */
+  fall: number;
+  best_at: number;
+  largest_fall: number;
+  /** Null while there are too few days. */
+  volatility: number | null;
 }
 
 export type Wish = { account: string } & (
@@ -134,7 +153,7 @@ export const etradeQuery = (place: Place) =>
     queryKey: ['etrade', place],
     queryFn: () => answerFrom<Etrade>(`${base(place)}/accounts`),
     staleTime: 30_000,
-    refetchInterval: ({ state }) => (state.data?.logged_in ? 60_000 : false),
+    refetchInterval: ({ state }) => (state.data?.accounts.length ? 60_000 : false),
   });
 
 export const etradeBalancesQuery = (account: string, range: Range) =>
