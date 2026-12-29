@@ -2330,6 +2330,7 @@ dependencies = [
  "quant-crypto-egress",
  "quant-data",
  "quant-features",
+ "quant-forecast",
  "quant-oms",
  "quant-risk",
  "quant-signals",
@@ -2422,6 +2423,16 @@ version = "0.1.0"
 dependencies = [
  "approx",
  "criterion",
+]
+
+[[package]]
+name = "quant-forecast"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libm",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

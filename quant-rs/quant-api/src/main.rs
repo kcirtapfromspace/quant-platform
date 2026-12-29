@@ -149,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
         )?;
     }
     let history = (cli.crypto_db.as_ref()).map(|path| path.with_file_name("history.db"));
+    let forecasts = (cli.crypto_db.as_ref()).map(|path| path.with_file_name("forecasts.db"));
     if let Some(path) = cli.crypto_db {
         // Read here and not by clap, whose errors repeat what they were given: a private key put
         // here by mistake would be in the log.
@@ -182,6 +183,11 @@ async fn main() -> anyhow::Result<()> {
         // The accounts matter more than their history, so they go on without it.
         if let Err(error) = quant_api::balances::start(state.clone(), path) {
             tracing::error!("the crypto accounts have no history: {error:#}");
+        }
+    }
+    if let Some(path) = &forecasts {
+        if let Err(error) = quant_api::forecasts::start(state.clone(), path) {
+            tracing::error!("no forecasts are written down: {error:#}");
         }
     }
 

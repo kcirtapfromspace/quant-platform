@@ -12,6 +12,7 @@ members = [
     "quant-bayes",
     "quant-api",
     "quant-crypto-egress",
+    "quant-forecast",
     "quant-strategy",
     "quant-wallet",
 ]

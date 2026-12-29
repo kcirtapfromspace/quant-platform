@@ -29,6 +29,7 @@ quant-rs/              # Rust compute kernels (required)
 ├── quant-signals/     # Momentum, mean-reversion, trend-following kernels
 ├── quant-backtest/    # Vectorised backtest loop + performance metrics
 ├── quant-strategy/    # The strategies, and one replay that treats all of them the same
+├── quant-forecast/    # Chances that a position in a coin meets its liquidation, stop or target
 └── src/               # PyO3 extension module (quant_rs Python package)
 ```
 
@@ -224,6 +225,22 @@ that it shows.
 - "Connect a wallet" takes a pasted address, or asks a wallet in the browser for its addresses with
   `eth_requestAccounts`. The page asks a wallet for nothing else: no signature, no transaction, no
   approval, no other network. A test in `frontend/tests/crypto.spec.ts` watches over that.
+
+### The log of forecasts for BTC and ETH
+
+At 00, 06, 12 and 18 UTC `quant-api` writes down how likely each coin is to reach the liquidation of
+a position at 2x to 20x, and three pairs of a stop and a target, within 1, 3 and 7 days. Next to
+these chances are those of three simpler methods. **Nothing trades on them, and the dashboard does
+not show them:** in the test of 2024 to 2026 they were clearly better than a textbook formula only for
+one day ahead. The log is there to find out whether they hold for days that nobody had seen.
+
+- The method is `quant-rs/quant-forecast`. It never changes, and a test compares it with the answers
+  of the research code. A better method gets a new name and a log of its own.
+- A forecast is written within an hour of its time, or never. Both coins are written, or none.
+- The file is `forecasts.db`, next to the one of `CRYPTO_DB_PATH`. It also has Coinbase's prices of
+  every 15 minutes since 2020. The first start fetches them, in about ten minutes.
+- `GET /api/v1/crypto/forecasts?since=<seconds>` returns the log. The figure
+  `quant_forecast_last_timestamp_seconds` tells the monitoring when it stops.
 
 ### The history of the crypto accounts
 

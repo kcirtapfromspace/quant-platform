@@ -39,6 +39,7 @@ use crate::{
 pub use guards::{Aim, AimWish, Then};
 use guards::{Guard, StopWish};
 use history::Earlier;
+pub(crate) use history::COINBASE;
 pub use hours::HourBar;
 use hours::Hours;
 pub use moments::{Group, MomentView, MomentsView, Offer, State, Taken};

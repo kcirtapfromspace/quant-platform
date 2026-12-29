@@ -1,0 +1,13 @@
+[package]
+name = "quant-forecast"
+version = "0.1.0"
+edition = "2021"
+description = "Chances that a leveraged position in a coin meets its liquidation, stop or target"
+
+[dependencies]
+anyhow = "1"
+libm = "0.2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
