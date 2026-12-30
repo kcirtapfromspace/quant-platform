@@ -235,6 +235,31 @@ test('sets a stop, buys, and cancels an order', async ({ page }) => {
   ]);
 });
 
+test('a stop for a part of a holding leaves the rest without one', async ({ page }) => {
+  const [first, ...others] = ON.accounts;
+  const part12 = {
+    ...first,
+    positions: first.positions.map((p) =>
+      p.symbol === 'VTI' ? { ...p, stops: [{ price: 290, quantity: 12 }] } : p,
+    ),
+    orders: (first.orders ?? []).map((order) => ({ ...order, quantity: 12 })),
+  };
+  // Newer than the last point of the graph, so that the page counts for itself.
+  const view = { ...ON, updated_at: NOW + 60_000, accounts: [part12, ...others] };
+  const sent = await open(page, view, {
+    '/orders/preview': (route) => route.fulfill({ json: PREVIEW }),
+  });
+  await expect(part(page).getByRole('row', { name: /^VTI/ })).toContainText('8 of 20 without');
+  // All of INTC, AMD and KO, and 8 of the 20 shares of VTI.
+  await expect(part(page).getByText('$7,440.00')).toBeVisible();
+  await part(page).getByRole('button', { name: 'Stop for VTI' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('Shares')).toHaveValue('8');
+  await dialog.getByRole('button', { name: 'Check with E*TRADE' }).click();
+  await expect(dialog.getByText('E*TRADE says')).toBeVisible();
+  expect(sent[0].body).toMatchObject({ what: 'stop', position: 2, quantity: 8 });
+});
+
 test('says that an order can still be done while E*TRADE cancels it', async ({ page }) => {
   await open(page, ON, {
     '/orders/cancel': (route) => route.fulfill({ json: withOrder('CANCEL_REQUESTED') }),

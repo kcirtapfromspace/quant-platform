@@ -35,7 +35,7 @@ pub(super) struct Server {
     /// There is a second account, and its balance answers with this error.
     second: Option<u16>,
     /// The first one does as well.
-    first_too: bool,
+    pub first_too: bool,
     pub positions: Vec<Value>,
 }
 
@@ -602,6 +602,70 @@ async fn reads_options_purchases_and_stops() {
         (order.id, order.limit, order.until_cancelled),
         (96, None, true)
     );
+}
+
+#[tokio::test]
+async fn a_stop_counts_only_for_what_it_gets_out_of() {
+    let (server, etrade) = server().await;
+    let option = |id, strike: f64| {
+        let mut option = position(id, "AAA", 2.0, 300.0);
+        option["Product"] = json!({ "symbol": "AAA", "securityType": "OPTN", "callPut": "PUT",
+            "expiryYear": 2027, "expiryMonth": 1, "expiryDay": 15, "strikePrice": strike });
+        option
+    };
+    let order = |status: &str, product: Value, action: &str, stop: f64, all: f64, filled: f64| {
+        json!({ "orderId": 96, "OrderDetail": [{ "status": status, "stopPrice": stop,
+            "Instrument": [{ "Product": product, "orderAction": action,
+                "orderedQuantity": all, "filledQuantity": filled }] }] })
+    };
+    let share = |symbol: &str| json!({ "symbol": symbol, "securityType": "EQ" });
+    let put = |strike: &str| {
+        json!({ "symbol": "AAA", "securityType": "OPTN", "callPut": "PUT", "expiryYear": "27",
+            "expiryMonth": "1", "expiryDay": "15", "strikePrice": strike })
+    };
+    {
+        let mut server = server.lock().unwrap();
+        server.positions = vec![json!([
+            position(1, "AAA", 10.0, 100.0),
+            position(2, "BBB", -10.0, 100.0),
+            option(3, 90.0),
+            option(4, 95.5),
+            position(5, "CCC", 5.0, 100.0),
+            position(6, "CCC", 5.0, 100.0),
+            position(7, "DDD", 10.0, 100.0),
+            position(8, "EEE", 10.0, 100.0),
+        ])];
+        server.waiting = Some(json!({ "OrdersResponse": { "Order": [
+            order("OPEN", share("AAA"), "SELL", 38.0, 3.0, 0.0),
+            order("INDIVIDUAL_FILLS", share("AAA"), "SELL", 40.0, 6.0, 2.0),
+            order("OPEN", share("BBB"), "BUY_TO_COVER", 52.0, 4.0, 0.0),
+            order("OPEN", share("BBB"), "BUY_TO_COVER", 50.0, 1.0, 0.0),
+            order("OPEN", put("95.5"), "SELL_CLOSE", 2.0, 2.0, 0.0),
+            order("OPEN", share("CCC"), "SELL", 40.0, 7.0, 0.0),
+            order("CANCEL_REQUESTED", share("DDD"), "SELL", 40.0, 10.0, 0.0),
+            order("OPEN", share("EEE"), "SELL", 40.0, 8.0, 0.0),
+            order("OPEN", share("EEE"), "SELL", 35.0, 8.0, 0.0),
+        ] } }));
+    }
+    let view = log_in(&etrade).await;
+    let stops: Vec<_> = (view.accounts[0].positions.iter())
+        .map(|p| {
+            let stops: Vec<_> = p.stops.iter().map(|s| (s.price, s.quantity)).collect();
+            assert_eq!(p.stop, stops.first().map(|s| s.0));
+            stops
+        })
+        .collect();
+    let expected: [&[(f64, f64)]; 8] = [
+        &[(40.0, 4.0), (38.0, 3.0)],
+        &[(50.0, 1.0), (52.0, 4.0)],
+        &[],
+        &[(2.0, 2.0)],
+        &[(40.0, 5.0)],
+        &[(40.0, 2.0)],
+        &[],
+        &[(40.0, 8.0), (35.0, 2.0)],
+    ];
+    assert_eq!(stops, expected);
 }
 
 #[test]

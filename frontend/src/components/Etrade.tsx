@@ -12,6 +12,7 @@ import {
   freeOf,
   logOut,
   wayOut,
+  withoutStop,
   type Advice,
   type Etrade as View,
   type EtradeAccount,
@@ -400,11 +401,17 @@ function Facts({ cash, risk }: { cash: number | null; risk?: Risk }) {
 
 function exposureOf(holdings: Holding[]): Exposure {
   const all: Exposure = { long: 0, short: 0, at_stops: 0, without_stop: 0 };
-  for (const { quantity, value, price, stop, kind } of holdings) {
+  for (const held of holdings) {
+    const { quantity, value, price, stops, kind } = held;
     const dollars = Math.abs(value ?? 0);
     all[quantity > 0 ? 'long' : 'short'] += dollars;
-    if (stop === null || price === null) all.without_stop += dollars;
-    else all.at_stops += Math.max((price - stop) * quantity * (kind === 'option' ? 100 : 1), 0);
+    if (price === null) {
+      all.without_stop += dollars;
+      continue;
+    }
+    const each = Math.sign(quantity) * (kind === 'option' ? 100 : 1);
+    for (const stop of stops) all.at_stops += Math.max((price - stop.price) * stop.quantity * each, 0);
+    all.without_stop += (dollars * withoutStop(held)) / Math.abs(quantity);
   }
   return all;
 }
@@ -448,7 +455,7 @@ function Look(props: { advice: Advice[]; holdings: Held[]; onStart: Start }) {
                     <button type="button" onClick={() => onStart('close', held, sell)}>
                       {wayOut(held)} {count(sell)}…<span className="unseen"> {name}</span>
                     </button>
-                    {why === 'losing' && held.stop === null && (
+                    {why === 'losing' && withoutStop(held) > 0 && (
                       <button type="button" onClick={() => onStart('stop', held)}>
                         Set a stop…<span className="unseen"> {name}</span>
                       </button>
@@ -478,7 +485,7 @@ function Buttons({ held, onStart }: { held: Held; onStart: Start }) {
         {wayOut(held)}
         <span className="unseen"> {held.name}</span>
       </button>
-      {held.stop === null && (
+      {withoutStop(held) > 0 && (
         <button type="button" onClick={() => onStart('stop', held)}>
           Stop<span className="unseen"> for {held.name}</span>
         </button>
@@ -489,6 +496,23 @@ function Buttons({ held, onStart }: { held: Held; onStart: Start }) {
 
 const or = (value: number | null, show: (value: number) => ReactNode) =>
   value === null ? <span className="muted">–</span> : show(value);
+
+/** Where it is sold by itself, and how much of it is not. */
+function Stops({ of: held }: { of: Holding }) {
+  const { stops, quantity } = held;
+  if (stops.length === 0) return <span className="muted">–</span>;
+  const left = withoutStop(held);
+  return (
+    <>
+      {stops.map((stop) => price(stop.price)).join(', ')}
+      {left > 0 && (
+        <small>
+          <WarningIcon /> {count(left)} of {count(Math.abs(quantity))} without
+        </small>
+      )}
+    </>
+  );
+}
 
 const holdingColumns = (withAccount: boolean): Column<Held>[] => [
   { label: 'Name', value: (p) => p.name, show: (p) => p.name },
@@ -510,7 +534,7 @@ const holdingColumns = (withAccount: boolean): Column<Held>[] => [
     value: (p) => p.gain,
     show: (p) => or(p.gain, (value) => <Gain value={value} />),
   },
-  { label: 'Stop', numeric: true, value: (p) => p.stop, show: (p) => or(p.stop, price) },
+  { label: 'Stop', numeric: true, value: (p) => p.stops[0]?.price ?? null, show: (p) => <Stops of={p} /> },
   {
     label: 'Bought',
     value: (p) => p.lots[0]?.bought ?? null,
@@ -581,7 +605,7 @@ function Cancel({ order, place, onNews }: CancelProps) {
     >
       <p>
         {order.stop !== null
-          ? 'The position then has no stop at E*TRADE.'
+          ? 'What it is for then has no stop at E*TRADE.'
           : 'What was done of it already stays done.'}
       </p>
     </ConfirmButton>

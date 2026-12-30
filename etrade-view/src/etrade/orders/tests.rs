@@ -1,4 +1,6 @@
-use super::super::tests::{asked, later, log_in, position, server, server_with, Shared, RULES};
+use super::super::tests::{
+    asked, later, log_in, position, server, server_with, Server, Shared, RULES,
+};
 use super::*;
 
 const PLACE: &str = "POST /v1/accounts/JIdOIAcSpwR1Jva7RQBraQ/orders/place.json";
@@ -127,6 +129,87 @@ async fn never_repeats_an_order_after_an_unclear_answer() {
             asked(&server).iter().filter(|page| *page == PLACE).count(),
             1
         );
+        let is_unclear = told.contains("did not say");
+        let next = etrade.prepare(close(&account, 10.0, Some(44.7))).await;
+        assert_eq!(next.is_err(), is_unclear);
+        if !is_unclear {
+            continue;
+        }
+        assert!(next.unwrap_err().0.contains("Wait a minute"));
+        // After a minute the account has to be seen first, and then it goes on.
+        let mut session = etrade.session.lock().await;
+        let since = Instant::now().checked_sub(TIME_TO_APPEAR).unwrap();
+        session.unclear.insert(account.clone(), since);
+        drop(session);
+        server.lock().unwrap().waiting = Some(waiting("AAA", "SELL", 40.0, 10.0));
+        let next = etrade.prepare(close(&account, 10.0, Some(44.7))).await;
+        assert!(next.unwrap_err().0.contains("Orders wait for 10"));
+        server.lock().unwrap().waiting = None;
+        later(&etrade).await;
+        let next = etrade.prepare(close(&account, 10.0, Some(44.7))).await;
+        assert!(next.is_ok());
+    }
+}
+
+fn waiting(symbol: &str, action: &str, stop: f64, quantity: f64) -> Value {
+    json!({ "OrdersResponse": { "Order": [{ "orderId": 96, "OrderDetail": [{
+        "status": "OPEN", "stopPrice": stop, "Instrument": [{
+            "Product": { "symbol": symbol, "securityType": "EQ" }, "orderAction": action,
+            "orderedQuantity": quantity, "filledQuantity": 0 }] }] }] } })
+}
+
+#[tokio::test]
+async fn of_two_previews_for_the_same_shares_only_one_is_sent() {
+    let (server, etrade, account) = ready().await;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let wish = close(&account, 10.0, Some(44.7));
+        ids.push(etrade.prepare(wish).await.unwrap().id);
+    }
+    asked(&server);
+    etrade.send(&ids[0]).await.unwrap();
+    // E*TRADE's list does not have it yet, and still the other one is worth nothing.
+    assert!(etrade.send(&ids[1]).await.is_err());
+    let pages = asked(&server);
+    assert_eq!(pages.iter().filter(|page| *page == PLACE).count(), 1);
+}
+
+#[tokio::test]
+async fn sends_nothing_when_the_account_is_not_what_it_was() {
+    let sold = |server: &mut Server| {
+        server.positions = vec![json!([position(1, "AAA", 4.0, 100.0)])];
+    };
+    let gone = |server: &mut Server| {
+        server.positions = vec![json!([position(2, "BBB", -4.0, 100.0)])];
+    };
+    let other = |server: &mut Server| {
+        server.positions = vec![json!([position(1, "ZZZ", 10.0, 100.0)])];
+    };
+    let waits = |server: &mut Server| {
+        server.waiting = Some(waiting("AAA", "SELL", 40.0, 7.0));
+    };
+    let unknown = |server: &mut Server| server.waiting = Some(json!({ "something": "else" }));
+    let silent = |server: &mut Server| server.first_too = true;
+    let over = |server: &mut Server| server.login_over = true;
+    type Change = fn(&mut Server);
+    let cases: [(Change, &str); 7] = [
+        (sold, "has only 4"),
+        (gone, "not there any more"),
+        (other, "not the same as in the preview"),
+        (waits, "Orders wait for 7 of the 10"),
+        (unknown, "could sell twice"),
+        (silent, "does not show this account"),
+        (over, "Log in at E*TRADE first"),
+    ];
+    for (change, told) in cases {
+        let (server, etrade, account) = ready().await;
+        let wish = close(&account, 10.0, Some(44.7));
+        let preview = etrade.prepare(wish).await.unwrap();
+        asked(&server);
+        change(&mut server.lock().unwrap());
+        let refused = etrade.send(&preview.id).await.unwrap_err().0;
+        assert!(refused.contains(told), "{refused}");
+        assert!(!asked(&server).contains(&PLACE.to_owned()), "{told}");
     }
 }
 
@@ -327,6 +410,7 @@ fn gets_out_of_each_kind_the_right_way() {
         cost: None,
         lots: vec![],
         stop: None,
+        stops: vec![],
     };
     let mut account = Account {
         id: "a".into(),

@@ -169,7 +169,7 @@ impl<'a> State<'a> {
             }
             let price = prices.at(symbol, at)?.close;
             value += shares * price;
-            exposure.add(shares, price, account.stop_at(symbol, at));
+            exposure.add(shares, price, &account.stops_at(symbol, at));
         }
         Some(Point {
             at,
@@ -182,15 +182,12 @@ impl<'a> State<'a> {
 }
 
 impl Account {
-    /// The stop that waited then, as far as it waits now. Others are forgotten.
-    fn stop_at(&self, symbol: &str, at: i64) -> Option<f64> {
+    /// The stops that waited then, as far as they wait now. Others are forgotten.
+    fn stops_at(&self, symbol: &str, at: i64) -> Vec<super::Stop> {
         let held = |p: &&super::Position| p.is_share() && p.symbol == symbol;
-        let held = self.positions.iter().find(held)?;
-        let mut orders = self.orders.iter().flatten();
-        let placed = orders
-            .find(|o| o.stop.is_some() && o.stop == held.stop && o.leaves(held))?
-            .placed_at?;
-        held.stop.filter(|_| placed <= at)
+        let stops = self.positions.iter().filter(held).flat_map(|p| &p.stops);
+        let waited = |s: &&super::Stop| s.placed_at.is_some_and(|placed| placed <= at);
+        stops.filter(waited).copied().collect()
     }
 
     /// The same account at newer prices, and the time of the newest one. `None` without any.

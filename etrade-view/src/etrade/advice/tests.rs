@@ -21,6 +21,7 @@ fn held(id: i64, symbol: &str, quantity: f64, price: f64, gain: f64) -> Position
         cost: Some(value - gain),
         lots: vec![],
         stop: None,
+        stops: vec![],
     }
 }
 

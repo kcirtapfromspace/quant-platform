@@ -11,8 +11,11 @@ programs in `../quant-rs` do not build, use or contain it.
 
 An order needs a person twice. First `orders/preview` asks E*TRADE what it would do. Then
 `orders/send` takes only the number of that preview, and sends exactly that order: once, and within
-three minutes. After an unclear answer nothing is sent again. No strategy is connected to this, and
-none may be.
+three minutes. Before an order goes out, the account is read again and checked again, and its other
+previews are dropped. After an unclear answer nothing is sent again, and for a minute nothing new. No
+strategy is connected to this, and none may be.
+
+A stop counts for the shares that it sells. The rest of a holding is shown as without a stop.
 
 It can sell or buy back what is held, set a stop for it, buy stocks and funds with the account's own
 cash, and cancel a waiting order. It does not sell short, open options or borrow.

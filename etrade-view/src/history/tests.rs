@@ -183,7 +183,7 @@ fn money_from_outside_is_a_move_and_everything_else_is_not() {
 
 #[test]
 fn knows_what_the_stops_can_lose() {
-    let held = |quantity: f64, price: f64, kind, stop| Position {
+    let held = |quantity: f64, price: f64, kind, stops: &[(f64, f64)]| Position {
         id: 1,
         name: "AAA".into(),
         symbol: "AAA".into(),
@@ -196,20 +196,30 @@ fn knows_what_the_stops_can_lose() {
         gain: None,
         cost: None,
         lots: vec![],
-        stop,
+        stop: stops.first().map(|s| s.0),
+        stops: stops
+            .iter()
+            .map(|&(price, quantity)| Stop {
+                price,
+                quantity,
+                placed_at: None,
+            })
+            .collect(),
     };
     let mut one = account("a", Some(1.0));
     one.positions = vec![
-        held(10.0, 50.0, Kind::Stock, Some(45.0)),
-        held(-10.0, 20.0, Kind::Stock, Some(23.0)),
-        held(2.0, 3.0, Kind::Option, Some(2.0)),
-        held(1.0, 70.0, Kind::Fund, None),
+        held(10.0, 50.0, Kind::Stock, &[(45.0, 10.0)]),
+        held(-10.0, 20.0, Kind::Stock, &[(23.0, 10.0)]),
+        held(2.0, 3.0, Kind::Option, &[(2.0, 2.0)]),
+        held(1.0, 70.0, Kind::Fund, &[]),
+        // Two stops, and three shares without one.
+        held(10.0, 30.0, Kind::Stock, &[(28.0, 4.0), (25.0, 3.0)]),
     ];
     let expected = Exposure {
-        long: 1_170.0,
+        long: 1_470.0,
         short: 200.0,
-        at_stops: 50.0 + 30.0 + 200.0,
-        without_stop: 70.0,
+        at_stops: 50.0 + 30.0 + 200.0 + 8.0 + 15.0,
+        without_stop: 70.0 + 90.0,
     };
     assert_eq!(Exposure::of(&one), expected);
 }

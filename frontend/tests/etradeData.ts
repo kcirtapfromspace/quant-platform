@@ -40,7 +40,7 @@ const holding = (id: number, symbol: string, more: Partial<Holding>): Holding =>
   gain: 50,
   cost: 950,
   lots: [{ bought: '2025-03-04', quantity: 10, gain: 50 }],
-  stop: null,
+  stops: [],
   ...more,
 });
 
@@ -59,7 +59,7 @@ export const INSIDE: Etrade = {
       cash: 2_000,
       positions: [
         holding(1, 'INTC', { quantity: 100, price: 24, value: 2_400, gain: -1_100, cost: 3_500, day_gain: -31 }),
-        holding(2, 'VTI', { kind: 'fund', quantity: 20, price: 330, value: 6_600, gain: 1_900, day_gain: 44, stop: 290 }),
+        holding(2, 'VTI', { kind: 'fund', quantity: 20, price: 330, value: 6_600, gain: 1_900, day_gain: 44, stops: [{ price: 290, quantity: 20 }] }),
         holding(3, 'AMD', {
           name: "AMD Jan 08 '27 $150 Call",
           kind: 'option',

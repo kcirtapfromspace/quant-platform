@@ -24,8 +24,8 @@ export interface Holding {
   gain: number | null;
   cost: number | null;
   lots: { bought: string; quantity: number; gain: number | null }[];
-  /** Where a waiting order gets out of it. */
-  stop: number | null;
+  /** What gets out of it by itself, the first one to come at the start. It can be a part of it only. */
+  stops: { price: number; quantity: number }[];
 }
 
 export interface WaitingOrder {
@@ -183,6 +183,12 @@ export const cancelWaiting = (place: Place, account: string, order: number) =>
 
 /** What gets out of a position. */
 export const wayOut = ({ quantity }: Holding) => (quantity > 0 ? 'Sell' : 'Buy back');
+
+/** What of a position has no stop. Parts of a share do not always add up to all of it. */
+export function withoutStop({ quantity, stops }: Holding) {
+  const left = stops.reduce((rest, stop) => rest - stop.quantity, Math.abs(quantity));
+  return left > 1e-6 ? left : 0;
+}
 
 /** What of a position no order waits for. */
 export function freeOf(held: Holding, orders: WaitingOrder[] | null) {

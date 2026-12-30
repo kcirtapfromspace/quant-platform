@@ -51,6 +51,8 @@ const LOGIN_PAGE: &str = "https://us.etrade.com/e/t/etws/authorize";
 const TIME_TO_LOG_IN: Duration = Duration::from_secs(5 * 60);
 /// Several looks within this time share one answer, also when it was an error.
 const FRESH: Duration = Duration::from_secs(30);
+/// Less of a share than this is none.
+const NOTHING: f64 = 1e-6;
 /// About as often as the history gets a line.
 const BETWEEN_LINES: Duration = Duration::from_secs(240);
 /// E*TRADE knows what happened in the last two years. In days.
@@ -134,8 +136,19 @@ pub struct Position {
     pub cost: Option<f64>,
     /// When what is in it was bought, the oldest first. Empty when E*TRADE does not know.
     pub lots: Vec<Lot>,
-    /// The price at which an order that waits at E*TRADE gets out of it.
+    /// The price at which an order that waits at E*TRADE gets out of it, or of a part of it.
     pub stop: Option<f64>,
+    /// All of these orders, the one that comes first at the start. Never for more than there is.
+    #[serde(default)]
+    pub stops: Vec<Stop>,
+}
+
+/// What gets out of a position, or of a part of it, when the price goes the wrong way.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stop {
+    pub price: f64,
+    pub quantity: f64,
+    pub placed_at: Option<i64>,
 }
 
 /// What an option is about.
@@ -341,6 +354,8 @@ struct Session {
     keys: HashMap<String, String>,
     /// Orders that a person has seen the preview of, and not said yes to so far.
     prepared: HashMap<String, Prepared>,
+    /// When E*TRADE did not say whether it took an order, by account.
+    unclear: HashMap<String, Instant>,
     /// For which accounts and days E*TRADE was asked what happened, whatever came of it.
     tried: HashSet<(String, NaiveDate)>,
 }
@@ -417,10 +432,14 @@ impl Etrade {
         prices: Option<Prices>,
     ) -> Result<Self> {
         let seen = history.as_ref().map(History::kept).transpose();
-        let seen = seen.unwrap_or_else(|error| {
+        let mut seen = seen.unwrap_or_else(|error| {
             warn!("cannot read the last accounts: {error:#}");
             None
         });
+        // An older version of this program wrote down less about them.
+        if let Some((_, accounts)) = seen.as_mut().and_then(Option::as_mut) {
+            accounts.iter_mut().for_each(Account::note_stops);
+        }
         let http = reqwest::Client::builder()
             // Not through the gateway for coins: a login must not come from another country.
             .no_proxy()
@@ -961,20 +980,44 @@ impl Etrade {
 type Found = (Vec<Account>, HashMap<String, String>);
 
 impl Account {
-    /// Of several stops the one that comes first.
+    /// Notes at each position what gets out of it by itself. No order counts for more than it has,
+    /// and none counts twice.
     fn note_stops(&mut self) {
-        let orders = self.orders.as_deref().unwrap_or_default();
         for held in &mut self.positions {
-            let stops = orders
-                .iter()
-                .filter(|o| o.leaves(held))
-                .filter_map(|o| o.stop);
-            held.stop = if held.quantity > 0.0 {
-                stops.max_by(f64::total_cmp)
-            } else {
-                stops.min_by(f64::total_cmp)
-            };
+            held.stops.clear();
         }
+        let orders = self.orders.iter().flatten();
+        let mut stops: Vec<_> = orders.filter_map(|o| Some((o, o.stop?))).collect();
+        // A falling price comes to the highest one first, and a rising price to the lowest.
+        stops.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        let (selling, mut buying): (Vec<_>, Vec<_>) =
+            stops.into_iter().partition(|(o, _)| o.sells());
+        buying.reverse();
+        for (order, price) in selling.into_iter().chain(buying) {
+            let mut left = order.quantity - order.filled;
+            for held in &mut self.positions {
+                let quantity = left.min(held.without_stop());
+                if quantity > NOTHING && order.guards(held) {
+                    left -= quantity;
+                    held.stops.push(Stop {
+                        price,
+                        quantity,
+                        placed_at: order.placed_at,
+                    });
+                }
+            }
+        }
+        for held in &mut self.positions {
+            held.stop = held.stops.first().map(|s| s.price);
+        }
+    }
+}
+
+impl Position {
+    /// How much of it no stop gets out of.
+    fn without_stop(&self) -> f64 {
+        let guarded: f64 = self.stops.iter().map(|s| s.quantity).sum();
+        self.quantity.abs() - guarded
     }
 }
 
@@ -1406,6 +1449,7 @@ impl From<RawPosition> for Position {
             cost,
             lots,
             stop: None,
+            stops: vec![],
         }
     }
 }

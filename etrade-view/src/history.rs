@@ -17,7 +17,7 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    etrade::{Account, Kind},
+    etrade::{Account, Kind, Stop},
     prices::day_of,
 };
 
@@ -78,38 +78,45 @@ impl Exposure {
         let mut all = Self::default();
         for held in &account.positions {
             let dollars = held.value.unwrap_or(0.0).abs();
-            if held.quantity > 0.0 {
-                all.long += dollars;
+            let each = if held.kind == Kind::Option {
+                SHARES
             } else {
-                all.short += dollars;
-            }
-            match held.stop.zip(held.price) {
-                Some((stop, price)) => {
-                    let each = if held.kind == Kind::Option {
-                        SHARES
-                    } else {
-                        1.0
-                    };
-                    let lost = (price - stop) * held.quantity * each;
-                    all.at_stops += lost.max(0.0);
-                }
-                None => all.without_stop += dollars,
-            }
+                1.0
+            };
+            // Without a price nobody knows what a stop would cost.
+            let (price, stops) = match held.price {
+                Some(price) => (price * each, &held.stops[..]),
+                None => (0.0, &[][..]),
+            };
+            all.count(dollars, held.quantity, price, each, stops);
         }
         all
     }
 
     /// Counts some shares as well.
-    pub fn add(&mut self, shares: f64, price: f64, stop: Option<f64>) {
-        let dollars = (shares * price).abs();
-        if shares > 0.0 {
+    pub fn add(&mut self, shares: f64, price: f64, stops: &[Stop]) {
+        self.count((shares * price).abs(), shares, price, 1.0, stops);
+    }
+
+    /// A stop counts for as much as it gets out of, and the rest has none. `price` is that of one of
+    /// them, and `each` is how many shares that is.
+    fn count(&mut self, dollars: f64, quantity: f64, price: f64, each: f64, stops: &[Stop]) {
+        if quantity > 0.0 {
             self.long += dollars;
         } else {
             self.short += dollars;
         }
-        match stop {
-            Some(stop) => self.at_stops += ((price - stop) * shares).max(0.0),
-            None => self.without_stop += dollars,
+        let all = quantity.abs();
+        let mut left = all;
+        for stop in stops {
+            let part = stop.quantity.min(left);
+            left -= part;
+            let lost = (price - stop.price * each) * part * quantity.signum();
+            self.at_stops += lost.max(0.0);
+        }
+        // Parts of a share do not always add up to all of it.
+        if left > all * 1e-9 {
+            self.without_stop += dollars * left / all;
         }
     }
 

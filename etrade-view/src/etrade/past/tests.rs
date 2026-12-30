@@ -33,6 +33,7 @@ fn held(symbol: &str, quantity: f64, price: f64, bought: i64) -> Position {
             gain: Some(7.0),
         }],
         stop: None,
+        stops: vec![],
     }
 }
 
@@ -187,22 +188,22 @@ fn ends_where_something_is_not_certain() {
 
 #[test]
 fn goes_on_after_the_login_with_the_stops_that_wait() {
-    let mut position = held("AAA", 10.0, 100.0, 900);
-    position.stop = Some(90.0);
-    let mut account = account(50.0, vec![position]);
+    let mut account = account(50.0, vec![held("AAA", 10.0, 100.0, 900)]);
     account.orders = Some(vec![OpenOrder {
         id: 1,
         status: "OPEN".into(),
         placed_at: Some(ago(3)),
         symbol: "AAA".into(),
         is_option: false,
+        option: None,
         action: "SELL".into(),
-        quantity: 10.0,
+        quantity: 8.0,
         filled: 0.0,
         limit: None,
         stop: Some(90.0),
         until_cancelled: true,
     }]);
+    account.note_stops();
     let days: &[f64] = &[98.0, 99.0, 100.0, 104.0, 105.0];
     let days: Vec<_> = days.iter().map(|price| (*price, 1.0)).collect();
     let prices = prices(&[("AAA", &days)]);
@@ -222,10 +223,10 @@ fn goes_on_after_the_login_with_the_stops_that_wait() {
         told,
         [
             (1_030.0, 0.0, 980.0),
-            (1_040.0, 90.0, 0.0),
-            (1_050.0, 100.0, 0.0),
-            (1_090.0, 140.0, 0.0),
-            (1_100.0, 150.0, 0.0)
+            (1_040.0, 72.0, 198.0),
+            (1_050.0, 80.0, 200.0),
+            (1_090.0, 112.0, 208.0),
+            (1_100.0, 120.0, 210.0)
         ]
     );
     let mut now = account.clone();
