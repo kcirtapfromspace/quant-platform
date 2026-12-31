@@ -709,10 +709,7 @@ impl Trader {
                 let Some(receipt) = receipt else {
                     return self.note_end(placed, Progress::Done, None, None);
                 };
-                let mut paid = USDC.amount(receipt.received(USDC.address, self.me)?);
-                for (token, price) in TOKENS.into_iter().zip(seen.prices) {
-                    paid += token.amount(receipt.received(token.address, self.me)?) * price;
-                }
+                let paid = gmx::brought(&receipt, self.me, &seen.prices)?;
                 (Progress::Done, None, Some(paid))
             }
             Some(Outcome::Withdrawn(_)) if matches!(placed.change, Change::Open(_)) => {
@@ -851,6 +848,8 @@ pub(in crate::trader) mod tests {
         /// Dollars in a short position with as much behind it, and in an order that opens one.
         pub bet: Option<u128>,
         pub opening: Option<u128>,
+        /// What somebody took out of what is behind it, in the smallest unit.
+        pub taken_out: u128,
         /// When it was opened, by the clock of the chain, which stands at `time`.
         pub bet_at: u128,
         /// The price at which it was opened.
@@ -880,7 +879,7 @@ pub(in crate::trader) mod tests {
         /// GMX's notes about the order.
         pub notes: Vec<Value>,
         /// What a transaction paid to the wallet, in dollars.
-        paid: u128,
+        pub paid: u128,
         pub sent: Vec<String>,
     }
 
@@ -897,6 +896,7 @@ pub(in crate::trader) mod tests {
             positions: 1,
             bet: None,
             opening: None,
+            taken_out: 0,
             bet_at: 70,
             entry: ETHER_PRICE as u128,
             time: 100,
@@ -1027,7 +1027,10 @@ pub(in crate::trader) mod tests {
             if let Some(size) = chain.bet {
                 let tokens = size * 10u128.pow(18) / chain.entry;
                 let twin = chain.twin.then_some((WETH.address, tokens));
-                for (behind, units) in twin.into_iter().chain([(USDC.address, size * 1_000_000)]) {
+                for (behind, units) in twin
+                    .into_iter()
+                    .chain([(USDC.address, size * 1_000_000 - chain.taken_out)])
+                {
                     list.extend([me.word(), MARKET.word(), behind.word()]);
                     list.extend([dollars(size), uint(tokens), uint(units)]);
                     list.extend([uint(0); 8]);
@@ -1123,8 +1126,12 @@ pub(in crate::trader) mod tests {
             let mut seen = self.trader.look(block).await.unwrap();
             let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, block).await;
             let counted = self.trader.count_bets(&mut seen, &look).is_ok();
+            let paid = self.trader.paid_for_ended(&seen, counted, block).await;
             if counted {
-                self.trader.account_for(&seen, None, &mut 0).unwrap();
+                let paid = paid.unwrap_or_default();
+                (self.trader)
+                    .account_for(&seen, None, &paid, block, &mut 0)
+                    .unwrap();
             }
             let sent = self
                 .trader

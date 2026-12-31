@@ -37,7 +37,7 @@ use crate::{
     prices::Coinbase,
     uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, ROUTER, USDC, WBTC, WETH},
 };
-use bets::Bets;
+use bets::{Bets, Paid};
 use moments::{coin_of, MomentLimits, MomentView, Open};
 use positions::{ChangeView, Known, PositionView};
 
@@ -468,10 +468,15 @@ impl Trader {
         let before = doubt.before(seen.prices);
         let look = gmx::look(&self.node, self.me, &seen.prices, block).await;
         let counted = self.count_bets(&mut seen, &look);
+        let paid = self.paid_for_ended(&seen, counted.is_ok(), block).await;
         if counted.is_ok() {
-            self.account_for(&seen, before, &mut doubt.losses)?;
+            let paid = paid.unwrap_or_else(|error| {
+                warn!("nobody says what its bets brought: {error:#}");
+                Paid::default()
+            });
+            self.account_for(&seen, before, &paid, block, &mut doubt.losses)?;
         } else {
-            self.watch_blindly(&seen, &mut doubt.losses)?;
+            self.watch_blindly(&seen, paid, &mut doubt.losses)?;
         }
         self.set_apart(&mut seen)?;
         if self
@@ -580,7 +585,15 @@ impl Trader {
     }
 
     /// Follows the value, and stops when too much is lost. `before` are the prices of the last look.
-    fn account_for(&self, seen: &Seen, before: Option<AllPrices>, losses: &mut u32) -> Result<()> {
+    /// `paid` is for the bets that are over since then.
+    fn account_for(
+        &self,
+        seen: &Seen,
+        before: Option<AllPrices>,
+        paid: &Paid,
+        block: u64,
+        losses: &mut u32,
+    ) -> Result<()> {
         let (mut book, value) = (self.book(), seen.value());
         let mut start: f64 = book.fact("start")?.unwrap_or(value);
         let mut highest: f64 = book.fact("highest")?.unwrap_or(value);
@@ -606,9 +619,12 @@ impl Trader {
             start -= taken;
             highest *= (1.0 - taken / whole).max(0.0);
         }
+        // What a bet brought in the end is a gain or a loss. All else that came or went is not.
+        let ended = bets.take_ended(paid);
         let costs = seen.bets.costs_since(&bets, &seen.prices);
+        let costs = costs.or(ended.map(|_| bets::COSTS));
         if let Some(has) = known.filter(|has| costs.is_some() || *has != seen.has) {
-            let before = Seen { has, bets, ..*seen }.value();
+            let before = Seen { has, bets, ..*seen }.value() + ended.unwrap_or(0.0);
             // An order of the program turned dollars into a bet or back.
             if costs.is_some_and(|costs| (value - before).abs() <= costs) {
                 info!(
@@ -634,6 +650,7 @@ impl Trader {
             ("bets", seen.bets.write()),
             ("start", start.to_string()),
             ("highest", highest.to_string()),
+            ("counted_at", block.to_string()),
         ])?;
 
         self.stop_if_lost(&book, value, highest, losses)?;
@@ -669,18 +686,26 @@ impl Trader {
 
     /// While its bets cannot be seen: all that the wallet had at the last look, at the prices of now.
     /// What came or went since then is money that the owner moves or that is on its way to GMX or
-    /// back. Neither is a loss.
-    fn watch_blindly(&self, seen: &Seen, losses: &mut u32) -> Result<()> {
+    /// back. Neither is a loss. A bet that GMX has `paid` for no longer moves with the price.
+    fn watch_blindly(&self, seen: &Seen, paid: Result<Paid>, losses: &mut u32) -> Result<()> {
         let book = self.book();
         let (has, bets): (Option<String>, Option<String>) =
             (book.fact("balances")?, book.fact("bets")?);
         let has = has.and_then(|text| Balances::read(&text));
         let bets = bets.and_then(|text| Bets::read(&text));
         let highest: Option<f64> = book.fact("highest")?;
-        let (Some(has), Some(bets), Some(highest)) = (has, bets, highest) else {
+        let (Some(has), Some(mut bets), Some(highest)) = (has, bets, highest) else {
             return Ok(());
         };
-        let value = Seen { has, bets, ..*seen }.value();
+        let ended = match paid {
+            Ok(paid) => bets.take_ended(&paid).unwrap_or(0.0),
+            // Nobody can say whether the dollars that came are from a bet that is over.
+            Err(_) => {
+                let came = USDC.amount(seen.has.cash.saturating_sub(has.cash));
+                bets.at_best(came, &seen.prices) - bets.value(&seen.prices)
+            }
+        };
+        let value = Seen { has, bets, ..*seen }.value() + ended;
         self.stop_if_lost(&book, value, highest, losses)
     }
 
@@ -1231,7 +1256,8 @@ mod tests {
     }
 
     fn look(trader: &Trader, seen: Seen, losses: &mut u32) -> Option<StopReason> {
-        trader.account_for(&seen, None, losses).unwrap();
+        let paid = Paid::default();
+        trader.account_for(&seen, None, &paid, 9, losses).unwrap();
         trader.book().stopped().unwrap().map(|stop| stop.by)
     }
 
@@ -1257,7 +1283,8 @@ mod tests {
                 *at = at.checked_sub(APART).unwrap();
             }
             let before = doubt.before(seen.prices);
-            trader.account_for(&seen, before, &mut losses).unwrap();
+            let paid = Paid::default();
+            (trader.account_for(&seen, before, &paid, 9, &mut losses)).unwrap();
             let highest: f64 = trader.book().fact("highest").unwrap().unwrap();
             assert_eq!(trader.book().stopped().unwrap(), None);
             highest.round()

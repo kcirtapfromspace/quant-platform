@@ -13,7 +13,7 @@ use quant_strategy::coins::{
 };
 use quant_strategy::hourly::{
     self, wallet_is_off, wallet_shares, wave, wave_is_off, HourlyRule, BREAKOUTS, HOURLY_COINS,
-    WALLET_BOTH, WALLET_LONGS, WAVE,
+    MORE, WALLET_BOTH, WALLET_LONGS, WALLET_MORE, WAVE,
 };
 use rusqlite::OptionalExtension;
 use serde::Serializer;
@@ -412,9 +412,11 @@ fn write_target(file: &Connection, until: Until, target: &Target) -> rusqlite::R
 enum Rule {
     Daily(CoinRule),
     Wave,
-    /// That of the real wallet, to see what bets on falling prices would bring it.
+    /// That of the real wallet, to see what bets on falling prices would bring it, and what
+    /// [`MORE`] of everything would.
     Wallet {
         shorts: bool,
+        more: bool,
     },
     /// Asks a person, see [`moments`].
     Moments,
@@ -502,10 +504,12 @@ pub(super) fn open(
         };
         (Rule::Daily(rule), about)
     });
+    let wallet = |shorts, more| Rule::Wallet { shorts, more };
     let hourly = [
         (Rule::Wave, WAVE),
-        (Rule::Wallet { shorts: false }, WALLET_LONGS),
-        (Rule::Wallet { shorts: true }, WALLET_BOTH),
+        (wallet(false, false), WALLET_LONGS),
+        (wallet(true, false), WALLET_BOTH),
+        (wallet(true, true), WALLET_MORE),
         (Rule::Moments, BREAKOUTS),
     ];
     let hourly = hourly.map(|(kind, rule)| (kind, About::from(rule)));
@@ -690,14 +694,25 @@ impl Runner {
                 }
                 let mut closes = hourly_closes(&hours.coins);
                 Ok(Some(match self.rule {
-                    Rule::Wallet { shorts } => {
+                    Rule::Wallet { shorts, more } => {
                         closes.truncate(COINS.len());
-                        Plan {
+                        let shares = wallet_shares(&closes, shorts);
+                        let plan = Plan {
                             until,
                             coins: &COINS,
-                            shares: wallet_shares(&closes, shorts),
+                            shares,
                             is_off: wallet_is_off,
                             opens: |share| wallet_is_off(share, 0.0),
+                        };
+                        if !more {
+                            return Ok(Some(plan));
+                        }
+                        // It trades as often: what is far off grows with the positions.
+                        Plan {
+                            shares: plan.shares.iter().map(|share| share * MORE).collect(),
+                            is_off: |share, held| wallet_is_off(share / MORE, held / MORE),
+                            opens: |share| wallet_is_off(share / MORE, 0.0),
+                            ..plan
                         }
                     }
                     _ => Plan {

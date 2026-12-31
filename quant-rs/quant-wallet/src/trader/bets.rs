@@ -23,8 +23,9 @@ const SMALLEST_BET: f64 = 5.0;
 pub(super) const FREE: f64 = 3.0;
 /// What the wallet can lose or gain while an order is done. More is money that the owner moves.
 /// First in dollars, for the fees. Then of the dollars that an order moves, because the price moves
-/// too. A bet that is over can have ended at its stop while nobody looked, at quite another price.
-const COSTS: f64 = 2.0;
+/// too. A bet that is over can have ended at its stop while nobody looked, at quite another price:
+/// that is only for when GMX's notes do not say what it paid.
+pub(super) const COSTS: f64 = 2.0;
 const MOVES: f64 = 0.05;
 const JUMPS: f64 = 0.5;
 
@@ -138,6 +139,33 @@ impl Bets {
         worth
     }
 
+    /// Leaves out the bets that are over, and says what GMX paid for them. Missing if none is.
+    pub fn take_ended(&mut self, paid: &Paid) -> Option<f64> {
+        let mut all = None;
+        for (bet, paid) in self.held.iter_mut().zip(paid) {
+            if let Some(paid) = paid.filter(|_| bet.take().is_some()) {
+                *all.get_or_insert(0.0) += paid;
+            }
+        }
+        all
+    }
+
+    /// What the bets and `came` are worth at best, if nobody knows which of them are over. The dollars
+    /// that came can be from those, but not from one that is still there. Anybody can send some to the
+    /// wallet, so more than a bet can bring counts for nothing.
+    pub fn at_best(&self, came: f64, prices: &AllPrices) -> f64 {
+        let without = |over: usize| {
+            let (mut left, mut brought) = (*self, 0.0);
+            for (coin, bet) in left.held.iter_mut().enumerate() {
+                if let Some(bet) = bet.take_if(|_| over >> coin & 1 == 1) {
+                    brought += bet.brings.max(0.0) * (1.0 + JUMPS);
+                }
+            }
+            left.value(prices) + came.min(brought)
+        };
+        (0..1 << COINS.len()).map(without).fold(f64::MIN, f64::max)
+    }
+
     pub fn write(&self) -> String {
         let mut parts = vec![self.waits.to_string()];
         parts.extend([self.orders, self.ever].map(|count| count.to_string()));
@@ -182,14 +210,21 @@ impl Bets {
     }
 }
 
+/// What GMX paid for the bet on each coin that is over since the last count. Missing if it is not
+/// over, or if GMX's notes do not say so.
+pub(super) type Paid = [Option<f64>; COINS.len()];
+
 fn worth_a_bet(dollars: f64) -> Option<f64> {
     (dollars >= SMALLEST_BET).then_some(dollars)
 }
 
 /// Whether a position is as the orders of the program left it. Whoever adds to one, or opens it
-/// again, gives it a new time.
+/// again, gives it a new time. Whoever takes out dollars leaves less behind it.
 fn is_as_left(position: &Position, bet: &OwnBet) -> bool {
     (bet.entered_at.is_none_or(|at| at == position.entered_at))
+        && (bet
+            .deposit
+            .is_none_or(|deposit| deposit == position.deposit))
         && bet.sizes.contains(&position.units)
 }
 
@@ -283,7 +318,8 @@ impl Trader {
                     bets.taken[coin] = true;
                     continue;
                 }
-                book.count_bet(key, position.units, position.entered_at)?;
+                let (units, at) = (position.units, position.entered_at);
+                book.count_bet(key, units, at, position.deposit)?;
             }
             bets.held[coin] = Some(Bet::of(position));
         }
@@ -304,6 +340,41 @@ impl Trader {
         }
         seen.bets = bets;
         trouble.map_or(Ok(()), Err)
+    }
+
+    /// What the bets brought that are over since the last count, by GMX's own notes. While GMX does
+    /// not say what the wallet has there, all of them can be.
+    pub(super) async fn paid_for_ended(
+        &self,
+        seen: &Seen,
+        counted: bool,
+        block: u64,
+    ) -> Result<Paid> {
+        let (bets, from): (Option<String>, Option<u64>) = {
+            let book = self.book();
+            (book.fact("bets")?, book.fact("counted_at")?)
+        };
+        let mut paid = Paid::default();
+        let Some(bets) = bets.and_then(|text| Bets::read(&text)) else {
+            return Ok(paid);
+        };
+        for (coin, bet) in bets.held.iter().enumerate() {
+            let Some(bet) = bet else { continue };
+            if counted && (seen.bets.held[coin].is_some() || seen.bets.taken[coin]) {
+                continue;
+            }
+            let from = from.context("nobody wrote down when the bets were counted")? + 1;
+            ensure!(
+                block.saturating_sub(from) <= DAY_OF_BLOCKS,
+                "the last count of the bets is too long ago to search for their end"
+            );
+            if from <= block {
+                let key = self.opening(coin, bet.long, 0.0, seen).key();
+                let blocks = (from, block);
+                paid[coin] = gmx::paid(&self.node, self.me, key, &seen.prices, blocks).await?;
+            }
+        }
+        Ok(paid)
     }
 
     // ── What the rule wants ───────────────────────────────────────────────────
@@ -588,7 +659,34 @@ mod tests {
         super::positions::tests::{gmx_note, pretend, Pretend, ORDER},
         *,
     };
-    use crate::book::{End, Progress};
+    use crate::{
+        book::{End, Progress},
+        chain::{from_hex, uint},
+    };
+
+    /// What GMX writes about a position that got smaller, with the dollars that are left of it. As in
+    /// the chain, each number comes before its name.
+    fn gmx_position(key: &[u8], left: u128) -> Vec<u8> {
+        let named = |name: &str, value: Word| {
+            let mut text = name.as_bytes().to_vec();
+            text.resize(32, 0);
+            [
+                uint(64).to_vec(),
+                value.to_vec(),
+                uint(name.len() as u128).to_vec(),
+                text,
+            ]
+            .concat()
+        };
+        let left = uint(left * 10u128.pow(30));
+        let key: Word = key.try_into().unwrap();
+        [
+            named("sizeInUsd", left),
+            named("sizeDeltaUsd", uint(7)),
+            named("positionKey", key),
+        ]
+        .concat()
+    }
 
     impl Pretend {
         /// The wallet of the tests without the owner's position: $20 of ether and $50.
@@ -654,6 +752,21 @@ mod tests {
             wallet.chain().orders = vec![(ORDER, true)];
             wallet.trader.book().note_done("ETH").unwrap();
             wallet
+        }
+
+        /// GMX closes the bet and pays this many dollars, whoever wanted it.
+        async fn ended(&self, dollars: u128) {
+            let key = from_hex(&self.bet_key().await).unwrap();
+            let mut chain = self.chain();
+            chain.block += 1;
+            let mut note = gmx_note("PositionDecrease", &gmx_position(&key, 0));
+            note["blockNumber"] = format!("{:#x}", chain.block).into();
+            // One of the owner's ended in the same block. Each transaction pays the same.
+            let mut other = note.clone();
+            other["data"] = hex(&gmx_position(&[7; 32], 0)).into();
+            chain.notes.extend([other, note]);
+            (chain.bet, chain.orders, chain.paid) = (None, Vec::new(), dollars);
+            chain.cash += dollars * 1_000_000;
         }
 
         fn bets(&self) -> Vec<OwnBet> {
@@ -807,7 +920,7 @@ mod tests {
             (book.ask_by_rule(("0xbb", "BTC", false), Change::Open(9.0), now())).unwrap();
             let id = book.changes(1).unwrap()[0].id;
             (book.end_change(id, Progress::Failed, None, None, now())).unwrap();
-            book.count_bet("0xbb", 9, 60).unwrap();
+            book.count_bet("0xbb", 9, 60, 9).unwrap();
         }
         let look = async || {
             let mut seen = wallet.trader.look(9).await.unwrap();
@@ -1313,7 +1426,8 @@ mod tests {
         assert!(trader.count_bets(&mut seen, &blind).is_err());
         let look = |seen: &Seen| {
             let mut losses = 2;
-            trader.watch_blindly(seen, &mut losses).unwrap();
+            let paid = Ok(Paid::default());
+            trader.watch_blindly(seen, paid, &mut losses).unwrap();
             trader.book().stopped().unwrap().is_some()
         };
         assert!(!look(&seen));
@@ -1330,6 +1444,118 @@ mod tests {
         // The short loses more than the ether gains.
         seen.prices[ETHER] = 8_000.0;
         assert!(look(&seen));
+    }
+
+    #[tokio::test]
+    async fn a_bet_that_ended_unseen_loses_no_more_when_the_price_goes_on() {
+        let wallet = Pretend::with_a_bet(35).await;
+        assert!(wallet.tend().await);
+        let trader = &wallet.trader;
+        let blind = Err(anyhow::anyhow!("GMX does not answer"));
+        let look = |seen: &Seen, paid: Result<Paid>| {
+            let mut losses = 2;
+            trader.watch_blindly(seen, paid, &mut losses).unwrap();
+            let is_lost = trader.book().stopped().unwrap().is_some();
+            trader.book().resume(70.0).unwrap();
+            is_lost
+        };
+        // Its stop brought $28, and then the price went on. With the short it would be a loss.
+        wallet.ended(28).await;
+        let block = wallet.chain().block;
+        let mut seen = trader.look(block).await.unwrap();
+        seen.prices[ETHER] = 5_000.0;
+        assert!(trader.count_bets(&mut seen, &blind).is_err());
+        let paid = trader.paid_for_ended(&seen, false, block).await.unwrap();
+        assert_eq!(paid, [None, Some(28.0)]);
+        assert!(!look(&seen, Ok(paid)));
+        assert!(look(&seen, Ok(Paid::default())));
+        // While nobody says where dollars came from, as many as a bet can bring prove no loss.
+        wallet.chain().is_busy = true;
+        let unknown = trader.paid_for_ended(&seen, false, block).await;
+        assert!(unknown.is_err() && !look(&seen, unknown));
+        // A cent that somebody sends does not hide one: $15, $36 of ether and $7 in the short are left
+        // of $80. The $28 of a stop do.
+        for (cents, is_lost) in [(0, true), (1, true), (2_800, false)] {
+            let mut other = seen;
+            other.prices[ETHER] = 3_600.0;
+            other.has.cash = seen.has.cash - 28_000_000 + cents * 10_000;
+            trader.book().note("highest", 80.0).unwrap();
+            let busy = Err(anyhow::anyhow!("busy"));
+            assert_eq!(look(&other, busy), is_lost, "{cents}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bet_that_only_got_smaller_is_not_over() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        wallet.ended(20).await;
+        let last = wallet.chain().notes.len() - 1;
+        let data = gmx_position(&from_hex(&wallet.bet_key().await).unwrap(), 14);
+        wallet.chain().notes[last]["data"] = hex(&data).into();
+        let block = wallet.chain().block;
+        let seen = wallet.trader.look(block).await.unwrap();
+        let paid = wallet.trader.paid_for_ended(&seen, false, block).await;
+        assert!(paid.unwrap_err().to_string().contains("smaller"));
+    }
+
+    #[test]
+    fn dollars_that_came_are_from_a_bet_that_is_over_or_from_nobody() {
+        let bet = |brings: f64| {
+            Some(Bet {
+                key: [0; 32],
+                long: false,
+                units: 1,
+                brings,
+                price: 100.0,
+                per_dollar: -brings / 100.0,
+            })
+        };
+        let bets = Bets {
+            held: [bet(40.0), bet(20.0)],
+            ..Bets::default()
+        };
+        let near = |came: f64, prices: AllPrices, best: f64| {
+            let is = bets.at_best(came, &prices);
+            assert!((is - best).abs() < 1e-9, "{is} and not {best}");
+        };
+        let same = [100.0; 2];
+        // Without any, all of them are still there.
+        near(0.0, same, 60.0);
+        near(0.01, same, 60.0);
+        // $30 are at most from the smaller one, which can have gained.
+        near(30.0, same, 70.0);
+        near(1_000.0, same, 90.0);
+        // Both lose half of it, and one ended before that: at best the smaller one, with a gain.
+        near(32.0, [150.0; 2], 50.0);
+        near(0.01, [150.0; 2], 30.0);
+    }
+
+    #[tokio::test]
+    async fn what_a_bet_brought_is_told_from_what_the_owner_takes_out_with_it() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        // The owner closes it for $33, and takes $10 out of the wallet before the next look.
+        wallet.ended(33).await;
+        wallet.chain().cash -= 10_000_000;
+        wallet.tend().await;
+        let view = wallet.trader.view();
+        assert!((view.value - 58.0).abs() < 1e-6, "{view:?}");
+        assert!((view.start - 60.0).abs() < 1e-6, "{view:?}");
+        assert!((view.drawdown - 2.0 / 70.0).abs() < 1e-6, "{view:?}");
+    }
+
+    #[tokio::test]
+    async fn whoever_takes_dollars_out_of_a_bet_takes_it_over() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.bets()[0].deposit, Some(35_000_000));
+        wallet.chain().taken_out = 15_000_000;
+        wallet.wants(0.0);
+        // It is neither closed nor changed any more.
+        assert!(!wallet.tend().await);
+        assert!(wallet.bets().is_empty());
+        assert!(!wallet.trader.view().positions.unwrap()[0].by_rule);
     }
 
     #[tokio::test]

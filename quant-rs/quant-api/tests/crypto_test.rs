@@ -1639,32 +1639,37 @@ async fn the_wave_follows_every_hour_and_trades_it_once() {
 
 #[tokio::test]
 async fn the_rule_of_the_wallet_turns_with_the_price_only_where_it_may_bet_on_a_fall() {
-    const KEYS: [&str; 2] = ["wallet-longs", "wallet-both"];
+    const KEYS: [&str; 3] = ["wallet-longs", "wallet-both", "wallet-more"];
     let mut gmx = begin_with(new_state_with_strategies, true).await;
-    let both_have = |view: &Value, orders: [usize; 2]| {
+    let all_have = |view: &Value, orders: [usize; 3]| {
         KEYS.into_iter().zip(orders).all(|(key, orders)| {
             let it = strategy(view, key);
             it["decided"].is_string() && len(&it["orders"]) == orders
         })
     };
-    let view = gmx.until(|view| both_have(view, [1, 1])).await;
+    let view = gmx.until(|view| all_have(view, [1, 1, 1])).await;
     let mut long = 0.0;
     for key in KEYS {
         let it = strategy(&view, key);
         assert_eq!(it["every"], "hour");
-        // Only the coins of the wallet, and nothing is borrowed.
+        // Only the coins of the wallet, and nothing is borrowed but by the last one.
         assert_eq!(len(&it["targets"]), 2, "{key}");
-        long = number(&it["targets"][0]["share"]);
+        let times = if key == KEYS[2] { 1.5 } else { 1.0 };
+        let share = number(&it["targets"][0]["share"]);
+        if key == KEYS[0] {
+            long = share;
+        }
         assert!((0.2..=1.0).contains(&long), "{key} {long}");
+        assert!((share - times * long).abs() < 1e-9, "{key} {share}");
         assert_eq!(it["positions"][0]["side"], "long");
-        near(&it["positions"][0]["size"], long * 5_000.0);
+        near(&it["positions"][0]["size"], share * 5_000.0);
     }
 
     gmx.gmx.breaks_out.store(false, Ordering::Relaxed);
     gmx.gmx.falls.store(true, Ordering::Relaxed);
     gmx.decided_an_hour_ago(&KEYS);
     gmx.restart();
-    let view = gmx.until(|view| both_have(view, [2, 3])).await;
+    let view = gmx.until(|view| all_have(view, [2, 3, 3])).await;
     let longs = strategy(&view, KEYS[0]);
     assert_eq!(len(&longs["positions"]), 0);
     assert_eq!(longs["targets"][0]["share"], 0.0);
@@ -1675,6 +1680,8 @@ async fn the_rule_of_the_wallet_turns_with_the_price_only_where_it_may_bet_on_a_
     let value = number(&both["account"]["value"]);
     let size = number(&both["positions"][0]["size"]);
     assert!((size / value + short).abs() < 0.01, "{size} of {value}");
+    let more = number(&strategy(&view, KEYS[2])["targets"][0]["share"]);
+    assert!((more - 1.5 * short).abs() < 1e-9, "{more}");
     // It gets out when the price turns, and says where that is.
     let out = &both["positions"][0]["way_out"];
     assert_eq!(out["below"], false);

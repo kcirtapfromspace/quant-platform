@@ -79,6 +79,21 @@ pub const WALLET_BOTH: HourlyRule = HourlyRule {
     since: WALLET_SINCE,
 };
 
+/// The same rule with borrowed money, to see whether that brings what past prices say.
+pub const WALLET_MORE: HourlyRule = HourlyRule {
+    key: "wallet-more",
+    name: "Wallet rule, one and a half times as large",
+    rule:
+        "The same as the wallet rule with shorts, but every position is one and a half times as \
+           large, up to one and a half times the account. What is more than the account is borrowed.",
+    tested: "In past prices it grew by 32% to 37% a year from 2024 to 2026, with a largest fall of \
+             19%. Twice as large failed: a fall of half the account within a year was too likely. \
+             This is not proven.",
+    since: WALLET_SINCE,
+};
+/// How many times as large its positions are. Chosen with prices of 2020 to 2023.
+pub const MORE: f64 = 1.5;
+
 const WALLET_SINCE: NaiveDate = NaiveDate::from_ymd_opt(2027, 1, 1).expect("a valid day");
 
 /// One hour of prices.

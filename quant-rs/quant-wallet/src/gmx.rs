@@ -228,8 +228,8 @@ pub struct Position {
     collateral: &'static Token,
     /// The size in GMX's units.
     pub units: u128,
-    /// The collateral, in its smallest unit.
-    deposit: u128,
+    /// The collateral, in its smallest unit. Only an order changes it.
+    pub deposit: u128,
 }
 
 /// An order at GMX, also one without a position.
@@ -1176,6 +1176,59 @@ pub async fn order_from(
         }
     }
     Ok(None)
+}
+
+/// What a transaction brought to the wallet, in dollars.
+pub fn brought(receipt: &Receipt, me: Address, prices: &AllPrices) -> Result<f64> {
+    let mut brought = USDC.amount(receipt.received(USDC.address, me)?);
+    for (token, price) in [&WBTC, &WETH].into_iter().zip(prices) {
+        brought += token.amount(receipt.received(token.address, me)?) * price;
+    }
+    Ok(brought)
+}
+
+/// A number that GMX's note gives by name. Before the name are its length and, before that, the number.
+fn number_in(data: &[u8], name: &str) -> Option<Word> {
+    let words: Vec<&[u8]> = data.chunks_exact(32).collect();
+    let mut wanted = [0; 32];
+    wanted[..name.len()].copy_from_slice(name.as_bytes());
+    let named = |three: &&[&[u8]]| three[2] == wanted && three[1] == uint(name.len() as u128);
+    let found = words.windows(3).find(named)?;
+    found[0].try_into().ok()
+}
+
+/// What GMX paid for a position that ended between two blocks, with all that it paid for parts of it
+/// there. Missing if nothing happened to it. Fails if some of it is left.
+pub async fn paid(
+    node: &Node,
+    me: Address,
+    position: Word,
+    prices: &AllPrices,
+    blocks: (u64, u64),
+) -> Result<Option<f64>> {
+    let topics = [None, Some(keccak(b"PositionDecrease")), Some(me.word())];
+    let (mut paid, mut left) = (None, uint(0));
+    for note in node.notes(EVENTS, &topics, blocks).await? {
+        let data = crate::chain::from_hex(note["data"].as_str().unwrap_or_default())?;
+        if !data.chunks(32).any(|word| word == position) {
+            continue;
+        }
+        left = number_in(&data, "sizeInUsd").context("GMX does not say what is left")?;
+        let hash = note["transactionHash"].as_str();
+        let hash = hash.context("the node sent a note without its transaction")?;
+        let receipt = self::receipt(node, hash).await?;
+        *paid.get_or_insert(0.0) += brought(&receipt, me, prices)?;
+    }
+    ensure!(
+        left == uint(0),
+        "GMX made a position smaller, and did not end it"
+    );
+    Ok(paid)
+}
+
+async fn receipt(node: &Node, hash: &str) -> Result<Receipt> {
+    let receipt = node.receipt(hash).await?;
+    receipt.context("the node has no receipt for what GMX did")
 }
 
 /// What happened to an order between two blocks. Missing if nothing did. A public node refuses to

@@ -48,11 +48,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_change_at_a_time ON changes (position)
     WHERE state = 'asked';
 CREATE TABLE IF NOT EXISTS bets (
     position TEXT PRIMARY KEY, symbol TEXT NOT NULL, sizes TEXT NOT NULL,
-    entered_at INTEGER
+    entered_at INTEGER, deposit TEXT
 );";
 /// What a transaction is for, and who wanted a change. Files from before there were such things do
 /// not have these.
-const LATER_COLUMNS: [(&str, &str, &str); 3] = [
+const LATER_COLUMNS: [(&str, &str, &str); 4] = [
+    (
+        "bets",
+        "deposit",
+        "ALTER TABLE bets ADD COLUMN deposit TEXT",
+    ),
     (
         "sent",
         "moment",
@@ -221,6 +226,8 @@ pub struct OwnBet {
     /// When GMX says that it was opened or added to for the last time, in seconds. Missing until it
     /// was seen after that.
     pub entered_at: Option<i64>,
+    /// What is behind it, in the smallest unit. Missing until it was seen after an order.
+    pub deposit: Option<u128>,
 }
 
 /// Something that the owner or the rule wants of a position on GMX, and what became of it.
@@ -804,7 +811,7 @@ impl Book {
 
     /// The positions on GMX that belong to the program.
     pub fn bets(&self) -> Result<Vec<OwnBet>> {
-        let query = "SELECT position, symbol, sizes, entered_at FROM bets";
+        let query = "SELECT position, symbol, sizes, entered_at, deposit FROM bets";
         let mut query = self.file.prepare(query)?;
         let bets = query.query_map([], |row| {
             let sizes = read_sizes(&row.get::<_, String>(2)?);
@@ -813,15 +820,23 @@ impl Book {
                 symbol: row.get(1)?,
                 sizes: sizes.ok_or(rusqlite::Error::InvalidQuery)?,
                 entered_at: row.get(3)?,
+                deposit: (row.get::<_, Option<String>>(4)?).and_then(|text| text.parse().ok()),
             })
         })?;
         Ok(bets.collect::<Result<_, _>>()?)
     }
 
     /// What the chain says of it now.
-    pub fn count_bet(&self, position: &str, units: u128, entered_at: i64) -> Result<()> {
-        let change = "UPDATE bets SET sizes = ?2, entered_at = ?3 WHERE position = ?1";
-        let values = params![position, units.to_string(), entered_at];
+    pub fn count_bet(
+        &self,
+        position: &str,
+        units: u128,
+        entered_at: i64,
+        deposit: u128,
+    ) -> Result<()> {
+        let change = "UPDATE bets SET sizes = ?2, entered_at = ?3, deposit = ?4
+                      WHERE position = ?1";
+        let values = params![position, units.to_string(), entered_at, deposit.to_string()];
         self.file.execute(change, values)?;
         Ok(())
     }
@@ -1036,8 +1051,10 @@ fn resize_bet(file: &Connection, id: i64, sure: bool) -> Result<()> {
     sizes.sort_unstable();
     sizes.dedup();
     let sizes: Vec<String> = sizes.iter().map(u128::to_string).collect();
-    // An opening gives the position a new time, which the next look finds out.
-    let change = "UPDATE bets SET sizes = ?2, entered_at = iif(?3, NULL, entered_at)
+    // An opening gives the position a new time, and every order changes what is behind it. The next
+    // look finds both out.
+    let change =
+        "UPDATE bets SET sizes = ?2, entered_at = iif(?3, NULL, entered_at), deposit = NULL
                   WHERE position = ?1";
     file.execute(change, params![position, sizes.join(" "), kind == "open"])?;
     Ok(())
@@ -1385,6 +1402,24 @@ mod tests {
     }
 
     #[test]
+    fn a_bet_of_the_first_version_is_still_known() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let old = Connection::open(folder.path().join("wallet.db")).unwrap();
+        let made = "CREATE TABLE bets (position TEXT PRIMARY KEY, symbol TEXT NOT NULL,
+                        sizes TEXT NOT NULL, entered_at INTEGER);
+                    INSERT INTO bets VALUES ('0xcc', 'ETH', '7', 60);";
+        old.execute_batch(made).unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let bet = book(&folder).bets().unwrap().remove(0);
+            assert_eq!(
+                (bet.sizes, bet.entered_at, bet.deposit),
+                (vec![7], Some(60), None)
+            );
+        }
+    }
+
+    #[test]
     fn every_order_says_which_sizes_a_bet_can_have() {
         let folder = tempfile::TempDir::new().unwrap();
         let mut book = book(&folder);
@@ -1408,16 +1443,18 @@ mod tests {
             book.bets().unwrap()[0].sizes.clone()
         }
         assert_eq!(does(&mut book, Change::Open(7.0), false), [0, seven]);
-        book.count_bet("0xcc", seven, 60).unwrap();
+        book.count_bet("0xcc", seven, 60, 7).unwrap();
         assert_eq!(does(&mut book, Change::Stop(9.0), true), [seven]);
         assert_eq!(book.bets().unwrap()[0].entered_at, Some(60));
+        assert_eq!(book.bets().unwrap()[0].deposit, Some(7));
         // What was there can have ended at its stop just before.
         assert_eq!(
             does(&mut book, Change::Open(5.0), true),
             [five, seven + five]
         );
         assert_eq!(book.bets().unwrap()[0].entered_at, None);
-        book.count_bet("0xcc", seven, 70).unwrap();
+        assert_eq!(book.bets().unwrap()[0].deposit, None);
+        book.count_bet("0xcc", seven, 70, 7).unwrap();
         assert_eq!(
             does(&mut book, Change::Close(0.5), false),
             [seven - gmx::part(seven, 0.5), seven]

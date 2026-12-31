@@ -355,12 +355,14 @@ since 2024.
 - Each short gets a stop at GMX, 20% above its entry, for a time when the program is down. The rule
   itself leaves long before that. If somebody removes the stop or moves it further away, the program
   sets it again.
-- The table `bets` says which positions belong to the program, how large they can be by its orders, and
-  when they were last added to. A position that is not so is the owner's from then on. The rule leaves
-  it alone, and the stop that waits there stays until the owner removes it. Where the owner already has
+- The table `bets` says which positions belong to the program, how large they can be by its orders,
+  when they were last added to, and how much is behind them. A position that is not so is the owner's
+  from then on, also when somebody only took dollars out of it. The rule leaves it alone, and the stop
+  that waits there stays until the owner removes it. Where the owner already has
   the same position, the rule opens none.
 - When a short ends at its stop, or because the owner closed it, the rule opens no other one in that
-  coin before the next hour.
+  coin before the next hour. What it brought is read from GMX's events, so money that the owner moves
+  at the same time counts neither as a loss nor as a gain.
 - An opening gets at most 0.5% less than the price, or GMX refuses it and the dollars come back. The
   rule then waits for the next hour. If no keeper does it, the program takes the order back.
 - "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that.

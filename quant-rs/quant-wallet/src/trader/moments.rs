@@ -796,7 +796,8 @@ mod tests {
         };
         assert_eq!(show().gain, None, "before the first look");
         let has = seen(1_760.0, RULE + UNITS);
-        trader.account_for(&has, None, &mut 0).unwrap();
+        let paid = crate::trader::bets::Paid::default();
+        trader.account_for(&has, None, &paid, 9, &mut 0).unwrap();
         let open = show();
         assert_eq!((open.entry, open.stop), (Some(PRICE), Some(1_552.0)));
         assert!((open.gain.unwrap() - 1.59).abs() < 1e-9, "{open:?}");
