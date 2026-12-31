@@ -888,6 +888,7 @@ pub(in crate::trader) mod tests {
         pub trader: Trader,
         address: String,
         folder: tempfile::TempDir,
+        pub doubt: Mutex<Doubt>,
     }
 
     pub(in crate::trader) async fn pretend(live: bool) -> Pretend {
@@ -929,6 +930,7 @@ pub(in crate::trader) mod tests {
             trader,
             address,
             folder,
+            doubt: Mutex::default(),
         }
     }
 
@@ -1125,14 +1127,14 @@ pub(in crate::trader) mod tests {
             let block = self.chain().block;
             let mut seen = self.trader.look(block).await.unwrap();
             let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, block).await;
-            let counted = self.trader.count_bets(&mut seen, &look).is_ok();
-            let paid = self.trader.paid_for_ended(&seen, counted, block).await;
-            if counted {
-                let paid = paid.unwrap_or_default();
-                (self.trader)
-                    .account_for(&seen, None, &paid, block, &mut 0)
-                    .unwrap();
-            }
+            let mut doubt = std::mem::take(&mut *self.doubt.lock().unwrap());
+            doubt.losses = 0;
+            let counted = (self.trader)
+                .count(&mut seen, &look, None, block, &mut doubt)
+                .await
+                .unwrap()
+                .is_ok();
+            *self.doubt.lock().unwrap() = doubt;
             let sent = self
                 .trader
                 .tend_positions(&mut seen, block, look, counted)

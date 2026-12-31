@@ -762,6 +762,26 @@ impl Book {
         self.some_changes("WHERE state = 'asked' ORDER BY id")
     }
 
+    /// The last transaction that was written down.
+    pub fn last_sent(&self) -> Result<i64> {
+        let last = "SELECT COALESCE(MAX(id), 0) FROM sent";
+        Ok(self.file.query_row(last, [], |row| row.get(0))?)
+    }
+
+    /// Dollars that orders of the rule brought into its bet on a coin, sent after this transaction.
+    /// Missing while nobody knows what became of one, also of one that was given up.
+    pub fn added_after(&self, sent: i64, symbol: &str) -> Result<Option<f64>> {
+        let added = "SELECT COALESCE(SUM(amount) FILTER (WHERE changes.state = 'done'), 0.0),
+                 COUNT(*) FILTER (WHERE changes.state NOT IN ('done', 'failed')
+                     OR sent.state = 'lost')
+             FROM changes JOIN sent ON sent.change = changes.id
+             WHERE kind = 'open' AND by_rule AND changes.symbol = ?2 AND sent.id > ?1
+                 AND sent.state != 'failed'";
+        let read = |row: &Row| Ok((row.get(0)?, row.get::<_, i64>(1)?));
+        let (dollars, open) = (self.file).query_row(added, params![sent, symbol], read)?;
+        Ok((open == 0).then_some(dollars))
+    }
+
     /// Those whose order waits at GMX.
     pub fn placed_changes(&self) -> Result<Vec<Asked>> {
         self.some_changes("WHERE state = 'placed' ORDER BY id")
@@ -847,19 +867,23 @@ impl Book {
         resize_bet(&self.file, id, false)
     }
 
-    /// There is none any more, or it is the owner's now.
+    /// There is none any more.
     pub fn forget_bet(&self, position: &str) -> Result<()> {
         let change = self.file.unchecked_transaction()?;
-        // Its stop was reached, or the owner closed it or took it over. The rule opens no other one
-        // before the next hour then.
+        forget_bet(&change, position)?;
+        Ok(change.commit()?)
+    }
+
+    /// It is the owner's now. The fact `taken` says so until the wallet is counted without it, or a
+    /// count that has to be done again would take it for a loss.
+    pub fn give_bet_away(&self, position: &str, symbol: &str) -> Result<()> {
+        let change = self.file.unchecked_transaction()?;
+        forget_bet(&change, position)?;
         change.execute(
-            "UPDATE targets SET done = 1 WHERE share < 0
-                 AND day = (SELECT value FROM facts WHERE name = 'decided')
-                 AND symbol = (SELECT symbol FROM bets
-                               WHERE position = ?1 AND (sizes != '0' OR entered_at IS NOT NULL))",
-            [position],
+            "INSERT INTO facts VALUES ('taken', ?1)
+                 ON CONFLICT (name) DO UPDATE SET value = value || ' ' || ?1",
+            [symbol],
         )?;
-        change.execute("DELETE FROM bets WHERE position = ?1", [position])?;
         Ok(change.commit()?)
     }
 
@@ -1020,6 +1044,20 @@ impl Book {
 
 fn read_sizes(text: &str) -> Option<Vec<u128>> {
     text.split(' ').map(|size| size.parse().ok()).collect()
+}
+
+fn forget_bet(change: &Transaction, position: &str) -> Result<()> {
+    // Its stop was reached, or the owner closed it or took it over. The rule opens no other one
+    // before the next hour then.
+    change.execute(
+        "UPDATE targets SET done = 1 WHERE share < 0
+             AND day = (SELECT value FROM facts WHERE name = 'decided')
+             AND symbol = (SELECT symbol FROM bets
+                           WHERE position = ?1 AND (sizes != '0' OR entered_at IS NOT NULL))",
+        [position],
+    )?;
+    change.execute("DELETE FROM bets WHERE position = ?1", [position])?;
+    Ok(())
 }
 
 /// GMX has done this order, or maybe if it is not sure. If it is one of the rule, the bet has another
@@ -1399,6 +1437,45 @@ mod tests {
             assert_eq!(book.waiting().unwrap(), Some(sent(buy())));
             assert!(book.changes(9).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn what_orders_added_is_counted_from_the_transaction_that_was_last() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        assert_eq!(book.last_sent().unwrap(), 0);
+        let open = |book: &mut Book, nonce: u64, dollars: f64| {
+            let wish = Change::Open(dollars);
+            book.ask_by_rule(("0xcc", "ETH", false), wish, 5).unwrap();
+            let id = book.asked_changes().unwrap()[0].id;
+            let mut sent = sent(buy());
+            (sent.nonce, sent.trade, sent.change) = (nonce, None, Some(id));
+            book.note_sent(&sent).unwrap();
+            let sent = book.waiting().unwrap().unwrap();
+            (book.settle(&sent, End::Changed([7; 32]), 0.0, 9, None)).unwrap();
+            id
+        };
+        let first = open(&mut book, 1, 20.0);
+        // Nobody knows yet what became of it.
+        assert_eq!(book.added_after(0, "ETH").unwrap(), None);
+        assert_eq!(book.added_after(0, "BTC").unwrap(), Some(0.0));
+        (book.end_change(first, Progress::Done, None, None, 6)).unwrap();
+        assert_eq!(book.added_after(0, "ETH").unwrap(), Some(20.0));
+        let counted = book.last_sent().unwrap();
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), Some(0.0));
+        // GMX gives the dollars back.
+        let second = open(&mut book, 2, 9.0);
+        (book.end_change(second, Progress::Failed, None, None, 7)).unwrap();
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), Some(0.0));
+        // One that is given up can still get into the chain.
+        (book.ask_by_rule(("0xcc", "ETH", false), Change::Open(8.0), 8)).unwrap();
+        let mut last = sent(buy());
+        let id = book.asked_changes().unwrap()[0].id;
+        (last.nonce, last.trade, last.change) = (3, None, Some(id));
+        book.note_sent(&last).unwrap();
+        let last = book.waiting().unwrap().unwrap();
+        book.settle(&last, End::Lost, 0.0, 9, None).unwrap();
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), None);
     }
 
     #[test]

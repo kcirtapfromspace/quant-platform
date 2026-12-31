@@ -75,6 +75,8 @@ const DEADLINE: i64 = 300;
 /// used. Then it is most likely in the chain, and the node needs longer to find it.
 const PATIENCE: i64 = (DEADLINE + 60) * 1000;
 const PATIENCE_IF_USED: i64 = 3_600_000;
+/// So long it asks again what a bet brought, before it counts all that is missing as a loss.
+const ASKS_FOR: Duration = Duration::from_secs(600);
 /// A little less than Arbitrum makes. Public nodes search so many at once.
 const DAY_OF_BLOCKS: u64 = 250_000;
 
@@ -302,9 +304,26 @@ struct Doubt {
     /// Looks in a row that saw too large a loss.
     losses: u32,
     last: Option<(Instant, AllPrices)>,
+    /// Since when nobody can say what a bet brought that is over.
+    unsure: Option<Instant>,
 }
 
 impl Doubt {
+    /// Fails while it is worth asking again what the bets brought that are over. Until then the wallet
+    /// buys nothing, and its loss is watched as if GMX could not be seen.
+    fn about(&mut self, paid: &Result<Paid>) -> Result<()> {
+        let Err(error) = paid else {
+            self.unsure = None;
+            return Ok(());
+        };
+        let since = self.unsure.get_or_insert_with(Instant::now);
+        ensure!(
+            since.elapsed() > ASKS_FOR,
+            "it does not know yet what its bets brought: {error:#}"
+        );
+        Ok(())
+    }
+
     /// The prices of the look before this one. Without them, this one proves nothing.
     fn before(&mut self, prices: AllPrices) -> Option<AllPrices> {
         match self.last {
@@ -467,17 +486,7 @@ impl Trader {
         self.book().note("block", block)?;
         let before = doubt.before(seen.prices);
         let look = gmx::look(&self.node, self.me, &seen.prices, block).await;
-        let counted = self.count_bets(&mut seen, &look);
-        let paid = self.paid_for_ended(&seen, counted.is_ok(), block).await;
-        if counted.is_ok() {
-            let paid = paid.unwrap_or_else(|error| {
-                warn!("nobody says what its bets brought: {error:#}");
-                Paid::default()
-            });
-            self.account_for(&seen, before, &paid, block, &mut doubt.losses)?;
-        } else {
-            self.watch_blindly(&seen, paid, &mut doubt.losses)?;
-        }
+        let counted = self.count(&mut seen, &look, before, block, doubt).await?;
         self.set_apart(&mut seen)?;
         if self
             .tend_positions(&mut seen, block, look, counted.is_ok())
@@ -612,7 +621,8 @@ impl Trader {
         };
         // A bet that is the owner's now went to them with all that was in it.
         let has = known.unwrap_or(seen.has);
-        let whole = Seen { has, bets, ..*seen }.value();
+        let ended = bets.take_ended(paid, &seen.bets);
+        let whole = Seen { has, bets, ..*seen }.value() + ended.unwrap_or(0.0);
         let taken = bets.give_away(&seen.bets, &seen.prices);
         if taken != 0.0 && whole >= SMALLEST {
             info!("a bet of ${taken:.2} is the owner's now");
@@ -620,7 +630,6 @@ impl Trader {
             highest *= (1.0 - taken / whole).max(0.0);
         }
         // What a bet brought in the end is a gain or a loss. All else that came or went is not.
-        let ended = bets.take_ended(paid);
         let costs = seen.bets.costs_since(&bets, &seen.prices);
         let costs = costs.or(ended.map(|_| bets::COSTS));
         if let Some(has) = known.filter(|has| costs.is_some() || *has != seen.has) {
@@ -645,12 +654,15 @@ impl Trader {
         if let Some(before) = before {
             highest = highest.max(seen.value_at_the_worse(before));
         }
+        let sent = book.last_sent()?;
         book.note_together(&[
             ("balances", seen.has.write()),
             ("bets", seen.bets.write()),
             ("start", start.to_string()),
             ("highest", highest.to_string()),
             ("counted_at", block.to_string()),
+            ("counted_sent", sent.to_string()),
+            ("taken", String::new()),
         ])?;
 
         self.stop_if_lost(&book, value, highest, losses)?;
@@ -684,6 +696,31 @@ impl Trader {
         Ok(())
     }
 
+    /// Counts all that the wallet has. If that cannot be done now, it only watches for a loss, and what
+    /// comes back says why.
+    async fn count(
+        &self,
+        seen: &mut Seen,
+        look: &Result<gmx::Look>,
+        before: Option<AllPrices>,
+        block: u64,
+        doubt: &mut Doubt,
+    ) -> Result<Result<()>> {
+        let counted = self.count_bets(seen, look);
+        let paid = self.paid_for_ended(seen, counted.is_ok(), block).await;
+        let counted = counted.and_then(|()| doubt.about(&paid));
+        if counted.is_ok() {
+            let paid = paid.unwrap_or_else(|error| {
+                warn!("nobody says what its bets brought: {error:#}");
+                Paid::default()
+            });
+            self.account_for(seen, before, &paid, block, &mut doubt.losses)?;
+        } else {
+            self.watch_blindly(seen, paid, &mut doubt.losses)?;
+        }
+        Ok(counted)
+    }
+
     /// While its bets cannot be seen: all that the wallet had at the last look, at the prices of now.
     /// What came or went since then is money that the owner moves or that is on its way to GMX or
     /// back. Neither is a loss. A bet that GMX has `paid` for no longer moves with the price.
@@ -698,10 +735,17 @@ impl Trader {
             return Ok(());
         };
         let ended = match paid {
-            Ok(paid) => bets.take_ended(&paid).unwrap_or(0.0),
-            // Nobody can say whether the dollars that came are from a bet that is over.
+            Ok(paid) => {
+                let same = bets;
+                bets.take_ended(&paid, &same).unwrap_or(0.0)
+            }
+            // Nobody can say whether what came is from a bet that is over, in dollars or in ether.
             Err(_) => {
-                let came = USDC.amount(seen.has.cash.saturating_sub(has.cash));
+                let without = |has| {
+                    let bets = Bets::default();
+                    Seen { has, bets, ..*seen }.value()
+                };
+                let came = (without(seen.has) - without(has)).max(0.0);
                 bets.at_best(came, &seen.prices) - bets.value(&seen.prices)
             }
         };

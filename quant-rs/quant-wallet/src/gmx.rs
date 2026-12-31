@@ -1197,32 +1197,33 @@ fn number_in(data: &[u8], name: &str) -> Option<Word> {
     found[0].try_into().ok()
 }
 
-/// What GMX paid for a position that ended between two blocks, with all that it paid for parts of it
-/// there. Missing if nothing happened to it. Fails if some of it is left.
+/// What GMX paid for a position between two blocks, and whether that was its end. Missing if it paid
+/// nothing. Whatever has the same name after its end is another one.
 pub async fn paid(
     node: &Node,
     me: Address,
     position: Word,
     prices: &AllPrices,
     blocks: (u64, u64),
-) -> Result<Option<f64>> {
+) -> Result<Option<(f64, bool)>> {
     let topics = [None, Some(keccak(b"PositionDecrease")), Some(me.word())];
-    let (mut paid, mut left) = (None, uint(0));
+    let mut paid = None;
     for note in node.notes(EVENTS, &topics, blocks).await? {
         let data = crate::chain::from_hex(note["data"].as_str().unwrap_or_default())?;
         if !data.chunks(32).any(|word| word == position) {
             continue;
         }
-        left = number_in(&data, "sizeInUsd").context("GMX does not say what is left")?;
+        let left = number_in(&data, "sizeInUsd").context("GMX does not say what is left")?;
         let hash = note["transactionHash"].as_str();
         let hash = hash.context("the node sent a note without its transaction")?;
         let receipt = self::receipt(node, hash).await?;
-        *paid.get_or_insert(0.0) += brought(&receipt, me, prices)?;
+        let (dollars, is_over) = paid.get_or_insert((0.0, false));
+        *dollars += brought(&receipt, me, prices)?;
+        *is_over = left == uint(0);
+        if *is_over {
+            break;
+        }
     }
-    ensure!(
-        left == uint(0),
-        "GMX made a position smaller, and did not end it"
-    );
     Ok(paid)
 }
 

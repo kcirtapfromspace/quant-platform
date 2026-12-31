@@ -362,7 +362,9 @@ since 2024.
   the same position, the rule opens none.
 - When a short ends at its stop, or because the owner closed it, the rule opens no other one in that
   coin before the next hour. What it brought is read from GMX's events, so money that the owner moves
-  at the same time counts neither as a loss nor as a gain.
+  at the same time counts neither as a loss nor as a gain. If the events cannot be read or do not show
+  all of it, the program buys nothing for ten minutes and asks again. Then all that is missing counts
+  as lost.
 - An opening gets at most 0.5% less than the price, or GMX refuses it and the dollars come back. The
   rule then waits for the next hour. If no keeper does it, the program takes the order back.
 - "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that.
