@@ -645,6 +645,11 @@ impl Book {
                     (Progress::Failed, None, Some(why))
                 }
             };
+            if let End::Lost = end {
+                // It is given up because nobody could say what became of it. If it did get there, its
+                // position still has to be known.
+                resize_bet(&change, id, false)?;
+            }
             // GMX keeps the key of an order when its price is moved.
             change.execute(
                 "UPDATE changes SET state = 'ended', why = 'You changed it', ended_at = ?2
@@ -1006,7 +1011,7 @@ fn read_sizes(text: &str) -> Option<Vec<u128>> {
 /// size now.
 fn resize_bet(file: &Connection, id: i64, sure: bool) -> Result<()> {
     let query = "SELECT bets.position, kind, amount, sizes FROM changes JOIN bets USING (position)
-                 WHERE id = ?1 AND by_rule AND state = 'placed'";
+                 WHERE id = ?1 AND by_rule AND state IN ('asked', 'placed')";
     let found = file.query_row(query, [id], |row| {
         let (position, kind): (String, String) = (row.get(0)?, row.get(1)?);
         Ok((position, kind, row.get(2)?, row.get::<_, String>(3)?))

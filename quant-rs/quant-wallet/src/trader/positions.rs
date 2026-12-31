@@ -493,6 +493,12 @@ impl Trader {
                     failures < MOST_FAILURES,
                     "{failures} transactions failed, so it opens nothing for some hours"
                 );
+                // Its stop and its end cost more than this order, and the network can get dearer.
+                let fee = WETH.amount(terms.fee(base_fee)) * seen.prices[ETHER];
+                ensure!(
+                    fee < DEAREST_FEE_OUT * 0.75,
+                    "the network is busy, and a stop would cost ${fee:.2}, so it opens nothing now"
+                );
                 // Enough for this order, and for those that end it.
                 let filled = seen.has.ether >= KEEP_ETHER / 4 * 3;
                 let ready = if filled {

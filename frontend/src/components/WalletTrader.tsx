@@ -149,7 +149,8 @@ function Shorts({ report }: { report: WalletReport }) {
     >
       <p>
         This is real money. When its rule says that BTC or ETH falls, the wallet opens a short on
-        GMX, half as large as what it would hold of a rising coin. It decides anew at once.
+        GMX, half as large as what it would hold of a rising coin. That is at most half of the wallet
+        for each coin, so together it can be all of it. It decides anew at once.
       </p>
       <p>
         A short has as many dollars behind it as it is large. It gets a stop at GMX, 20% above its

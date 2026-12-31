@@ -75,6 +75,8 @@ const DEADLINE: i64 = 300;
 /// used. Then it is most likely in the chain, and the node needs longer to find it.
 const PATIENCE: i64 = (DEADLINE + 60) * 1000;
 const PATIENCE_IF_USED: i64 = 3_600_000;
+/// A little less than Arbitrum makes. Public nodes search so many at once.
+const DAY_OF_BLOCKS: u64 = 250_000;
 
 /// After this many failed transactions within this time it waits. Not for long on the way out.
 const MOST_FAILURES: u32 = 3;
@@ -496,6 +498,10 @@ impl Trader {
         } else {
             FAILURES_WITHIN
         };
+        // Its bets follow the decision of the hour, also while nothing else can be traded.
+        if !leaving && !no_bets && self.decide().await? {
+            return Ok(SOON);
+        }
         let failures = self.book().failed_since(now() - within)?;
         ensure!(
             failures < MOST_FAILURES,
@@ -1042,10 +1048,18 @@ impl Trader {
                 // GMX's own notes say whether a change got there. If one that opens a position was
                 // given up, nobody would look after that position.
                 if used > sent.nonce && sent.change.is_some() {
+                    // It was sent right after the last look, so it is not far from there.
                     let from = self.book().fact("block")?.unwrap_or(block).min(block);
-                    let found = gmx::order_from(&self.node, self.me, &sent.hash, (from, block));
-                    if let Some((order, at)) = found.await? {
-                        return self.book().settle(sent, End::Changed(order), 0.0, at, None);
+                    let blocks = (from, block.min(from + DAY_OF_BLOCKS));
+                    match gmx::order_from(&self.node, self.me, &sent.hash, blocks).await {
+                        Ok(Some((order, at))) => {
+                            let end = End::Changed(order);
+                            return self.book().settle(sent, end, 0.0, at, None);
+                        }
+                        Ok(None) => {}
+                        // Nothing holds up everything else for ever.
+                        Err(error) if age > PATIENCE_IF_USED => warn!("{error:#}"),
+                        Err(error) => return Err(error),
                     }
                 }
                 ensure!(

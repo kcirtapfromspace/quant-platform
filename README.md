@@ -348,9 +348,10 @@ after its owner has allowed it, see below.
 test with past prices, shorts did not pass:** they made the result worse from 2020 to 2023, and better
 since 2024.
 
-- A short is half as large as a coin would be at the same strength of the wave, and has as many
-  dollars behind it as it is large. It counts as buying in the limits above. Rising prices need no
-  position: plain coins cost less.
+- A short is half as large as a coin would be at the same strength of the wave: at most half of the
+  wallet for each coin, so together at most all of it. It has as many dollars behind it as it is
+  large. It counts as buying in the limits above. Rising prices need no position: plain coins cost
+  less.
 - Each short gets a stop at GMX, 20% above its entry, for a time when the program is down. The rule
   itself leaves long before that. If somebody removes the stop or moves it further away, the program
   sets it again.

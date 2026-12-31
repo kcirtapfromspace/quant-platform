@@ -369,8 +369,12 @@ impl Trader {
         for wish in wishes {
             // The owner is changing something there. That goes first.
             let is_there = |order: &Asked| order.position == wish.key;
+            let waits = |order: &Asked| {
+                let at_gmx = order.order.is_some_and(|order| look.waits(&order));
+                at_gmx && !order.change.waits()
+            };
             let is_changed = asked.iter().any(is_there)
-                || (placed.iter()).any(|order| is_there(order) && !order.change.waits());
+                || placed.iter().any(|order| is_there(order) && waits(order));
             if is_changed || (wish.opens() && !may_open) {
                 continue;
             }
@@ -948,6 +952,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_that_the_owner_removed_is_set_again() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        let key = wallet.bet_key().await;
+        let removes = Change::RemoveStop;
+        assert!(wallet.trader.change_position(&key, removes).await.is_ok());
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        wallet.mined();
+        {
+            // GMX has done it, but the node does not say so.
+            let mut chain = wallet.chain();
+            (chain.block, chain.is_busy, chain.orders) = (chain.block + 1, true, Vec::new());
+        }
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Stop(2_400.0));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_opened_while_a_stop_would_be_too_dear() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        // Enough ether for all of it, but the network is busy.
+        (wallet.chain().ether, wallet.chain().base_fee) = (50_000_000_000_000_000, 90_000_000);
+        assert!(!wallet.tend().await);
+        assert!(wallet.problem().contains("busy"), "{}", wallet.problem());
+        assert_eq!(wallet.last().state, Progress::Asked);
+    }
+
+    #[tokio::test]
     async fn an_old_decision_opens_nothing() {
         let wallet = Pretend::for_bets(true, 0.0).await;
         let hour = last_hour().unwrap();
@@ -1025,6 +1056,13 @@ mod tests {
         wallet.trader.book().note("block", 15).unwrap();
         wallet.trader.settle(&sent).await.unwrap();
         assert_eq!(wallet.last().state, Progress::Failed);
+        // If it did all the same, and only the node did not say so, its position is still known.
+        let own = wallet.bets().remove(0);
+        assert_eq!(own.sizes, [0, gmx::size(35.0)]);
+        wallet.chain().block = 16;
+        (wallet.chain().bet, wallet.chain().cash) = (Some(35), 15_000_000);
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Stop(2_400.0));
         // And what was seen in a later block stays seen.
         let block: Option<u64> = wallet.trader.book().fact("block").unwrap();
         assert_eq!(block, Some(15));

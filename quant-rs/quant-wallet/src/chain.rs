@@ -290,7 +290,6 @@ impl Receipt {
             worked: quantity(&answer["status"])? == 1,
             fee: gas * quantity(&answer["effectiveGasPrice"])?,
             block: quantity(&answer["blockNumber"])?.try_into()?,
-            // Without them nobody knows what it did.
             logs: (answer["logs"].as_array())
                 .context("a receipt without its notes")?
                 .clone(),
@@ -465,7 +464,8 @@ impl Node {
     /// Missing while the transaction is not in the chain.
     pub async fn receipt(&self, hash: &str) -> Result<Option<Receipt>> {
         let answer = self.ask("eth_getTransactionReceipt", json!([hash])).await?;
-        if answer.is_null() {
+        // Without its notes nobody knows what it did, so it is as good as none.
+        if answer.is_null() || !answer["logs"].is_array() {
             return Ok(None);
         }
         Receipt::read(&answer).map(Some)
