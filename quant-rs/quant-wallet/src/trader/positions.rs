@@ -344,7 +344,7 @@ impl Trader {
                 troubles.push(self.show_positions(&look).await.err());
                 if may_send {
                     troubles.push(self.wish_for_bets(&look, seen, counted).err());
-                    match self.next_change(&look, seen).await {
+                    match self.next_change(&look, seen, counted).await {
                         Ok(done) => sent = done,
                         Err(error) => troubles.push(Some(error)),
                     }
@@ -413,8 +413,15 @@ impl Trader {
     }
 
     /// Does the first of the changes that is possible.
-    async fn next_change(&self, look: &Look, seen: &Seen) -> Result<bool> {
-        let asked = self.book().asked_changes()?;
+    pub(super) async fn next_change(
+        &self,
+        look: &Look,
+        seen: &Seen,
+        counted: bool,
+    ) -> Result<bool> {
+        let mut asked = self.book().asked_changes()?;
+        // What the wallet has must be known before the rule bets more of it.
+        asked.retain(|asked| counted || !asked.by_rule || !matches!(asked.change, Change::Open(_)));
         let forgotten = self.forgotten_order(look)?;
         if look.positions.is_empty() && asked.is_empty() && forgotten.is_none() {
             return Ok(false);
@@ -1153,7 +1160,7 @@ pub(in crate::trader) mod tests {
         async fn straight_to_the_queue(&self) -> Result<bool> {
             let seen = self.trader.look(9).await.unwrap();
             let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, 9).await;
-            self.trader.next_change(&look.unwrap(), &seen).await
+            self.trader.next_change(&look.unwrap(), &seen, true).await
         }
 
         /// As if it had asked for what became of its orders for longer than it does.

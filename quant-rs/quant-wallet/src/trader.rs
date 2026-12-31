@@ -321,6 +321,8 @@ impl Doubt {
             since.elapsed() > ASKS_FOR,
             "it does not know yet what its bets brought: {error:#}"
         );
+        // It counts now. The next bet that ends gets as much time.
+        self.unsure = None;
         Ok(())
     }
 
@@ -599,10 +601,14 @@ impl Trader {
         &self,
         seen: &Seen,
         before: Option<AllPrices>,
-        paid: &Paid,
+        paid: Option<&Paid>,
         block: u64,
         losses: &mut u32,
     ) -> Result<()> {
+        let at_risk = match paid {
+            Some(_) => None,
+            None => Some(self.at_risk(seen)?),
+        };
         let (mut book, value) = (self.book(), seen.value());
         let mut start: f64 = book.fact("start")?.unwrap_or(value);
         let mut highest: f64 = book.fact("highest")?.unwrap_or(value);
@@ -621,7 +627,7 @@ impl Trader {
         };
         // A bet that is the owner's now went to them with all that was in it.
         let has = known.unwrap_or(seen.has);
-        let ended = bets.take_ended(paid, &seen.bets);
+        let ended = paid.and_then(|paid| bets.take_ended(paid));
         let whole = Seen { has, bets, ..*seen }.value() + ended.unwrap_or(0.0);
         let taken = bets.give_away(&seen.bets, &seen.prices);
         if taken != 0.0 && whole >= SMALLEST {
@@ -632,6 +638,7 @@ impl Trader {
         // What a bet brought in the end is a gain or a loss. All else that came or went is not.
         let costs = seen.bets.costs_since(&bets, &seen.prices);
         let costs = costs.or(ended.map(|_| bets::COSTS));
+        let costs = at_risk.map(|lost| lost + bets::COSTS).or(costs);
         if let Some(has) = known.filter(|has| costs.is_some() || *has != seen.has) {
             let before = Seen { has, bets, ..*seen }.value() + ended.unwrap_or(0.0);
             // An order of the program turned dollars into a bet or back.
@@ -710,11 +717,10 @@ impl Trader {
         let paid = self.paid_for_ended(seen, counted.is_ok(), block).await;
         let counted = counted.and_then(|()| doubt.about(&paid));
         if counted.is_ok() {
-            let paid = paid.unwrap_or_else(|error| {
+            if let Err(error) = &paid {
                 warn!("nobody says what its bets brought: {error:#}");
-                Paid::default()
-            });
-            self.account_for(seen, before, &paid, block, &mut doubt.losses)?;
+            }
+            self.account_for(seen, before, paid.as_ref().ok(), block, &mut doubt.losses)?;
         } else {
             self.watch_blindly(seen, paid, &mut doubt.losses)?;
         }
@@ -735,10 +741,7 @@ impl Trader {
             return Ok(());
         };
         let ended = match paid {
-            Ok(paid) => {
-                let same = bets;
-                bets.take_ended(&paid, &same).unwrap_or(0.0)
-            }
+            Ok(paid) => bets.take_ended(&paid).unwrap_or(0.0),
             // Nobody can say whether what came is from a bet that is over, in dollars or in ether.
             Err(_) => {
                 let without = |has| {
@@ -746,7 +749,7 @@ impl Trader {
                     Seen { has, bets, ..*seen }.value()
                 };
                 let came = (without(seen.has) - without(has)).max(0.0);
-                bets.at_best(came, &seen.prices) - bets.value(&seen.prices)
+                bets.at_best(came, &seen.bets, &seen.prices) - bets.value(&seen.prices)
             }
         };
         let value = Seen { has, bets, ..*seen }.value() + ended;
@@ -1301,7 +1304,9 @@ mod tests {
 
     fn look(trader: &Trader, seen: Seen, losses: &mut u32) -> Option<StopReason> {
         let paid = Paid::default();
-        trader.account_for(&seen, None, &paid, 9, losses).unwrap();
+        trader
+            .account_for(&seen, None, Some(&paid), 9, losses)
+            .unwrap();
         trader.book().stopped().unwrap().map(|stop| stop.by)
     }
 
@@ -1328,7 +1333,7 @@ mod tests {
             }
             let before = doubt.before(seen.prices);
             let paid = Paid::default();
-            (trader.account_for(&seen, before, &paid, 9, &mut losses)).unwrap();
+            (trader.account_for(&seen, before, Some(&paid), 9, &mut losses)).unwrap();
             let highest: f64 = trader.book().fact("highest").unwrap().unwrap();
             assert_eq!(trader.book().stopped().unwrap(), None);
             highest.round()

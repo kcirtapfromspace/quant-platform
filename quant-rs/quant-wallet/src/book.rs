@@ -768,18 +768,28 @@ impl Book {
         Ok(self.file.query_row(last, [], |row| row.get(0))?)
     }
 
-    /// Dollars that orders of the rule brought into its bet on a coin, sent after this transaction.
-    /// Missing while nobody knows what became of one, also of one that was given up.
-    pub fn added_after(&self, sent: i64, symbol: &str) -> Result<Option<f64>> {
-        let added = "SELECT COALESCE(SUM(amount) FILTER (WHERE changes.state = 'done'), 0.0),
-                 COUNT(*) FILTER (WHERE changes.state NOT IN ('done', 'failed')
-                     OR sent.state = 'lost')
+    /// Dollars of the orders for a larger bet on a coin that the rule sent after this transaction: those
+    /// that are in the bet, and those of which nobody knows it. One that was given up is such a one.
+    pub fn added_after(&self, sent: i64, symbol: &str) -> Result<(f64, f64)> {
+        let added = "SELECT
+                 COALESCE(SUM(amount) FILTER (WHERE changes.state = 'done'), 0.0),
+                 COALESCE(SUM(amount) FILTER (WHERE changes.state NOT IN ('done', 'failed')
+                     OR sent.state = 'lost'), 0.0)
              FROM changes JOIN sent ON sent.change = changes.id
              WHERE kind = 'open' AND by_rule AND changes.symbol = ?2 AND sent.id > ?1
                  AND sent.state != 'failed'";
-        let read = |row: &Row| Ok((row.get(0)?, row.get::<_, i64>(1)?));
-        let (dollars, open) = (self.file).query_row(added, params![sent, symbol], read)?;
-        Ok((open == 0).then_some(dollars))
+        let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
+        Ok((self.file).query_row(added, params![sent, symbol], read)?)
+    }
+
+    /// Whether the last such order up to this transaction is in the bet. Missing while nobody knows.
+    pub fn went_in(&self, sent: i64, symbol: &str) -> Result<Option<bool>> {
+        let last = "SELECT CASE changes.state WHEN 'done' THEN 1 WHEN 'failed' THEN 0 END
+             FROM changes JOIN sent ON sent.change = changes.id
+             WHERE kind = 'open' AND by_rule AND changes.symbol = ?2 AND sent.id <= ?1
+             ORDER BY sent.id DESC LIMIT 1";
+        let state = (self.file).query_row(last, params![sent, symbol], |row| row.get(0));
+        Ok(state.optional()?.flatten())
     }
 
     /// Those whose order waits at GMX.
@@ -1457,16 +1467,21 @@ mod tests {
         };
         let first = open(&mut book, 1, 20.0);
         // Nobody knows yet what became of it.
-        assert_eq!(book.added_after(0, "ETH").unwrap(), None);
-        assert_eq!(book.added_after(0, "BTC").unwrap(), Some(0.0));
+        assert_eq!(book.added_after(0, "ETH").unwrap(), (0.0, 20.0));
+        assert_eq!(book.went_in(1, "ETH").unwrap(), None);
+        assert_eq!(book.added_after(0, "BTC").unwrap(), (0.0, 0.0));
         (book.end_change(first, Progress::Done, None, None, 6)).unwrap();
-        assert_eq!(book.added_after(0, "ETH").unwrap(), Some(20.0));
+        assert_eq!(book.added_after(0, "ETH").unwrap(), (20.0, 0.0));
         let counted = book.last_sent().unwrap();
-        assert_eq!(book.added_after(counted, "ETH").unwrap(), Some(0.0));
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), (0.0, 0.0));
+        assert_eq!(book.went_in(counted, "ETH").unwrap(), Some(true));
         // GMX gives the dollars back.
         let second = open(&mut book, 2, 9.0);
         (book.end_change(second, Progress::Failed, None, None, 7)).unwrap();
-        assert_eq!(book.added_after(counted, "ETH").unwrap(), Some(0.0));
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), (0.0, 0.0));
+        let counted = book.last_sent().unwrap();
+        assert_eq!(book.went_in(counted, "ETH").unwrap(), Some(false));
+        assert_eq!(book.went_in(counted, "BTC").unwrap(), None);
         // One that is given up can still get into the chain.
         (book.ask_by_rule(("0xcc", "ETH", false), Change::Open(8.0), 8)).unwrap();
         let mut last = sent(buy());
@@ -1475,7 +1490,7 @@ mod tests {
         book.note_sent(&last).unwrap();
         let last = book.waiting().unwrap().unwrap();
         book.settle(&last, End::Lost, 0.0, 9, None).unwrap();
-        assert_eq!(book.added_after(counted, "ETH").unwrap(), None);
+        assert_eq!(book.added_after(counted, "ETH").unwrap(), (0.0, 8.0));
     }
 
     #[test]
