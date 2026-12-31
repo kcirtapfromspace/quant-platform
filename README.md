@@ -30,6 +30,7 @@ quant-rs/              # Rust compute kernels (required)
 ├── quant-backtest/    # Vectorised backtest loop + performance metrics
 ├── quant-strategy/    # The strategies, and one replay that treats all of them the same
 ├── quant-forecast/    # Chances that a position in a coin meets its liquidation, stop or target
+├── quant-recorder/    # Records Coinbase's public order book and trades for BTC and ETH
 └── src/               # PyO3 extension module (quant_rs Python package)
 ```
 

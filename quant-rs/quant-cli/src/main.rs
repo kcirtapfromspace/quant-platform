@@ -14,6 +14,7 @@
 //! quant backtest      --db <path> --symbol AAPL [--start YYYY-MM-DD] [--end YYYY-MM-DD]
 //! quant wf            --db <path> [--is-days 90] [--oos-days 30] [--n-folds 64]
 //! quant serve         --db <path> [--oms-db ./quant_oms.db] [--port 8080]
+//! quant record        --out <folder>
 //! ```
 
 // Link the LLVM coverage hooks only into the recovery workload's libtest binary.
@@ -28,6 +29,7 @@ use antithesis_instrumentation as _;
 mod cmd_backtest;
 mod cmd_benchmark;
 mod cmd_ingest;
+mod cmd_record;
 mod cmd_run;
 mod cmd_serve;
 mod cmd_wf;
@@ -65,6 +67,8 @@ enum Commands {
         #[command(subcommand)]
         suite: BenchmarkSuite,
     },
+    /// Record the public order book and trades of BTC and ETH until stopped.
+    Record(cmd_record::RecordArgs),
     /// HTTP status server for k8s deployments.
     Serve(cmd_serve::ServeArgs),
     /// Real-data expanding walk-forward backtest for CRO gate validation.
@@ -129,6 +133,7 @@ fn main() -> anyhow::Result<()> {
             BenchmarkSuite::Qua92(args) => cmd_benchmark::run_benchmark_qua92(args),
             BenchmarkSuite::RealWf(args) => cmd_wf::run_wf(*args),
         },
+        Commands::Record(args) => cmd_record::run_record(args),
         Commands::Serve(args) => cmd_serve::run_serve(args),
         Commands::Wf(args) => cmd_wf::run_wf(args),
     }

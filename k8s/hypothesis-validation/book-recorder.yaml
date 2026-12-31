@@ -1,0 +1,85 @@
+# book-recorder: writes down Coinbase's public order book and trades for BTC and ETH, around the
+# clock. Rules for short trades can only be tested on what was recorded, and a gap stays a gap.
+# It needs no key and cannot send an order. What is in the files: quant-rs/quant-recorder/src/lib.rs
+#
+# It is ready while both feeds arrive. If not, the cluster's alert for pods that are not ready
+# reaches Slack after 15 minutes. Read its log, one line an hour for each feed:
+#   kubectl -n hypothesis-validation logs deploy/book-recorder
+# Copy a day of the futures to this computer:
+#   kubectl -n hypothesis-validation exec deploy/book-recorder -- tar -C /data -c futures/2027-01-01 | tar -x
+#
+# It writes about 10 GB a month and deletes nothing. When the volume is full, it stops and the
+# same alert comes.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: order-book
+  namespace: hypothesis-validation
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: longhorn
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: book-recorder
+  namespace: hypothesis-validation
+  labels:
+    app: book-recorder
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: book-recorder
+  # Only one node at a time can mount the volume.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: book-recorder
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+        - name: order-book
+          persistentVolumeClaim:
+            claimName: order-book
+      containers:
+        - name: book-recorder
+          image: mirror.registry:5000/kcirtapfromspace/quant-platform/quant-rs:latest
+          imagePullPolicy: Always
+          command: [/usr/local/bin/quant, record, --out, /data]
+          volumeMounts:
+            - name: order-book
+              mountPath: /data
+          # Each feed touches its file while messages arrive and every product has an order book.
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test "$(find /data/alive -type f -mmin -2 | wc -l)" -eq 2
+            periodSeconds: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi

@@ -13,6 +13,7 @@ members = [
     "quant-api",
     "quant-crypto-egress",
     "quant-forecast",
+    "quant-recorder",
     "quant-strategy",
     "quant-wallet",
 ]
