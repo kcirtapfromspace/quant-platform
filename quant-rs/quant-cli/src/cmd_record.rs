@@ -1,4 +1,4 @@
-//! `quant record` — records Coinbase's public order book and trades for BTC and ETH.
+//! `quant record` — records dYdX's public order book and trades for BTC and ETH.
 
 use std::path::PathBuf;
 

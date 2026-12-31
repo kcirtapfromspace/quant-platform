@@ -2470,7 +2470,6 @@ dependencies = [
  "chrono",
  "flate2",
  "futures-util",
- "reqwest",
  "serde",
  "serde_json",
  "tempfile",

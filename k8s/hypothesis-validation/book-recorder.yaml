@@ -1,12 +1,12 @@
-# book-recorder: writes down Coinbase's public order book and trades for BTC and ETH, around the
+# book-recorder: writes down dYdX's public order book and trades for BTC and ETH, around the
 # clock. Rules for short trades can only be tested on what was recorded, and a gap stays a gap.
 # It needs no key and cannot send an order. What is in the files: quant-rs/quant-recorder/src/lib.rs
 #
-# It is ready while both feeds arrive. If not, the cluster's alert for pods that are not ready
-# reaches Slack after 15 minutes. Read its log, one line an hour for each feed:
+# It is ready while both order books arrive. If not, the cluster's alert for pods that are not ready
+# reaches Slack after 15 minutes. Read its log, one line an hour:
 #   kubectl -n hypothesis-validation logs deploy/book-recorder
-# Copy a day of the futures to this computer:
-#   kubectl -n hypothesis-validation exec deploy/book-recorder -- tar -C /data -c futures/2027-01-01 | tar -x
+# Copy a day to this computer:
+#   kubectl -n hypothesis-validation exec deploy/book-recorder -- tar -C /data -c dydx/2027-01-01 | tar -x
 #
 # It writes about 10 GB a month and deletes nothing. When the volume is full, it stops and the
 # same alert comes.
@@ -63,13 +63,13 @@ spec:
           volumeMounts:
             - name: order-book
               mountPath: /data
-          # Each feed touches its file while messages arrive and every product has an order book.
+          # It touches this file while messages arrive and both markets have an order book.
           readinessProbe:
             exec:
               command:
                 - sh
                 - -c
-                - test "$(find /data/alive -type f -mmin -2 | wc -l)" -eq 2
+                - test -n "$(find /data/alive -mmin -2)"
             periodSeconds: 30
           securityContext:
             allowPrivilegeEscalation: false

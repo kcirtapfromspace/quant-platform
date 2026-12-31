@@ -67,7 +67,7 @@ enum Commands {
         #[command(subcommand)]
         suite: BenchmarkSuite,
     },
-    /// Record the public order book and trades of BTC and ETH until stopped.
+    /// Record dYdX's public order book and trades of BTC and ETH until stopped.
     Record(cmd_record::RecordArgs),
     /// HTTP status server for k8s deployments.
     Serve(cmd_serve::ServeArgs),

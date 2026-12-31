@@ -1,19 +1,19 @@
-//! Records what Coinbase shows everyone about BTC and ETH: the order book and the trades of its
-//! small US futures, complete and word for word, and beside them the ten best prices and the
-//! trades of the coins themselves.
+//! Records what dYdX shows everyone about BTC and ETH, word for word: every change of the order
+//! book, every trade, and the oracle's prices and the funding.
 //!
-//! Nobody sells or gives away this history, so a rule for short trades can only be tested on what
-//! was recorded. The recorder needs no key, has no account, and cannot send an order.
+//! Nobody gives this history away, so a rule for short trades can only be tested on what was
+//! recorded. The recorder needs no key, knows no wallet, and cannot send an order. It asks dYdX
+//! directly and never through a gateway, for the reason in `quant-api/src/dydx/indexer.rs`.
 //!
-//! Each feed writes one gzip file an hour, `<feed>/<day>/<hour>-<start>.jsonl.gz`, with one JSON
-//! object a line. `r` is the time of arrival in microseconds since 1970, and the rest is one of:
+//! It writes one gzip file an hour, `dydx/<day>/<hour>-<start>.jsonl.gz`, with one JSON object a
+//! line. `r` is the time of arrival in microseconds since 1970, and the rest is one of:
 //!
-//! - `m`: a message, exactly as Coinbase sent it.
-//! - `p`, `t`, `b`, `a`: the best bids and asks of a coin as `[price, size]`, at Coinbase's time `t`.
-//! - `book`, `t`, `b`, `a`: the whole order book, at the start of a file.
-//! - `product`: price, funding and open interest of a future, once a minute.
+//! - `m`: a message, exactly as dYdX sent it.
+//! - `book`, `b`, `a`: the whole order book of a market as `[price, size]`, at the start of a file.
 //! - `mark`: `open` when a connection starts, `lost` when it ends, and `stop` when the recorder
-//!   ends. Between `lost` and the next snapshot, nothing is known.
+//!   ends. Between the last message before `lost` and the next `subscribed`, nothing is known.
+//!
+//! The lines are in the order in which dYdX numbered its messages, not always in that of `r`.
 
 mod book;
 mod feed;
@@ -25,32 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, watch};
 
-/// What is recorded over one connection.
-#[derive(Clone, Copy, Debug)]
-pub struct Feed {
-    pub name: &'static str,
-    pub products: &'static [&'static str],
-    /// Keep every message of the order book. If not, keep the best prices each time they change.
-    pub whole_book: bool,
-    /// Ask once a minute for funding and open interest too.
-    pub is_future: bool,
-}
-
-/// A connection of its own for each, so that the busy one does not hold up the other.
-pub const FEEDS: [Feed; 2] = [
-    Feed {
-        name: "futures",
-        products: &["BIP-20DEC30-CDE", "ETP-20DEC30-CDE"],
-        whole_book: true,
-        is_future: true,
-    },
-    Feed {
-        name: "spot",
-        products: &["BTC-USD", "ETH-USD"],
-        whole_book: false,
-        is_future: false,
-    },
-];
+pub(crate) const MARKETS: [&str; 2] = ["BTC-USD", "ETH-USD"];
 
 /// Something that happened, with its time of arrival in microseconds since 1970.
 #[derive(Debug)]
@@ -63,7 +38,6 @@ pub(crate) struct Event {
 pub(crate) enum What {
     Open,
     Message(String),
-    Product(String),
     Lost(String),
 }
 
@@ -72,27 +46,22 @@ pub(crate) fn now() -> i64 {
     since.map_or(0, |time| time.as_micros() as i64)
 }
 
-/// Records all feeds into `folder` until the program is told to stop. A lost connection is
-/// opened again. A file that cannot be written ends the recorder, so that somebody notices.
+/// Records into `folder` until the program is told to stop. A lost connection is opened again. A
+/// file that cannot be written ends the recorder, so that somebody notices.
 pub async fn run(folder: &Path) -> Result<()> {
     let (stop, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-    for feed in FEEDS {
-        // Room for minutes of messages, so a slow disk does not falsify the times of arrival.
-        let (send, mut receive) = mpsc::channel::<Event>(10_000);
-        let mut tape = tape::Tape::new(folder, feed)?;
-        tasks.spawn_blocking(move || {
-            while let Some(event) = receive.blocking_recv() {
-                tape.take(event)
-                    .with_context(|| format!("could not record {}", feed.name))?;
-            }
-            tape.finish(now())
-        });
-        if feed.is_future {
-            tasks.spawn(feed::ask_every_minute(feed, send.clone(), stopped.clone()));
+    // Room for half a minute, so a slow disk does not falsify the times of arrival. A slower one
+    // costs the connection, and that is marked.
+    let (send, mut receive) = mpsc::channel::<Event>(10_000);
+    let mut tape = tape::Tape::new(folder)?;
+    tasks.spawn_blocking(move || {
+        while let Some(event) = receive.blocking_recv() {
+            tape.take(event).context("could not record")?;
         }
-        tasks.spawn(feed::listen(feed, feed::STREAM, send, stopped.clone()));
-    }
+        tape.finish(now())
+    });
+    tasks.spawn(feed::listen(feed::STREAM, send, stopped));
 
     // The first task to end has failed, because they all go on until the program stops.
     let failed = tokio::select! {

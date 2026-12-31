@@ -1,27 +1,27 @@
-//! The order book of one product, put together from Coinbase's messages.
+//! The order book of one market, put together from dYdX's messages.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-/// A change of one price level.
+/// New sizes of price levels. dYdX writes a level as an object in the first message about a book,
+/// and as a list after that.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Changes {
+    bids: Vec<Change>,
+    asks: Vec<Change>,
+}
+
 #[derive(Debug, Deserialize)]
-pub struct Update {
-    side: Side,
-    price_level: String,
-    new_quantity: String,
+#[serde(untagged)]
+enum Change {
+    First { price: String, size: String },
+    Later(String, String),
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Side {
-    Bid,
-    #[serde(alias = "ask")]
-    Offer,
-}
-
-/// Price and size as Coinbase wrote them.
+/// Price and size as dYdX wrote them.
 pub type Level = (String, String);
 
 /// Levels by price, in hundred-millionths of a dollar.
@@ -32,31 +32,34 @@ pub struct Book {
 }
 
 impl Book {
-    pub fn change(&mut self, updates: Vec<Update>) -> Result<()> {
-        for update in updates {
-            let side = match update.side {
-                Side::Bid => &mut self.bids,
-                Side::Offer => &mut self.asks,
-            };
-            let price = units(&update.price_level)?;
-            if units(&update.new_quantity)? == 0 {
-                side.remove(&price);
-            } else {
-                side.insert(price, (update.price_level, update.new_quantity));
+    pub fn change(&mut self, changes: Changes) -> Result<()> {
+        for (side, changes) in [
+            (&mut self.bids, changes.bids),
+            (&mut self.asks, changes.asks),
+        ] {
+            for change in changes {
+                let (Change::First { price, size } | Change::Later(price, size)) = change;
+                let key = units(&price)?;
+                if units(&size)? == 0 {
+                    side.remove(&key);
+                } else {
+                    side.insert(key, (price, size));
+                }
             }
         }
         Ok(())
     }
 
-    /// The best bids and asks, at most `depth` of each, the best one first.
-    pub fn best(&self, depth: usize) -> (Vec<&Level>, Vec<&Level>) {
+    /// All bids and asks, the best one first.
+    pub fn levels(&self) -> (Vec<&Level>, Vec<&Level>) {
         (
-            self.bids.values().rev().take(depth).collect(),
-            self.asks.values().take(depth).collect(),
+            self.bids.values().rev().collect(),
+            self.asks.values().collect(),
         )
     }
 
-    /// Whether somebody bids as much as another asks. In a sound book, they would have traded.
+    /// Whether somebody bids as much as another asks. Every node of dYdX has a book of its own, so
+    /// this happens for moments.
     pub fn is_crossed(&self) -> bool {
         match (self.bids.last_key_value(), self.asks.first_key_value()) {
             (Some((bid, _)), Some((ask, _))) => bid >= ask,
@@ -88,12 +91,6 @@ fn units(text: &str) -> Result<i64> {
 mod tests {
     use super::*;
 
-    fn book(updates: &str) -> Book {
-        let mut book = Book::default();
-        book.change(serde_json::from_str(updates).unwrap()).unwrap();
-        book
-    }
-
     #[test]
     fn numbers_are_read_exactly() {
         assert_eq!(units("49415").unwrap(), 4_941_500_000_000);
@@ -114,27 +111,23 @@ mod tests {
     }
 
     #[test]
-    fn the_best_prices_come_first_and_an_empty_level_goes() {
-        let mut book = book(
-            r#"[{"side":"bid","price_level":"9.5","new_quantity":"1"},
-                {"side":"bid","price_level":"10","new_quantity":"2"},
-                {"side":"offer","price_level":"11","new_quantity":"3"},
-                {"side":"offer","price_level":"10.5","new_quantity":"4"}]"#,
+    fn both_ways_to_write_a_level_make_one_book() {
+        let mut book = Book::default();
+        let mut change = |text: &str| book.change(serde_json::from_str(text).unwrap()).unwrap();
+        change(
+            r#"{"bids":[{"price":"9.5","size":"1"},{"price":"10","size":"2"}],
+                "asks":[{"price":"11","size":"3"},{"price":"10.5","size":"4"}]}"#,
         );
-        let price = |level: &&Level| level.0.clone();
-        let (bids, asks) = book.best(10);
-        assert_eq!(bids.iter().map(price).collect::<Vec<_>>(), ["10", "9.5"]);
-        assert_eq!(asks.iter().map(price).collect::<Vec<_>>(), ["10.5", "11"]);
-        assert_eq!(book.best(1).0.len(), 1);
+        change(r#"{"asks":[["10.50","0"]]}"#);
+        change(r#"{"bids":[["9.5","7"]]}"#);
+        let text = |levels: Vec<&Level>| format!("{levels:?}");
+        let (bids, asks) = book.levels();
+        assert_eq!(text(bids), r#"[("10", "2"), ("9.5", "7")]"#);
+        assert_eq!(text(asks), r#"[("11", "3")]"#);
         assert!(!book.is_crossed());
 
-        let gone = r#"[{"side":"offer","price_level":"10.50","new_quantity":"0"},
-                       {"side":"bid","price_level":"11","new_quantity":"1"}]"#;
-        book.change(serde_json::from_str(gone).unwrap()).unwrap();
-        assert_eq!(
-            book.best(10).1.iter().map(price).collect::<Vec<_>>(),
-            ["11"]
-        );
+        let crossing = serde_json::from_str(r#"{"bids":[["11","1"]]}"#).unwrap();
+        book.change(crossing).unwrap();
         assert!(book.is_crossed());
     }
 }
