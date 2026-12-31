@@ -165,8 +165,13 @@ export interface WalletReport {
   /** Dollars that may go into coins within 24 hours. */
   buys_a_day: number;
   stopped: { at: number; by: 'person' | 'loss' } | null;
+  /**
+   * Whether the rule may open shorts on GMX. Missing when the program is of a version that cannot.
+   */
+  may_bet?: boolean;
   /** The end of the last hour that it has decided with. */
   decided: string | null;
+  /** Negative for a short. */
   targets: { symbol: string; share: number }[];
   held: { symbol: string; share: number }[];
   /** Newest first. */
@@ -188,7 +193,7 @@ export interface WalletReport {
   /** In dollars: what a moment may lose at its stop, and how much it can buy for. */
   moment_limits?: { risk: number; most: number; least: number };
   /**
-   * The owner's own positions on GMX in the coins that the program knows. Null until it has looked.
+   * The positions on GMX in the coins that the program knows. Null until it has looked.
    * All of this is missing when the program is of a version that cannot change them.
    */
   positions?: WalletPosition[] | null;
@@ -202,10 +207,12 @@ export interface WalletReport {
   changes?: WalletChange[];
 }
 
-/** A position that the owner has opened by hand on GMX. All in dollars. */
+/** A position on GMX. All in dollars. */
 export interface WalletPosition {
   /** GMX's name for it. */
   key: string;
+  /** The rule opened it and closes it again. All others are the owner's, opened by hand. */
+  by_rule?: boolean;
   symbol: string;
   long: boolean;
   size: number;
@@ -249,14 +256,16 @@ export interface WalletOrder {
 export type PositionChange =
   'stop' | 'take_profit' | 'close' | 'remove_stop' | 'remove_take_profit';
 
-/** What the owner wanted of a position on GMX. */
+/** What the owner or the rule wanted of a position on GMX. */
 export interface WalletChange {
   id: number;
   position: string;
   symbol: string;
   long: boolean;
-  change: PositionChange;
-  /** The price, or the part to close. */
+  /** Only the rule opens positions. */
+  change: PositionChange | 'open';
+  by_rule?: boolean;
+  /** The price, or the part to close, or the dollars to open it with. */
   amount: number | null;
   at: number;
   state: 'asked' | 'placed' | 'done' | 'ended' | 'failed';
@@ -543,6 +552,9 @@ export const walletToCash = () => apiPost<Crypto>('/crypto/wallet/cash', {});
 export const changeWalletPosition = (key: string, change: PositionChange, amount?: number) =>
   apiPost<Crypto>(`/crypto/wallet/positions/${encodeURIComponent(key)}`, { change, amount });
 export const resumeWallet = () => apiPost<Crypto>('/crypto/wallet/resume', {});
+/** Lets the wallet's rule open shorts on GMX, or makes it close those that it has. */
+export const allowShorts = (allowed: boolean) =>
+  apiPost<Crypto>('/crypto/wallet/bets', { allowed });
 
 /** Changes once a day. The server works it out again when a day is over. */
 export const coinResultsQuery = queryOptions({

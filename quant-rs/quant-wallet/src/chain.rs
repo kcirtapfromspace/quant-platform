@@ -158,7 +158,7 @@ pub fn from_hex(text: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn quantity(value: &Value) -> Result<u128> {
+pub fn quantity(value: &Value) -> Result<u128> {
     let text = value.as_str().context("the node sent no number")?;
     Ok(u128::from_str_radix(text.trim_start_matches("0x"), 16)?)
 }
@@ -290,7 +290,10 @@ impl Receipt {
             worked: quantity(&answer["status"])? == 1,
             fee: gas * quantity(&answer["effectiveGasPrice"])?,
             block: quantity(&answer["blockNumber"])?.try_into()?,
-            logs: answer["logs"].as_array().cloned().unwrap_or_default(),
+            // Without them nobody knows what it did.
+            logs: (answer["logs"].as_array())
+                .context("a receipt without its notes")?
+                .clone(),
         })
     }
 
@@ -564,5 +567,16 @@ mod tests {
         word[3] = 1;
         assert!(number(&word).is_err());
         assert!(from_hex("0xzz").is_err() && from_hex("0x123").is_err());
+    }
+
+    #[test]
+    fn a_receipt_without_its_notes_says_nothing() {
+        let mut answer = json!({
+            "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1", "blockNumber": "0x9",
+            "logs": [],
+        });
+        assert!(Receipt::read(&answer).unwrap().worked);
+        answer.as_object_mut().unwrap().remove("logs");
+        assert!(Receipt::read(&answer).is_err());
     }
 }

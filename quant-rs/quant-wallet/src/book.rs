@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::{
     chain::{from_hex, hex, Word},
-    gmx::Change,
+    gmx::{self, Change},
 };
 
 const TABLES: &str = "
@@ -45,16 +45,28 @@ CREATE TABLE IF NOT EXISTS changes (
     gmx_order TEXT, block INTEGER, paid REAL, ended_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_change_at_a_time ON changes (position)
-    WHERE state = 'asked';";
-/// What a transaction is for. Files from before there were such things do not have these.
-const LATER_COLUMNS: [(&str, &str); 2] = [
+    WHERE state = 'asked';
+CREATE TABLE IF NOT EXISTS bets (
+    position TEXT PRIMARY KEY, symbol TEXT NOT NULL, sizes TEXT NOT NULL,
+    entered_at INTEGER
+);";
+/// What a transaction is for, and who wanted a change. Files from before there were such things do
+/// not have these.
+const LATER_COLUMNS: [(&str, &str, &str); 3] = [
     (
+        "sent",
         "moment",
         "ALTER TABLE sent ADD COLUMN moment INTEGER REFERENCES moments (id)",
     ),
     (
+        "sent",
         "change",
         "ALTER TABLE sent ADD COLUMN change INTEGER REFERENCES changes (id)",
+    ),
+    (
+        "changes",
+        "by_rule",
+        "ALTER TABLE changes ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0",
     ),
 ];
 
@@ -197,7 +209,21 @@ pub struct Bought {
     pub hit_at: Option<i64>,
 }
 
-/// Something that the owner wants of a position on GMX, and what became of it.
+/// A position on GMX that belongs to the program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnBet {
+    /// GMX's key.
+    pub position: String,
+    pub symbol: String,
+    /// Every size that it can have by the orders of the program: one, until nobody knows what became
+    /// of an order.
+    pub sizes: Vec<u128>,
+    /// When GMX says that it was opened or added to for the last time, in seconds. Missing until it
+    /// was seen after that.
+    pub entered_at: Option<i64>,
+}
+
+/// Something that the owner or the rule wants of a position on GMX, and what became of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asked {
     pub id: i64,
@@ -206,6 +232,8 @@ pub struct Asked {
     pub symbol: String,
     pub long: bool,
     pub change: Change,
+    /// Nobody asked for it: it is for a bet of the rule.
+    pub by_rule: bool,
     pub at: i64,
     pub state: Progress,
     /// Why it ended or failed.
@@ -264,6 +292,7 @@ fn read_change(row: &Row) -> rusqlite::Result<Asked> {
         symbol: row.get("symbol")?,
         long: row.get("long")?,
         change: Change::named(&kind, amount).ok_or_else(broken)?,
+        by_rule: row.get("by_rule")?,
         at: row.get("asked_at")?,
         state: (all.into_iter().find(|known| known.name() == state)).unwrap_or(Progress::Failed),
         why: row.get("why")?,
@@ -388,9 +417,9 @@ impl Book {
         // The file is all that knows of a transaction between its signature and its receipt.
         file.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         file.execute_batch(TABLES)?;
-        for (name, add) in LATER_COLUMNS {
-            let known = "SELECT count(*) FROM pragma_table_info('sent') WHERE name = ?1";
-            if file.query_row(known, [name], |row| row.get::<_, i64>(0))? == 0 {
+        for (table, name, add) in LATER_COLUMNS {
+            let known = "SELECT count(*) FROM pragma_table_info(?1) WHERE name = ?2";
+            if file.query_row(known, [table, name], |row| row.get::<_, i64>(0))? == 0 {
                 file.execute_batch(add)?;
             }
         }
@@ -472,6 +501,15 @@ impl Book {
     pub fn note_done(&self, symbol: &str) -> Result<()> {
         let change = "UPDATE targets SET done = 1
              WHERE symbol = ?1 AND day = (SELECT value FROM facts WHERE name = 'decided')";
+        self.file.execute(change, [symbol])?;
+        Ok(())
+    }
+
+    /// The rule bets no more on this coin before the next decision. What it wants of the coin
+    /// itself stays.
+    pub fn note_no_bet(&self, symbol: &str) -> Result<()> {
+        let change = "UPDATE targets SET done = 1 WHERE symbol = ?1 AND share < 0
+                          AND day = (SELECT value FROM facts WHERE name = 'decided')";
         self.file.execute(change, [symbol])?;
         Ok(())
     }
@@ -627,14 +665,17 @@ impl Book {
                 close_moment(&change, id, fill.price, at)?;
             }
         }
-        let facts = [("block", Some(block.to_string())), ("balances", balances)];
-        for (name, value) in facts {
-            if let Some(value) = value {
-                change.execute(
-                    "INSERT OR REPLACE INTO facts VALUES (?1, ?2)",
-                    params![name, value],
-                )?;
-            }
+        // A machine of the node that is behind does not turn it back.
+        change.execute(
+            "INSERT INTO facts VALUES ('block', ?1) ON CONFLICT (name)
+             DO UPDATE SET value = MAX(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+            [block.to_string()],
+        )?;
+        if let Some(balances) = balances {
+            change.execute(
+                "INSERT OR REPLACE INTO facts VALUES ('balances', ?1)",
+                [balances],
+            )?;
         }
         Ok(change.commit()?)
     }
@@ -663,10 +704,12 @@ impl Book {
         Ok(self.file.query_row(query, [at], |row| row.get(0))?)
     }
 
-    /// Dollars that went into coins since then.
+    /// Dollars that went into coins and into bets since then.
     pub fn bought_since(&self, at: i64) -> Result<f64> {
-        let query = "SELECT total(value) FROM sent
-                     WHERE bought AND state IN ('waits', 'worked') AND at >= ?1";
+        let query = "SELECT (SELECT total(value) FROM sent
+                             WHERE bought AND state IN ('waits', 'worked') AND at >= ?1)
+                          + (SELECT total(amount) FROM changes
+                             WHERE kind = 'open' AND state != 'failed' AND asked_at >= ?1)";
         Ok(self.file.query_row(query, [at], |row| row.get(0))?)
     }
 
@@ -736,6 +779,116 @@ impl Book {
         Ok(())
     }
 
+    // ── Bets of the rule ──────────────────────────────────────────────────────
+
+    /// Whether the owner lets the rule bet on falling prices.
+    pub fn may_bet(&self) -> Result<bool> {
+        Ok(self.fact("may_bet")?.unwrap_or(false))
+    }
+
+    /// It decides anew then, also in the same hour.
+    pub fn allow_bets(&mut self, yes: bool) -> Result<()> {
+        let change = self.file.transaction()?;
+        change.execute("DELETE FROM facts WHERE name = 'decided'", [])?;
+        change.execute(
+            "INSERT OR REPLACE INTO facts VALUES ('may_bet', ?1)",
+            [yes.to_string()],
+        )?;
+        Ok(change.commit()?)
+    }
+
+    /// The positions on GMX that belong to the program.
+    pub fn bets(&self) -> Result<Vec<OwnBet>> {
+        let query = "SELECT position, symbol, sizes, entered_at FROM bets";
+        let mut query = self.file.prepare(query)?;
+        let bets = query.query_map([], |row| {
+            let sizes = read_sizes(&row.get::<_, String>(2)?);
+            Ok(OwnBet {
+                position: row.get(0)?,
+                symbol: row.get(1)?,
+                sizes: sizes.ok_or(rusqlite::Error::InvalidQuery)?,
+                entered_at: row.get(3)?,
+            })
+        })?;
+        Ok(bets.collect::<Result<_, _>>()?)
+    }
+
+    /// What the chain says of it now.
+    pub fn count_bet(&self, position: &str, units: u128, entered_at: i64) -> Result<()> {
+        let change = "UPDATE bets SET sizes = ?2, entered_at = ?3 WHERE position = ?1";
+        let values = params![position, units.to_string(), entered_at];
+        self.file.execute(change, values)?;
+        Ok(())
+    }
+
+    /// Nobody knows what became of this order. If it is one of the rule, its bet can have the old
+    /// size or the new one.
+    pub fn doubt_bet(&self, id: i64) -> Result<()> {
+        resize_bet(&self.file, id, false)
+    }
+
+    /// There is none any more, or it is the owner's now.
+    pub fn forget_bet(&self, position: &str) -> Result<()> {
+        let change = self.file.unchecked_transaction()?;
+        // Its stop was reached, or the owner closed it or took it over. The rule opens no other one
+        // before the next hour then.
+        change.execute(
+            "UPDATE targets SET done = 1 WHERE share < 0
+                 AND day = (SELECT value FROM facts WHERE name = 'decided')
+                 AND symbol = (SELECT symbol FROM bets
+                               WHERE position = ?1 AND (sizes != '0' OR entered_at IS NOT NULL))",
+            [position],
+        )?;
+        change.execute("DELETE FROM bets WHERE position = ?1", [position])?;
+        Ok(change.commit()?)
+    }
+
+    /// Like [`Book::ask_change`], for the rule. What it opens belongs to the program from here on.
+    pub fn ask_by_rule(
+        &mut self,
+        (position, symbol, long): (&str, &str, bool),
+        wish: Change,
+        at: i64,
+    ) -> Result<()> {
+        let (kind, amount) = wish.name();
+        let change = self.file.transaction()?;
+        change.execute(
+            "INSERT INTO changes (position, symbol, long, kind, amount, asked_at, state, by_rule)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'asked', 1)",
+            params![position, symbol, long, kind, amount, at],
+        )?;
+        if let Change::Open(_) = wish {
+            change.execute(
+                "INSERT OR IGNORE INTO bets (position, symbol, sizes) VALUES (?1, ?2, '0')",
+                [position, symbol],
+            )?;
+        }
+        Ok(change.commit()?)
+    }
+
+    /// How many orders of the rule GMX ever had.
+    pub fn orders_of_the_rule(&self) -> Result<usize> {
+        let query = "SELECT count(*) FROM changes WHERE by_rule AND gmx_order IS NOT NULL";
+        Ok(self.file.query_row(query, [], |row| row.get(0))?)
+    }
+
+    /// Whether this change opens a position.
+    pub fn opens(&self, change: i64) -> Result<bool> {
+        let query = "SELECT kind = 'open' FROM changes WHERE id = ?1";
+        Ok(self.file.query_row(query, [change], |row| row.get(0))?)
+    }
+
+    /// How many orders of the rule for the same as `wish` failed since then.
+    pub fn failed_by_rule(&self, symbol: &str, wish: Change, at: i64) -> Result<u32> {
+        let query = "SELECT count(*) FROM changes
+                     WHERE by_rule AND state = 'failed' AND symbol = ?1 AND kind = ?2
+                         AND asked_at >= ?3";
+        let values = params![symbol, wish.name().0, at];
+        Ok(self.file.query_row(query, values, |row| row.get(0))?)
+    }
+
+    // ── What becomes of changes ───────────────────────────────────────────────
+
     /// Its order was still there in this block, so what becomes of it is found in a later one.
     pub fn still_waits(&self, id: i64, block: u64) -> Result<()> {
         self.file.execute(
@@ -754,12 +907,17 @@ impl Book {
         paid: Option<f64>,
         at: i64,
     ) -> Result<()> {
-        self.file.execute(
+        // Together, or a bet that has a new size would look as if somebody else had changed it.
+        let change = self.file.unchecked_transaction()?;
+        if state == Progress::Done {
+            resize_bet(&change, id, true)?;
+        }
+        change.execute(
             "UPDATE changes SET state = ?2, why = ?3, paid = ?4, ended_at = ?5
              WHERE id = ?1 AND state IN ('asked', 'placed')",
             params![id, state.name(), why, paid, at],
         )?;
-        Ok(())
+        Ok(change.commit()?)
     }
 
     // ── Moments ───────────────────────────────────────────────────────────────
@@ -838,6 +996,46 @@ impl Book {
         self.file.execute(change, params![id, why, at])?;
         Ok(())
     }
+}
+
+fn read_sizes(text: &str) -> Option<Vec<u128>> {
+    text.split(' ').map(|size| size.parse().ok()).collect()
+}
+
+/// GMX has done this order, or maybe if it is not sure. If it is one of the rule, the bet has another
+/// size now.
+fn resize_bet(file: &Connection, id: i64, sure: bool) -> Result<()> {
+    let query = "SELECT bets.position, kind, amount, sizes FROM changes JOIN bets USING (position)
+                 WHERE id = ?1 AND by_rule AND state = 'placed'";
+    let found = file.query_row(query, [id], |row| {
+        let (position, kind): (String, String) = (row.get(0)?, row.get(1)?);
+        Ok((position, kind, row.get(2)?, row.get::<_, String>(3)?))
+    });
+    let Some((position, kind, amount, sizes)) = found.optional()? else {
+        return Ok(());
+    };
+    let before = read_sizes(&sizes).context("a bet without a size")?;
+    let mut sizes = if sure { Vec::new() } else { before.clone() };
+    match Change::named(&kind, amount) {
+        Some(Change::Open(dollars)) => {
+            let more = gmx::size(dollars);
+            sizes.extend(before.iter().map(|units| units + more));
+            // The stop of the old one can have come first. Then this is all.
+            sizes.push(more);
+        }
+        Some(Change::Close(share)) => {
+            sizes.extend(before.iter().map(|units| units - gmx::part(*units, share)));
+        }
+        _ => return Ok(()),
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
+    let sizes: Vec<String> = sizes.iter().map(u128::to_string).collect();
+    // An opening gives the position a new time, which the next look finds out.
+    let change = "UPDATE bets SET sizes = ?2, entered_at = iif(?3, NULL, entered_at)
+                  WHERE position = ?1";
+    file.execute(change, params![position, sizes.join(" "), kind == "open"])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1179,5 +1377,61 @@ mod tests {
             assert_eq!(book.waiting().unwrap(), Some(sent(buy())));
             assert!(book.changes(9).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn every_order_says_which_sizes_a_bet_can_have() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        let hour = "2027-01-01T06:00:00Z".parse().unwrap();
+        let (seven, five) = (gmx::size(7.0), gmx::size(5.0));
+        // GMX has this order, and then nobody or everybody knows what it did.
+        fn does(book: &mut Book, wish: Change, sure: bool) -> Vec<u128> {
+            book.ask_by_rule(("0xcc", "ETH", false), wish, 5).unwrap();
+            let id = book.changes(1).unwrap()[0].id;
+            let query = "UPDATE changes SET state = 'placed' WHERE id = ?1";
+            book.file.execute(query, [id]).unwrap();
+            if !sure {
+                book.doubt_bet(id).unwrap();
+            }
+            let end = if sure {
+                Progress::Done
+            } else {
+                Progress::Ended
+            };
+            book.end_change(id, end, None, None, 6).unwrap();
+            book.bets().unwrap()[0].sizes.clone()
+        }
+        assert_eq!(does(&mut book, Change::Open(7.0), false), [0, seven]);
+        book.count_bet("0xcc", seven, 60).unwrap();
+        assert_eq!(does(&mut book, Change::Stop(9.0), true), [seven]);
+        assert_eq!(book.bets().unwrap()[0].entered_at, Some(60));
+        // What was there can have ended at its stop just before.
+        assert_eq!(
+            does(&mut book, Change::Open(5.0), true),
+            [five, seven + five]
+        );
+        assert_eq!(book.bets().unwrap()[0].entered_at, None);
+        book.count_bet("0xcc", seven, 70).unwrap();
+        assert_eq!(
+            does(&mut book, Change::Close(0.5), false),
+            [seven - gmx::part(seven, 0.5), seven]
+        );
+        assert_eq!(does(&mut book, Change::Close(1.0), true), [0]);
+
+        // When it is over, this hour opens no other one. What is wanted of the coin itself stays.
+        book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
+        book.forget_bet("0xcc").unwrap();
+        book.note_no_bet("BTC").unwrap();
+        let done = |book: &Book| {
+            let targets = book.targets().unwrap().into_iter();
+            targets.map(|target| target.done).collect::<Vec<_>>()
+        };
+        assert_eq!(done(&book), [false, true]);
+        // One that never came to be closes no hour.
+        book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
+        (book.ask_by_rule(("0xcc", "ETH", false), Change::Open(7.0), 5)).unwrap();
+        book.forget_bet("0xcc").unwrap();
+        assert_eq!(done(&book), [false, false]);
     }
 }

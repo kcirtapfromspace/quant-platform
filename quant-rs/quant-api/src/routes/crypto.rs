@@ -138,6 +138,23 @@ pub async fn resume_wallet(State(state): State<Arc<AppState>>) -> ApiResult<Json
     Ok(Json(desk.view()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bets {
+    allowed: bool,
+}
+
+/// Whether the rule of the real wallet may bet on falling prices, with positions on GMX.
+pub async fn allow_wallet_bets(
+    State(state): State<Arc<AppState>>,
+    Json(wish): Json<Bets>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    desk.trader()?.allow_bets(wish.allowed).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
 /// A change of a position that the owner has opened on GMX with the real wallet.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

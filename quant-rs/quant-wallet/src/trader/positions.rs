@@ -1,4 +1,5 @@
-//! The positions that the owner has opened on GMX, and what the owner wants of them.
+//! The positions on GMX, and what the owner and the rule want of them. The owner opened them by
+//! hand, but for the bets of the rule: see [`super::bets`].
 //!
 //! One press of a button makes at most one order. Whatever happens on the way, nothing is tried a
 //! second time without another press. The dashboard names a position, a kind of change, and a price
@@ -32,6 +33,9 @@ const PIECE: u64 = 250_000;
 const PIECES: u32 = 8;
 /// The wallet's own stops wait while it searches.
 const SEARCHES_FOR: Duration = Duration::from_secs(10);
+/// After this it no longer asks what became of an order of the rule. The position itself says it as
+/// well, and has to get its stop or be closed.
+const RULE_ASKS_FOR: Duration = Duration::from_secs(120);
 
 /// What it knows of GMX and of the coins, and does not ask at every look.
 #[derive(Default)]
@@ -49,6 +53,7 @@ struct Gone {
     searched: u64,
     /// The one that was not tried for longest is the next, so none holds up the others.
     tried: Instant,
+    since: Instant,
 }
 
 /// A position for the dashboard. All in dollars.
@@ -56,6 +61,8 @@ struct Gone {
 pub struct PositionView {
     /// GMX's key, to name it with.
     pub key: String,
+    /// It is a bet of the rule. All others are the owner's.
+    pub by_rule: bool,
     pub symbol: String,
     pub long: bool,
     /// When it was opened, or added to for the last time, in milliseconds. The entry is the mean of
@@ -95,7 +102,7 @@ pub struct OrderView {
 }
 
 impl PositionView {
-    fn new(position: &Position, day: Option<f64>) -> Self {
+    fn new(position: &Position, day: Option<f64>, by_rule: bool) -> Self {
         let order = |order: &gmx::Order| OrderView {
             kind: order.kind,
             price: order.price,
@@ -109,6 +116,7 @@ impl PositionView {
         };
         Self {
             key: hex(&position.key),
+            by_rule,
             symbol: COINS[position.coin].into(),
             long: position.long,
             entered_at: position.entered_at * 1000,
@@ -134,7 +142,7 @@ impl PositionView {
     }
 }
 
-/// What the owner wanted, for the dashboard.
+/// What the owner or the rule wanted, for the dashboard.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ChangeView {
     pub id: i64,
@@ -142,7 +150,8 @@ pub struct ChangeView {
     pub symbol: String,
     pub long: bool,
     pub change: &'static str,
-    /// The price in dollars, or the part to close.
+    pub by_rule: bool,
+    /// The price in dollars, or the part to close, or the dollars to open it with.
     pub amount: Option<f64>,
     pub at: i64,
     pub state: Progress,
@@ -171,12 +180,15 @@ enum Ether {
     Enough,
     /// There will be, with some of the ether that the rule trades.
     FillUp,
-    /// With the reason for the person who asked.
-    Short(String),
+    /// With the reason for the person who asked, and what is needed.
+    Short(String, u128),
+    /// More would not help: the network is too expensive now.
+    Dear(String),
 }
 
 fn describe(change: Change, symbol: &str) -> String {
     match change {
+        Change::Open(dollars) => format!("bet ${dollars:.2} on {symbol} on GMX"),
         Change::Stop(price) => format!("set the stop of {symbol} on GMX to {price:.2}"),
         Change::TakeProfit(price) => {
             format!("set the take-profit of {symbol} on GMX to {price:.2}")
@@ -193,6 +205,9 @@ impl Trader {
     /// Makes a position smaller or safer. Asking twice for the same makes one order.
     pub async fn change_position(&self, key: &str, change: Change) -> Result<(), No> {
         let refuse = |why: &str| Err(No::Refused(why.into()));
+        if !change.is_for_people() {
+            return refuse("Only the rule of the wallet opens positions. Use GMX's own page");
+        }
         if !self.live {
             return refuse("The wallet's program only watches for now, and changes nothing");
         }
@@ -228,7 +243,8 @@ impl Trader {
         position.check(change).map_err(No::Refused)?;
         self.set_apart(&mut seen)?;
         let action = position.action(change, terms, base_fee);
-        if let Ether::Short(why) = self.ether_for(&seen, action.value, base_fee) {
+        let ether = self.ether_for(&seen, action.value, base_fee);
+        if let Ether::Short(why, _) | Ether::Dear(why) = ether {
             return Err(No::Refused(why));
         }
         {
@@ -292,6 +308,7 @@ impl Trader {
                 symbol: asked.symbol,
                 long: asked.long,
                 change,
+                by_rule: asked.by_rule,
                 amount,
                 waits: asked.change.waits(),
                 at: asked.at,
@@ -309,17 +326,24 @@ impl Trader {
     /// Looks at the positions and does what the owner wants of them. Says whether it sent something.
     /// Trouble with GMX is shown, and holds up nothing else that the wallet has to do. Trouble with
     /// one order or one change holds up no other either.
-    pub(super) async fn tend_positions(&self, seen: &Seen, block: u64) -> bool {
+    pub(super) async fn tend_positions(
+        &self,
+        seen: &mut Seen,
+        block: u64,
+        look: Result<Look>,
+        counted: bool,
+    ) -> bool {
         let dropped = self.drop_old_changes();
         // With an old wish still in the file nothing is done for any.
         let may_send = dropped.is_ok();
         let mut troubles = vec![dropped.err()];
         let mut sent = false;
-        match gmx::look(&self.node, self.me, &seen.prices, block).await {
+        match look {
             Ok(mut look) => {
                 troubles.push(self.note_orders(&look, block).err());
-                self.show_positions(&look).await;
+                troubles.push(self.show_positions(&look).await.err());
                 if may_send {
+                    troubles.push(self.wish_for_bets(&look, seen, counted).err());
                     match self.next_change(&look, seen).await {
                         Ok(done) => sent = done,
                         Err(error) => troubles.push(Some(error)),
@@ -357,8 +381,12 @@ impl Trader {
 
     /// Why nothing may be sent any more for what the owner wanted. Missing if it may.
     fn is_over(&self, asked: &Asked) -> Option<String> {
+        let is_wanted =
+            || !matches!(asked.change, Change::Open(_)) || self.still_wants(asked).unwrap_or(false);
         if !self.live {
             Some("The wallet's program only watches now".into())
+        } else if !is_wanted() {
+            Some("The rule does not want it any more, or may not bet now".into())
         } else if now() - asked.at > SENDS_WITHIN {
             let problem = self.view().positions_problem.unwrap_or_default();
             let why = format!("It could not be done within five minutes. {problem}");
@@ -368,20 +396,27 @@ impl Trader {
         }
     }
 
-    async fn show_positions(&self, look: &Look) {
+    async fn show_positions(&self, look: &Look) -> Result<()> {
         let days = self.normal_days(&look.positions).await;
+        let bets = self.book().bets()?;
         let shown = (look.positions.iter())
-            .map(|position| PositionView::new(position, days[position.coin]))
+            .map(|position| {
+                let key = hex(&position.key);
+                let by_rule = bets.iter().any(|bet| bet.position == key);
+                PositionView::new(position, days[position.coin], by_rule)
+            })
             .collect();
         self.change_view(|view| {
             (view.positions, view.other_positions) = (Some(shown), look.others);
         });
+        Ok(())
     }
 
     /// Does the first of the changes that is possible.
     async fn next_change(&self, look: &Look, seen: &Seen) -> Result<bool> {
         let asked = self.book().asked_changes()?;
-        if look.positions.is_empty() && asked.is_empty() {
+        let forgotten = self.forgotten_order(look)?;
+        if look.positions.is_empty() && asked.is_empty() && forgotten.is_none() {
             return Ok(false);
         }
         let (terms, base_fee) = tokio::try_join!(self.terms(), self.node.base_fee())?;
@@ -401,6 +436,10 @@ impl Trader {
                 }
             }
         }
+        if let Some(step) = forgotten {
+            self.send(step, seen, true).await?;
+            return Ok(true);
+        }
         trouble.map_or(Ok(false), Err)
     }
 
@@ -412,25 +451,84 @@ impl Trader {
         seen: &Seen,
         (terms, base_fee): (Terms, u128),
     ) -> Result<bool> {
+        if asked.by_rule {
+            let bets = self.book().bets()?;
+            if !bets.iter().any(|bet| bet.position == asked.position) {
+                self.fail(asked.id, "The position there is the owner's now")?;
+                return Ok(false);
+            }
+        }
         // The position and the price may have moved since the owner said yes.
         let mut positions = look.positions.iter();
-        let Some(position) = positions.find(|known| hex(&known.key) == asked.position) else {
-            if let Some(trouble) = &look.trouble {
-                anyhow::bail!("{trouble}");
+        let position = positions.find(|known| hex(&known.key) == asked.position);
+        if let Some(position) = position {
+            ensure!(
+                !asked.by_rule || seen.bets.has(&position.key),
+                "it cannot tell now whether the position in {} is its own",
+                asked.symbol
+            );
+            (position.known_for(asked.change)).map_err(anyhow::Error::msg)?;
+            if position.has(asked.change) {
+                (self.book()).end_change(asked.id, Progress::Done, None, None, now())?;
+                return Ok(false);
             }
-            self.fail(asked.id, "The position was closed in the meantime")?;
-            return Ok(false);
+            if let Err(why) = position.check(asked.change) {
+                self.fail(asked.id, &why)?;
+                return Ok(false);
+            }
+        }
+        let action = match (asked.change, position) {
+            (Change::Open(dollars), _) => {
+                let opening = self.opening(coin_of(&asked.symbol)?, asked.long, dollars, seen);
+                ensure!(
+                    hex(&opening.key()) == asked.position && look.trouble.is_none(),
+                    "it cannot tell what it has on GMX, so it opens nothing"
+                );
+                if let Some(why) = self.is_no_longer_right(asked, dollars, position, seen)? {
+                    self.fail(asked.id, why)?;
+                    return Ok(false);
+                }
+                let failures = self.book().failed_since(now() - FAILURES_WITHIN)?;
+                ensure!(
+                    failures < MOST_FAILURES,
+                    "{failures} transactions failed, so it opens nothing for some hours"
+                );
+                // Enough for this order, and for those that end it.
+                let filled = seen.has.ether >= KEEP_ETHER / 4 * 3;
+                let ready = if filled {
+                    None
+                } else {
+                    self.fetch_ether(seen, 0).await?
+                };
+                if let Some(step) = ready {
+                    self.send(step, seen, false).await?;
+                    return Ok(true);
+                }
+                if !opening.is_allowed(&self.node).await? {
+                    let step = Step {
+                        why: "let GMX take the dollars of the next bet".into(),
+                        trade: None,
+                        moment: None,
+                        change: None,
+                        action: opening.allow(),
+                    };
+                    self.send(step, seen, false).await?;
+                    return Ok(true);
+                }
+                opening.action(terms, base_fee)
+            }
+            (Change::Close(share), Some(bet)) if asked.by_rule => {
+                bet.close_with_its_dollars(share, terms, base_fee)
+            }
+            (change, Some(position)) => position.action(change, terms, base_fee),
+            (_, None) => {
+                if let Some(trouble) = &look.trouble {
+                    anyhow::bail!("{trouble}");
+                }
+                self.fail(asked.id, "The position was closed in the meantime")?;
+                return Ok(false);
+            }
         };
-        (position.known_for(asked.change)).map_err(anyhow::Error::msg)?;
-        if position.has(asked.change) {
-            (self.book()).end_change(asked.id, Progress::Done, None, None, now())?;
-            return Ok(false);
-        }
-        if let Err(why) = position.check(asked.change) {
-            self.fail(asked.id, &why)?;
-            return Ok(false);
-        }
-        let action = position.action(asked.change, terms, base_fee);
         let mut step = Step {
             why: describe(asked.change, &asked.symbol),
             trade: None,
@@ -449,7 +547,19 @@ impl Trader {
                     action: unwrap(KEEP_ETHER),
                 }
             }
-            Ether::Short(why) => {
+            Ether::Short(why, needs) => {
+                let ready = if asked.by_rule {
+                    self.fetch_ether(seen, needs).await?
+                } else {
+                    None
+                };
+                let Some(ready) = ready else {
+                    self.fail(asked.id, &why)?;
+                    return Ok(false);
+                };
+                step = ready;
+            }
+            Ether::Dear(why) => {
                 self.fail(asked.id, &why)?;
                 return Ok(false);
             }
@@ -459,8 +569,9 @@ impl Trader {
             self.fail(asked.id, &why)?;
             return Ok(false);
         }
-        // A wallet that is stopped, or on its way out, still lets its owner close a position.
-        self.send(step, seen, true).await?;
+        // A wallet that is stopped, or on its way out, still closes a position.
+        let leaving = !matches!(asked.change, Change::Open(_));
+        self.send(step, seen, leaving).await?;
         Ok(true)
     }
 
@@ -485,20 +596,28 @@ impl Trader {
                 self.fail(placed.id, "GMX's order for it is not known")?;
                 continue;
             };
-            if look.orders.contains(&order) {
+            if look.waits(&order) {
                 self.known().gone.remove(&placed.id);
                 self.book().still_waits(placed.id, block)?;
-                let mut orders = look.positions.iter().flat_map(|known| &known.orders);
+                let mut positions = look.positions.iter();
+                let is_there = positions.any(|known| hex(&known.key) == placed.position);
+                let is_taken_back = placed.by_rule && !is_there;
                 // Otherwise it would hold up everything else that the owner wants of the position.
-                if orders.any(|known| known.key == order && known.expired) {
+                if matches!(placed.change, Change::Close(_))
+                    && look.is_expired(&order)
+                    && !is_taken_back
+                {
                     let why = "GMX's keepers did not do it within five minutes. Closing again \
                                takes the old order back";
+                    // Until then a keeper can still do it.
+                    self.book().doubt_bet(placed.id)?;
                     self.fail(placed.id, why)?;
                 }
             } else if block > placed.block {
                 let gone = || Gone {
                     searched: block + 1,
                     tried: Instant::now(),
+                    since: Instant::now(),
                 };
                 self.known().gone.entry(placed.id).or_insert_with(gone);
             }
@@ -519,6 +638,11 @@ impl Trader {
         let all = async {
             let (mut pieces, mut trouble) = (PIECES, None);
             for (_, placed) in gone {
+                let since = self.known().gone.get(&placed.id).map(|gone| gone.since);
+                if placed.by_rule && since.is_some_and(|since| since.elapsed() > RULE_ASKS_FOR) {
+                    self.end_order(&placed, None, seen).await?;
+                    continue;
+                }
                 if let Err(error) = self.follow(&placed, &mut pieces, seen).await {
                     trouble.get_or_insert(error.context(format!(
                         "could not find out what became of the order to {}, and tries again",
@@ -564,14 +688,30 @@ impl Trader {
                 let why = "GMX carried the order out before it was removed";
                 (Progress::Failed, Some(why.into()), None)
             }
+            // An opening pays nothing, so it is over also when the node has no receipt for it.
+            Some(Outcome::Executed(_)) if matches!(placed.change, Change::Open(_)) => {
+                (Progress::Done, None, None)
+            }
             Some(Outcome::Executed(hash)) => {
                 let receipt = self.node.receipt(&hash).await?;
-                let receipt = receipt.context("the node has no receipt for GMX's order")?;
+                let receipt = receipt.context("the node has no receipt for GMX's order");
+                // A bet may need another order now. That is worth more than to know what it paid.
+                let receipt = match receipt {
+                    Err(_) if placed.by_rule => None,
+                    receipt => Some(receipt?),
+                };
+                let Some(receipt) = receipt else {
+                    return self.note_end(placed, Progress::Done, None, None);
+                };
                 let mut paid = USDC.amount(receipt.received(USDC.address, self.me)?);
                 for (token, price) in TOKENS.into_iter().zip(seen.prices) {
                     paid += token.amount(receipt.received(token.address, self.me)?) * price;
                 }
                 (Progress::Done, None, Some(paid))
+            }
+            Some(Outcome::Withdrawn(_)) if matches!(placed.change, Change::Open(_)) => {
+                let why = "GMX's keepers did not do it in time, so its dollars were taken back";
+                (Progress::Failed, Some(why.into()), None)
             }
             Some(Outcome::Withdrawn(why)) => (Progress::Ended, Some(why.to_string()), None),
             Some(Outcome::Refused(why)) => {
@@ -579,16 +719,36 @@ impl Trader {
                 (Progress::Failed, Some(why), None)
             }
             None => {
+                self.book().doubt_bet(placed.id)?;
                 let why = "GMX does not have it any more. Its own page shows why";
                 (Progress::Ended, Some(why.into()), None)
             }
         };
+        self.note_end(placed, state, why, paid)
+    }
+
+    fn note_end(
+        &self,
+        placed: &Asked,
+        state: Progress,
+        why: Option<String>,
+        paid: Option<f64>,
+    ) -> Result<()> {
+        // The rule does not try the same again and again. The next hour decides anew.
+        if state != Progress::Done && matches!(placed.change, Change::Open(_)) {
+            self.book().note_no_bet(&placed.symbol)?;
+        }
         let what = describe(placed.change, &placed.symbol);
         info!(
             "GMX, to {what}: {state:?} {}",
             why.as_deref().unwrap_or_default()
         );
-        (self.book()).end_change(placed.id, state, why.as_deref(), paid, now())
+        (self.book()).end_change(placed.id, state, why.as_deref(), paid, now())?;
+        if placed.by_rule {
+            // A new bet needs its stop now, and not at the next look.
+            self.hurry.notify_one();
+        }
+        Ok(())
     }
 
     /// What has to be there: GMX's fee, the most that the network can take, and enough to sell the
@@ -600,7 +760,7 @@ impl Trader {
         let needed = value + MOST_WORK * base_fee * 2 + stays;
         let dollars = |units: u128| WETH.amount(units) * seen.prices[ETHER];
         if dollars(value) > DEAREST_FEE_OUT {
-            Ether::Short(format!(
+            Ether::Dear(format!(
                 "GMX's keepers would cost up to ${:.2} now, because the network is busy. Try again \
                  later, or use GMX's own page",
                 dollars(value)
@@ -610,12 +770,13 @@ impl Trader {
         } else if seen.of_the_rule(ETHER) >= KEEP_ETHER && seen.has.ether + KEEP_ETHER >= needed {
             Ether::FillUp
         } else {
-            Ether::Short(format!(
+            let why = format!(
                 "The wallet has ${:.2} of ether for fees, and this needs ${:.2}: for GMX's keepers, \
                  for the network, and to sell the wallet's own coins later. Send it a little ether",
                 dollars(seen.has.ether),
                 dollars(needed)
-            ))
+            );
+            Ether::Short(why, needed)
         }
     }
 
@@ -656,7 +817,7 @@ impl Trader {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::trader) mod tests {
     use std::sync::{Arc, Mutex};
 
     use axum::{extract::State, http::StatusCode, Json, Router};
@@ -668,9 +829,9 @@ mod tests {
         gmx::tests::note,
     };
 
-    const ETHER_PRICE: f64 = 2_000.0;
+    pub(in crate::trader) const ETHER_PRICE: f64 = 2_000.0;
     const MARKET: Address = Address::new("70d95587d40A2caf56bd97485aB3Eec10Bee6336");
-    const ORDER: Word = [5; 32];
+    pub(in crate::trader) const ORDER: Word = [5; 32];
 
     /// The public node works for this many blocks, and refuses some more.
     const NODE_SEARCHES: u64 = 866_220;
@@ -678,45 +839,72 @@ mod tests {
 
     /// What the chain has. The wallet has $20 of ether for fees, $50 of dollars and maybe a long
     /// position of $100 with $50 behind it. A second one is short.
-    struct Chain {
-        block: u64,
-        positions: u128,
+    pub(in crate::trader) struct Chain {
+        pub block: u64,
+        pub positions: u128,
+        /// Dollars in a short position with as much behind it, and in an order that opens one.
+        pub bet: Option<u128>,
+        pub opening: Option<u128>,
+        /// When it was opened, by the clock of the chain, which stands at `time`.
+        pub bet_at: u128,
+        /// The price at which it was opened.
+        pub entry: u128,
+        pub time: u64,
+        /// The owner has the same short with ether behind it, and GMX lists it first.
+        pub twin: bool,
+        /// An order that closes the bet waits.
+        pub closing: bool,
+        /// The price of the stops that wait, and whether GMX has tried them in vain.
+        pub stop: u128,
+        pub frozen: bool,
         /// Orders that wait, and whether they can be read.
-        orders: Vec<(Word, bool)>,
+        pub orders: Vec<(Word, bool)>,
         /// The searches for notes, and whether all are refused as too many.
         searches: Vec<(u64, u64)>,
-        is_busy: bool,
+        pub is_busy: bool,
         /// So many transactions are refused before one is tried.
         refuses: u32,
         /// Transactions get into the chain.
-        mines: bool,
-        ether: u128,
-        coins: u128,
-        base_fee: u128,
+        pub mines: bool,
+        pub ether: u128,
+        /// In its smallest unit.
+        pub cash: u128,
+        pub coins: u128,
+        pub base_fee: u128,
         /// GMX's notes about the order.
-        notes: Vec<Value>,
+        pub notes: Vec<Value>,
         /// What a transaction paid to the wallet, in dollars.
         paid: u128,
-        sent: Vec<String>,
+        pub sent: Vec<String>,
     }
 
-    struct Pretend {
+    pub(in crate::trader) struct Pretend {
         chain: Arc<Mutex<Chain>>,
-        trader: Trader,
+        pub trader: Trader,
         address: String,
         folder: tempfile::TempDir,
     }
 
-    async fn pretend(live: bool) -> Pretend {
+    pub(in crate::trader) async fn pretend(live: bool) -> Pretend {
         let chain = Arc::new(Mutex::new(Chain {
             block: 9,
             positions: 1,
+            bet: None,
+            opening: None,
+            bet_at: 70,
+            entry: ETHER_PRICE as u128,
+            time: 100,
+            twin: false,
+            closing: false,
+            stop: 1_800,
+            frozen: false,
             orders: Vec::new(),
             searches: Vec::new(),
             is_busy: false,
             refuses: 0,
             mines: true,
             ether: 10_000_000_000_000_000,
+            cash: 50_000_000,
             coins: 0,
             base_fee: 20_000_000,
             notes: Vec::new(),
@@ -761,14 +949,15 @@ mod tests {
         let result = match asked["method"].as_str().unwrap() {
             "eth_blockNumber" => json!(format!("{:#x}", chain.block)),
             "eth_getBalance" => json!(format!("{:#x}", chain.ether)),
-            "eth_getTransactionCount" => json!("0x3"),
+            "eth_getTransactionCount" => json!(format!("{:#x}", 3 + chain.sent.len())),
             "eth_estimateGas" if chain.refuses > 0 => {
                 chain.refuses -= 1;
                 return fine(json!({ "error": { "message": "execution reverted" } }));
             }
             "eth_estimateGas" => json!("0x100000"),
             "eth_getBlockByNumber" => {
-                json!({ "baseFeePerGas": format!("{:#x}", chain.base_fee), "timestamp": "0x64" })
+                let (fee, time) = (chain.base_fee, chain.time);
+                json!({ "baseFeePerGas": format!("{fee:#x}"), "timestamp": format!("{time:#x}") })
             }
             "eth_getLogs" => {
                 let of = |value: &Value| {
@@ -820,7 +1009,8 @@ mod tests {
         let asks = |signature: &str| data[..4] == call_data(signature, &[]);
         let dollars = |n: u128| uint(n * 10u128.pow(30));
         if asks("getAccountPositions(address,address,uint256,uint256)") {
-            let mut list = vec![uint(32), uint(chain.positions)];
+            let bets = u128::from(chain.bet.is_some()) + u128::from(chain.twin);
+            let mut list = vec![uint(32), uint(chain.positions + bets)];
             for number in 0..chain.positions {
                 list.extend([me.word(), MARKET.word(), USDC.address.word()]);
                 list.extend([dollars(100), uint(5 * 10u128.pow(16)), uint(50_000_000)]);
@@ -828,31 +1018,59 @@ mod tests {
                 list.extend([uint(90), uint(0), uint(0), uint(0)]);
                 list.push(uint((number == 0).into()));
             }
+            if let Some(size) = chain.bet {
+                let tokens = size * 10u128.pow(18) / chain.entry;
+                let twin = chain.twin.then_some((WETH.address, tokens));
+                for (behind, units) in twin.into_iter().chain([(USDC.address, size * 1_000_000)]) {
+                    list.extend([me.word(), MARKET.word(), behind.word()]);
+                    list.extend([dollars(size), uint(tokens), uint(units)]);
+                    list.extend([uint(0); 8]);
+                    list.extend([uint(chain.bet_at), uint(0), uint(0), uint(0), uint(0)]);
+                }
+            }
             list
         } else if asks("getAccountOrders(address,address,uint256,uint256)") {
-            let count = chain.orders.len() as u128;
+            let openings = chain.opening.map(|dollars| (ORDER, dollars));
+            let others = u128::from(openings.is_some()) + u128::from(chain.closing);
+            let count = chain.orders.len() as u128 + others;
             let mut list = vec![uint(32), uint(count)];
             list.extend((0..count).map(|at| uint(32 * (count + at * 28))));
+            let mut write = |key: Word, order: [Word; 19]| {
+                let who = [me, me, NOBODY, NOBODY, NOBODY].map(Address::word);
+                list.extend([key, uint(64)]);
+                list.extend(order);
+                list.extend(who);
+                list.extend([MARKET.word(), USDC.address.word()]);
+            };
             for (key, readable) in &chain.orders {
-                // A stop at $1,800 for all of the position, as the first one is.
+                // A stop for all of the position, as the first one is.
                 let mut order = [uint(0); 19];
                 order[0] = uint(19 * 32);
                 order[1] = if *readable { uint(6) } else { [0xff; 32] };
                 order[3] = [0xff; 32];
-                order[5] = uint(1_800 * 10u128.pow(12));
-                (order[14], order[17]) = (uint(1), uint(1));
-                let who = [me, me, Address([0; 20]), Address([0; 20]), Address([0; 20])];
-                list.extend([*key, uint(64)]);
-                list.extend(order);
-                list.extend(who.map(|who| who.word()));
-                list.extend([MARKET.word(), USDC.address.word()]);
+                order[5] = uint(chain.stop * 10u128.pow(12));
+                (order[14], order[17]) = (uint(chain.bet.is_none().into()), uint(1));
+                order[16] = uint(chain.frozen.into());
+                write(*key, order);
+            }
+            if let Some((key, dollars)) = openings {
+                let mut order = [uint(0); 19];
+                order[0] = uint(19 * 32);
+                (order[1], order[4]) = (uint(2), uint(dollars * 1_000_000));
+                write(key, order);
+            }
+            if chain.closing {
+                let mut order = [uint(0); 19];
+                (order[0], order[1], order[3]) = (uint(19 * 32), uint(4), [0xff; 32]);
+                write(ORDER, order);
             }
             list
         } else if data.len() > 400 {
             // What would be left of the collateral, and what has to be.
-            vec![uint(0), uint(160), dollars(49), dollars(1), dollars(1)]
+            let left = chain.bet.filter(|_| chain.positions == 0).unwrap_or(49);
+            vec![uint(0), uint(160), dollars(left), dollars(1), dollars(1)]
         } else if to == USDC.address.to_string() {
-            vec![uint(50_000_000)]
+            vec![uint(chain.cash)]
         } else if to == WETH.address.to_string() {
             vec![uint(chain.coins)]
         } else if to == WBTC.address.to_string() {
@@ -861,13 +1079,15 @@ mod tests {
             vec![uint(1_000_000)]
         } else if asks("hasRole(address,bytes32)") {
             vec![uint(1)]
+        } else if asks("router()") {
+            vec![crate::gmx::TAKER.word()]
         } else {
             vec![uint(0)]
         }
     }
 
     impl Pretend {
-        fn chain(&self) -> MutexGuard<'_, Chain> {
+        pub fn chain(&self) -> MutexGuard<'_, Chain> {
             self.chain.lock().unwrap()
         }
 
@@ -892,16 +1112,24 @@ mod tests {
         }
 
         /// One look, as the program takes it.
-        async fn tend(&self) -> bool {
+        pub async fn tend(&self) -> bool {
             let block = self.chain().block;
-            let seen = self.trader.look(block).await.unwrap();
-            let sent = self.trader.tend_positions(&seen, block).await;
+            let mut seen = self.trader.look(block).await.unwrap();
+            let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, block).await;
+            let counted = self.trader.count_bets(&mut seen, &look).is_ok();
+            if counted {
+                self.trader.account_for(&seen, None, &mut 0).unwrap();
+            }
+            let sent = self
+                .trader
+                .tend_positions(&mut seen, block, look, counted)
+                .await;
             self.trader.show_book().unwrap();
             sent
         }
 
         /// As the program comes back after a crash: with its file, and nothing else.
-        fn restart(&mut self, live: bool) {
+        pub fn restart(&mut self, live: bool) {
             self.trader = trader_at(&self.folder, &self.address, live);
         }
 
@@ -911,6 +1139,13 @@ mod tests {
             let seen = self.trader.look(9).await.unwrap();
             let look = gmx::look(&self.trader.node, self.trader.me, &seen.prices, 9).await;
             self.trader.next_change(&look.unwrap(), &seen).await
+        }
+
+        /// As if it had asked for what became of its orders for longer than it does.
+        pub fn asked_for_long(&self) {
+            for gone in self.trader.known().gone.values_mut() {
+                gone.since -= RULE_ASKS_FOR * 2;
+            }
         }
 
         /// What the last look has searched, the newest first, without gaps.
@@ -923,11 +1158,11 @@ mod tests {
             Some((searches.last()?.0, searches.first()?.1))
         }
 
-        fn problem(&self) -> String {
+        pub fn problem(&self) -> String {
             self.trader.view().positions_problem.unwrap_or_default()
         }
 
-        fn last(&self) -> Asked {
+        pub fn last(&self) -> Asked {
             self.trader.book().changes(1).unwrap().remove(0)
         }
 
@@ -959,7 +1194,7 @@ mod tests {
         }
     }
 
-    fn gmx_note(name: &str, data: &[u8]) -> Value {
+    pub(in crate::trader) fn gmx_note(name: &str, data: &[u8]) -> Value {
         let topics = [
             keccak(b"EventLog2(...)"),
             keccak(name.as_bytes()),

@@ -5,6 +5,8 @@
 //! For a position that the wallet has on GMX it can also name the price of a stop or of a
 //! take-profit, or the part to close. The trader checks all of them, and can only make a position
 //! smaller with them. Nothing that is sent here can name an address or an amount of money.
+//!
+//! And it can say whether the rule may bet on falling prices.
 
 use std::sync::Arc;
 
@@ -46,6 +48,7 @@ pub fn app(trader: Arc<Trader>, token: &str) -> Router {
         .route("/resume", post(resume))
         .route("/moment", post(moment))
         .route("/position", post(position))
+        .route("/bets", post(bets))
         .layer(from_fn_with_state(app.clone(), known))
         .with_state(app)
 }
@@ -102,12 +105,26 @@ struct OfPosition {
 }
 
 async fn position(State(app): State<App>, Json(wish): Json<OfPosition>) -> Response {
-    let Some(change) = Change::named(&wish.change, wish.amount) else {
+    let change = Change::named(&wish.change, wish.amount).filter(|change| change.is_for_people());
+    let Some(change) = change else {
         let why = "The wallet's program knows no such change";
         return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
     };
     let done = app.trader.change_position(&wish.position, change).await;
     answer(&app, done)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bets {
+    allowed: bool,
+}
+
+async fn bets(State(app): State<App>, Json(wish): Json<Bets>) -> Response {
+    match app.trader.allow_bets(wish.allowed) {
+        Ok(()) => Json(app.trader.view()).into_response(),
+        Err(error) => broken(&error),
+    }
 }
 
 fn answer(app: &App, done: Result<(), No>) -> Response {
@@ -151,6 +168,7 @@ fn figures(view: &View) -> String {
             f64::from((view.stopped.as_ref()).is_some_and(|stop| stop.by == StopReason::Loss)),
         ),
         ("busy", f64::from(view.busy)),
+        ("shorts_allowed", f64::from(view.may_bet)),
         ("network_fees_dollars", view.fees),
         ("moments_open", open().count() as f64),
         ("moment_past_its_stop_seconds", late as f64 / 1000.0),
@@ -162,6 +180,8 @@ fn figures(view: &View) -> String {
             !orders.any(|order| order.kind == Kind::Stop && !order.leaves)
         });
         figures.push(("positions_open", positions.len() as f64));
+        let bets = positions.iter().filter(|position| position.by_rule).count();
+        figures.push(("shorts_open", bets as f64));
         figures.push(("positions_without_a_stop", bare.count() as f64));
     }
     let problem = view.positions_problem.is_some();

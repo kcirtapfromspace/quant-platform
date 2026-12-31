@@ -210,6 +210,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto/wallet/cash", post(routes::crypto::wallet_to_cash))
         .route("/crypto/wallet/resume", post(routes::crypto::resume_wallet))
         .route(
+            "/crypto/wallet/bets",
+            post(routes::crypto::allow_wallet_bets),
+        )
+        .route(
             "/crypto/wallet/positions/{key}",
             post(routes::crypto::change_wallet_position),
         )

@@ -64,19 +64,19 @@ impl Token {
         balance.with_context(|| format!("the balance of {}", self.symbol))
     }
 
-    /// How much of the token the router may take from the wallet. Other programs like to allow more
-    /// than there is.
-    pub async fn allowance(&self, node: &Node, of: Address) -> Result<u128> {
-        let data = call_data("allowance(address,address)", &[of.word(), ROUTER.word()]);
+    /// How much of the token `taker` may take from the wallet: [`ROUTER`], or GMX. Other programs
+    /// like to allow more than there is.
+    pub async fn allowance(&self, node: &Node, of: Address, taker: Address) -> Result<u128> {
+        let data = call_data("allowance(address,address)", &[of.word(), taker.word()]);
         node.read_capped(self.address, &data).await
     }
 
-    /// Lets the router take this much, and no more.
-    pub fn allow(&self, units: u128) -> Action {
+    /// Lets `taker` take this much, and no more.
+    pub fn allow(&self, taker: Address, units: u128) -> Action {
         Action {
             to: self.address,
             value: 0,
-            data: call_data("approve(address,uint256)", &[ROUTER.word(), uint(units)]),
+            data: call_data("approve(address,uint256)", &[taker.word(), uint(units)]),
         }
     }
 }
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn functions_have_their_published_names() {
         let start = |action: Action| hex(&action.data[..4]);
-        assert_eq!(start(USDC.allow(1)), "0x095ea7b3");
+        assert_eq!(start(USDC.allow(ROUTER, 1)), "0x095ea7b3");
         assert_eq!(start(wrap(1)), "0xd0e30db0");
         assert_eq!(start(unwrap(1)), "0x2e1a7d4d");
     }

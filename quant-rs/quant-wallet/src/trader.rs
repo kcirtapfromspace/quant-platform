@@ -6,9 +6,11 @@
 //! The same wallet can hold breakouts that the owner asked for. Their coins stay apart from those of
 //! the rule: see [`moments`].
 //!
-//! The owner also has positions on GMX. The wallet's program opens none, but makes them smaller or
-//! safer when the owner says so: see [`positions`].
+//! The owner also has positions on GMX. The program makes them smaller or safer when the owner says
+//! so: see [`positions`]. If the owner allows it, the rule bets on falling prices there with
+//! positions of its own: see [`bets`].
 
+mod bets;
 pub mod moments;
 pub mod positions;
 
@@ -33,8 +35,9 @@ use crate::{
     chain::{address_of, Action, Address, Node, Receipt, Transaction, ARBITRUM},
     gmx,
     prices::Coinbase,
-    uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, USDC, WBTC, WETH},
+    uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, ROUTER, USDC, WBTC, WETH},
 };
+use bets::Bets;
 use moments::{coin_of, MomentLimits, MomentView, Open};
 use positions::{ChangeView, Known, PositionView};
 
@@ -117,7 +120,9 @@ pub struct View {
     /// The end of the last hour that it decided with.
     pub decided: Option<DateTime<Utc>>,
     pub targets: Vec<Target>,
-    /// Shares of the wallet's value.
+    /// Whether the owner lets the rule bet on falling prices.
+    pub may_bet: bool,
+    /// Shares of the wallet's value. Negative for a bet on a falling price.
     pub held: Vec<Target>,
     /// The newest first.
     pub orders: Vec<Order>,
@@ -202,6 +207,8 @@ struct Seen {
     prices: AllPrices,
     /// The open moment of each coin.
     moments: [Option<Open>; COINS.len()],
+    /// What belongs to the program on GMX.
+    bets: Bets,
 }
 
 impl Seen {
@@ -210,6 +217,7 @@ impl Seen {
             has,
             prices,
             moments: [None; COINS.len()],
+            bets: Bets::default(),
         }
     }
 
@@ -233,7 +241,43 @@ impl Seen {
 
     fn value(&self) -> f64 {
         let coins: f64 = (0..COINS.len()).map(|coin| self.in_coin(coin)).sum();
-        coins + USDC.amount(self.has.cash) + OLD_USDC.amount(self.has.old_cash)
+        let cash = USDC.amount(self.has.cash) + OLD_USDC.amount(self.has.old_cash);
+        coins + cash + self.bets.value(&self.prices)
+    }
+
+    /// The same, if each price was that of these two that is worse for the wallet.
+    fn value_at_the_worse(&self, before: AllPrices) -> f64 {
+        let prices = std::array::from_fn(|coin| {
+            let ether = if coin == ETHER { self.has.ether } else { 0 };
+            let coins = TOKENS[coin].amount(self.has.coins[coin] + ether);
+            let (one, other) = (before[coin], self.prices[coin]);
+            if coins + self.bets.per_dollar(coin) >= 0.0 {
+                one.min(other)
+            } else {
+                one.max(other)
+            }
+        });
+        Self { prices, ..*self }.value()
+    }
+
+    /// Units of a coin that the rule has too many of. `share` is what it wants of the wallet's value.
+    fn surplus(&self, coin: usize, share: f64) -> u128 {
+        let (share, value, price) = (share.max(0.0), self.value(), self.prices[coin]);
+        let (has, held) = (self.of_the_rule(coin), self.in_coin_by_the_rule(coin));
+        let off = held - share * value;
+        if off < SMALLEST || !wallet_is_off(share, held / value) {
+            return 0;
+        }
+        let units = if share == 0.0 {
+            has
+        } else {
+            TOKENS[coin].units(off / price).min(has)
+        };
+        if TOKENS[coin].amount(units) * price >= SMALLEST {
+            units
+        } else {
+            0
+        }
     }
 }
 
@@ -417,10 +461,21 @@ impl Trader {
             return Ok(SOON);
         }
         let mut seen = self.look(block).await?;
+        // From here on an older block is no news. In it, a bet that is there would be missing.
+        self.book().note("block", block)?;
         let before = doubt.before(seen.prices);
-        self.account_for(&seen, before, &mut doubt.losses)?;
+        let look = gmx::look(&self.node, self.me, &seen.prices, block).await;
+        let counted = self.count_bets(&mut seen, &look);
+        if counted.is_ok() {
+            self.account_for(&seen, before, &mut doubt.losses)?;
+        } else {
+            self.watch_blindly(&seen, &mut doubt.losses)?;
+        }
         self.set_apart(&mut seen)?;
-        if self.tend_positions(&seen, block).await {
+        if self
+            .tend_positions(&mut seen, block, look, counted.is_ok())
+            .await
+        {
             return Ok(SOON);
         }
 
@@ -432,7 +487,8 @@ impl Trader {
             let hit = self.stops(&seen, before)?;
             self.sales(&seen, hit, 0.0)?
         };
-        self.change_view(|view| view.in_cash = stopped && ways.is_empty());
+        let no_bets = counted.is_ok() && seen.bets.is_empty();
+        self.change_view(|view| view.in_cash = stopped && ways.is_empty() && no_bets);
         // A moment at its stop is as urgent as the way out of everything.
         let leaving = stopped || !ways.is_empty();
         let within = if leaving {
@@ -449,10 +505,19 @@ impl Trader {
         if leaving {
             return self.sell_all(&seen, ways).await;
         }
+        // Without them nobody knows what a share of the wallet is.
+        counted?;
         match self.next(&seen).await? {
             Some(step) => self.act(step, &seen, false).await,
             None if seen.has.ether < LOW_ETHER => {
-                anyhow::bail!("the wallet has little ether left for network fees")
+                // Its bets need orders to end, and each of those needs ether.
+                let step = if seen.bets.is_empty() {
+                    None
+                } else {
+                    self.fetch_ether(&seen, LOW_ETHER).await?
+                };
+                let step = step.context("the wallet has little ether left for network fees")?;
+                self.act(step, &seen, false).await
             }
             None => Ok(LATER),
         }
@@ -521,36 +586,57 @@ impl Trader {
         // it was.
         let known: Option<String> = book.fact("balances")?;
         let known = known.and_then(|text| Balances::read(&text));
-        if let Some(has) = known.filter(|has| *has != seen.has) {
-            let before = Seen { has, ..*seen }.value();
-            info!("the owner moved money: ${:.2}", value - before);
-            start += value - before;
-            highest = if before < SMALLEST {
-                value
+        let mut bets = match book.fact::<String>("bets")? {
+            // A text that nobody can read says nothing. The bets of now are the best guess then.
+            Some(text) => Bets::read(&text).unwrap_or(seen.bets),
+            None => Bets::default(),
+        };
+        // A bet that is the owner's now went to them with all that was in it.
+        let has = known.unwrap_or(seen.has);
+        let whole = Seen { has, bets, ..*seen }.value();
+        let taken = bets.give_away(&seen.bets, &seen.prices);
+        if taken != 0.0 && whole >= SMALLEST {
+            info!("a bet of ${taken:.2} is the owner's now");
+            start -= taken;
+            highest *= (1.0 - taken / whole).max(0.0);
+        }
+        let costs = seen.bets.costs_since(&bets, &seen.prices);
+        if let Some(has) = known.filter(|has| costs.is_some() || *has != seen.has) {
+            let before = Seen { has, bets, ..*seen }.value();
+            // An order of the program turned dollars into a bet or back.
+            if costs.is_some_and(|costs| (value - before).abs() <= costs) {
+                info!(
+                    "an order of its bets changed the wallet by ${:.2}",
+                    value - before
+                );
             } else {
-                highest * value / before
-            };
+                info!("the owner moved money: ${:.2}", value - before);
+                start += value - before;
+                highest = if before < SMALLEST {
+                    value
+                } else {
+                    highest * value / before
+                };
+            }
         }
         // A single wrong price must not become the highest value, or any later one would be a loss.
         if let Some(before) = before {
-            let prices = std::array::from_fn(|coin| before[coin].min(seen.prices[coin]));
-            highest = highest.max(Seen { prices, ..*seen }.value());
+            highest = highest.max(seen.value_at_the_worse(before));
         }
         book.note_together(&[
             ("balances", seen.has.write()),
+            ("bets", seen.bets.write()),
             ("start", start.to_string()),
             ("highest", highest.to_string()),
         ])?;
 
-        let lost = highest >= SMALLEST && value <= highest * (1.0 - self.limits.loss);
-        *losses = if lost { *losses + 1 } else { 0 };
-        if *losses >= LOSS_SEEN && book.stopped()?.is_none() {
-            warn!("the wallet lost too much: ${value:.2} after ${highest:.2}. It sells everything");
-            book.stop(now(), StopReason::Loss)?;
-        }
+        self.stop_if_lost(&book, value, highest, losses)?;
         let held = (0..COINS.len()).map(|coin| Target {
             symbol: COINS[coin].into(),
-            share: seen.in_coin(coin) / value.max(f64::MIN_POSITIVE),
+            share: {
+                let bet = seen.bets.per_dollar(coin) * seen.prices[coin];
+                (seen.in_coin(coin) + bet) / value.max(f64::MIN_POSITIVE)
+            },
             done: true,
         });
         let held = held.collect();
@@ -563,6 +649,33 @@ impl Trader {
             view.updated_at = Some(now());
         });
         Ok(())
+    }
+
+    fn stop_if_lost(&self, book: &Book, value: f64, highest: f64, losses: &mut u32) -> Result<()> {
+        let lost = highest >= SMALLEST && value <= highest * (1.0 - self.limits.loss);
+        *losses = if lost { *losses + 1 } else { 0 };
+        if *losses >= LOSS_SEEN && book.stopped()?.is_none() {
+            warn!("the wallet lost too much: ${value:.2} after ${highest:.2}. It sells everything");
+            book.stop(now(), StopReason::Loss)?;
+        }
+        Ok(())
+    }
+
+    /// While its bets cannot be seen: all that the wallet had at the last look, at the prices of now.
+    /// What came or went since then is money that the owner moves or that is on its way to GMX or
+    /// back. Neither is a loss.
+    fn watch_blindly(&self, seen: &Seen, losses: &mut u32) -> Result<()> {
+        let book = self.book();
+        let (has, bets): (Option<String>, Option<String>) =
+            (book.fact("balances")?, book.fact("bets")?);
+        let has = has.and_then(|text| Balances::read(&text));
+        let bets = bets.and_then(|text| Bets::read(&text));
+        let highest: Option<f64> = book.fact("highest")?;
+        let (Some(has), Some(bets), Some(highest)) = (has, bets, highest) else {
+            return Ok(());
+        };
+        let value = Seen { has, bets, ..*seen }.value();
+        self.stop_if_lost(&book, value, highest, losses)
     }
 
     fn show_book(&self) -> Result<()> {
@@ -579,7 +692,9 @@ impl Trader {
         let (stopped, decided, targets) = (book.stopped()?, book.decided()?, book.targets()?);
         let (orders, fees) = (book.orders(SHOWN_ORDERS)?, book.fees()?);
         let (busy, started_at) = (book.waiting()?.is_some(), book.fact("started_at")?);
+        let may_bet = book.may_bet()?;
         self.change_view(|view| {
+            view.may_bet = may_bet;
             (view.stopped, view.decided, view.targets) = (stopped, decided, targets);
             (view.orders, view.fees, view.busy) = (orders, fees, busy);
             view.started_at = started_at;
@@ -689,7 +804,7 @@ impl Trader {
 
     /// Whether there is a new decision.
     async fn decide(&self) -> Result<bool> {
-        let hour = (Utc::now() - AFTER_THE_HOUR).duration_trunc(TimeDelta::hours(1))?;
+        let hour = last_hour()?;
         if self.book().decided()?.is_some_and(|last| last >= hour) {
             return Ok(false);
         }
@@ -698,17 +813,20 @@ impl Trader {
             let hours = self.coinbase.hours(symbol, hour.timestamp_millis()).await?;
             closes.push(hours.into_iter().map(|hour| hour.close).collect());
         }
+        let mut book = self.book();
+        let may_bet = book.may_bet()?;
+        let least = if may_bet { -1.0 } else { 0.0 };
         let mut shares = Vec::with_capacity(COINS.len());
-        for (symbol, share) in COINS.into_iter().zip(wallet_shares(&closes, false)) {
+        for (symbol, share) in COINS.into_iter().zip(wallet_shares(&closes, may_bet)) {
             // The rule cannot say this. If it does, it must not trade.
             ensure!(
-                (0.0..=1.0).contains(&share),
+                (least..=1.0).contains(&share),
                 "a target of {share} for {symbol}"
             );
             shares.push((symbol, share));
         }
         info!("decided with the prices up to {hour}: {shares:?}");
-        self.book().decide(hour, &shares)?;
+        book.decide(hour, &shares)?;
         Ok(true)
     }
 
@@ -719,40 +837,46 @@ impl Trader {
         for target in self.book().targets()? {
             let coin = coin_of(&target.symbol)?;
             if !target.done {
-                let off = target.share * value - seen.in_coin_by_the_rule(coin);
-                open.push((off, coin, target.share));
+                // Coins cannot be fewer than none. The rest of a negative share is a bet.
+                let share = target.share.max(0.0);
+                let off = share * value - seen.in_coin_by_the_rule(coin);
+                open.push((off, coin, share));
             }
         }
         open.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut trouble = None;
+        // Dollars that are in a bet, or meant for one, buy no coin.
+        let bets_first = seen.bets.is_busy() || seen.bets.is_off.contains(&true);
+        let stays = if seen.bets.is_empty() {
+            0
+        } else {
+            USDC.units(bets::FREE)
+        };
         for (off, coin, share) in open {
-            if off > 0.0 && trouble.is_some() {
+            if off > 0.0 && (trouble.is_some() || bets_first) {
                 break;
             }
-            let (token, price) = (TOKENS[coin], seen.prices[coin]);
-            let (has, held) = (seen.of_the_rule(coin), seen.in_coin_by_the_rule(coin));
+            let (price, held) = (seen.prices[coin], seen.in_coin_by_the_rule(coin));
             let far = wallet_is_off(share, held / value) && off.abs() >= SMALLEST;
-            let deal = if !far {
-                None
-            } else if off < 0.0 {
-                let units = if share == 0.0 {
-                    has
-                } else {
-                    token.units(-off / price).min(has)
-                };
-                (token.amount(units) * price >= SMALLEST).then_some(Deal {
+            let deal = if off < 0.0 {
+                let units = seen.surplus(coin, share);
+                (units > 0).then_some(Deal {
                     coin,
                     price,
                     bought: false,
                     units,
                     moment: None,
                 })
+            } else if !far {
+                None
             } else {
                 if room < SMALLEST {
                     // The rest has to wait until the limits allow it.
                     continue;
                 }
-                let units = USDC.units(off.min(room)).min(seen.has.cash);
+                let units = USDC
+                    .units(off.min(room))
+                    .min(seen.has.cash.saturating_sub(stays));
                 (USDC.amount(units) >= SMALLEST).then_some(Deal {
                     coin,
                     price,
@@ -768,7 +892,9 @@ impl Trader {
                     Err(error) => trouble.get_or_insert(error),
                 },
                 None => {
-                    self.book().note_done(COINS[coin])?;
+                    if !seen.bets.is_off[coin] {
+                        self.book().note_done(COINS[coin])?;
+                    }
                     continue;
                 }
             };
@@ -798,14 +924,14 @@ impl Trader {
             "it wants to {what}, but Uniswap pays {:.1}% less than Coinbase's price",
             (1.0 - to.amount(quote) / fair) * 100.0
         );
-        if from.allowance(&self.node, self.me).await? < units {
+        if from.allowance(&self.node, self.me, ROUTER).await? < units {
             return Ok(Step {
                 why: format!("let Uniswap take the {} of the next swap", from.symbol),
                 trade: None,
                 moment: None,
                 change: None,
                 // The next step counts again, at a price that may have moved a little.
-                action: from.allow(units + units / 20),
+                action: from.allow(ROUTER, units + units / 20),
             });
         }
         let least = to.units(to.amount(quote) * (1.0 - WORST_SLIP));
@@ -895,14 +1021,33 @@ impl Trader {
             "it was stopped in the meantime, so it does not {}",
             sent.why
         );
+        let opens = match sent.change {
+            Some(change) => book.opens(change)?,
+            None => false,
+        };
+        ensure!(
+            !opens || book.may_bet()?,
+            "it may not bet any more, so it does not {}",
+            sent.why
+        );
         book.note_sent(sent)
     }
 
     async fn settle(&self, sent: &Sent) -> Result<()> {
         let Some(receipt) = self.node.receipt(&sent.hash).await? else {
             let age = now() - sent.at;
+            // It is in the chain already, but the node has lost the answer.
             if age > PATIENCE {
                 let (used, block) = tokio::try_join!(self.node.count(self.me), self.node.block())?;
+                // GMX's own notes say whether a change got there. If one that opens a position was
+                // given up, nobody would look after that position.
+                if used > sent.nonce && sent.change.is_some() {
+                    let from = self.book().fact("block")?.unwrap_or(block).min(block);
+                    let found = gmx::order_from(&self.node, self.me, &sent.hash, (from, block));
+                    if let Some((order, at)) = found.await? {
+                        return self.book().settle(sent, End::Changed(order), 0.0, at, None);
+                    }
+                }
                 ensure!(
                     used <= sent.nonce || age > PATIENCE_IF_USED,
                     "the Arbitrum node has no receipt for {} yet",
@@ -923,11 +1068,14 @@ impl Trader {
         };
         let ether = self.coinbase.now().await?[ETHER];
         let fee = WETH.amount(receipt.fee) * ether;
-        // What a change of a position takes, and what GMX pays later, is money that the owner moves.
-        // It is no gain and no loss of the rule, so the next look has to see it as such.
-        let known: Option<String> = match sent.change {
-            Some(_) => None,
-            None => self.book().fact("balances")?,
+        // What a change of a position takes, and what GMX pays later, is money that the owner moves,
+        // or that goes into a bet and comes back. The next look has to see both sides of it at once.
+        // One that failed took its fee and nothing else.
+        let touches_gmx = sent.change.is_some() || gmx::is_in(&receipt);
+        let known: Option<String> = if receipt.worked && touches_gmx {
+            None
+        } else {
+            self.book().fact("balances")?
         };
         let after = known.and_then(|text| Balances::read(&text));
         let after = after.map(|has| has.after(&receipt, self.me)).transpose()?;
@@ -963,6 +1111,11 @@ impl Trader {
         let price = dollars / token.amount(units).max(f64::MIN_POSITIVE);
         Ok(Fill { price, units })
     }
+}
+
+/// The hour whose prices the last decision has to know.
+fn last_hour() -> Result<DateTime<Utc>> {
+    Ok((Utc::now() - AFTER_THE_HOUR).duration_trunc(TimeDelta::hours(1))?)
 }
 
 /// A trade that is worth its fee.

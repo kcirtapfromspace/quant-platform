@@ -1,9 +1,9 @@
 //! The line to `quant-wallet`, the program that trades the real wallet and has its key.
 //!
-//! This server only repeats what the trader reports, and passes on four wishes: everything to cash,
-//! trade again, buy a breakout, and make a position on GMX smaller or safer. Of a breakout it says
-//! only the coin and the hour, and of a position only its key, the kind of change, and a price or a
-//! part. The trader checks all of it itself. This server could not send an address if it wanted to.
+//! This server only repeats what the trader reports, and passes on five wishes: everything to cash,
+//! trade again, bet on falling prices or not, buy a breakout, and make a position on GMX smaller or
+//! safer. Of a breakout it says only the coin and the hour, and of a position only its key, the kind
+//! of change, and a price or a part. The trader checks all of it itself. This server could not send an address if it wanted to.
 
 use std::{
     sync::{PoisonError, RwLock},
@@ -113,6 +113,13 @@ impl Trader {
 
     pub async fn resume(&self) -> Result<(), ApiError> {
         self.ask(self.http.post(self.page("resume"))).await
+    }
+
+    /// Whether the wallet's rule may bet on falling prices. Without it, it closes its bets.
+    pub async fn allow_bets(&self, allowed: bool) -> Result<(), ApiError> {
+        let wish = json!({ "allowed": allowed });
+        self.ask(self.http.post(self.page("bets")).json(&wish))
+            .await
     }
 
     /// `hour` is the end of the one in which the price broke out, in milliseconds.

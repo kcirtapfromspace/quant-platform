@@ -1308,6 +1308,64 @@ test.describe('crypto', () => {
     await expect(wallet).toContainText('the fee would be up to $0.90.');
   });
 
+  test('opens shorts only after a yes, and says which positions are its own', async ({ page }) => {
+    const trader = (more: Partial<WalletReport>): Crypto => ({
+      ...CRYPTO,
+      trader: { silence: null, report: { ...WALLET_REPORT, ...more } },
+    });
+    const short = { ...ON_GMX, long: false, by_rule: true, orders: [STOP] };
+    const shorts = trader({
+      may_bet: true,
+      targets: [{ symbol: 'ETH', share: -0.31 }],
+      positions: [short, { ...ON_GMX, key: '0xbb' }],
+      changes: [
+        {
+          ...CHANGED,
+          change: 'open',
+          amount: 25.5,
+          by_rule: true,
+          long: false,
+        },
+      ],
+    });
+    const PATH = '/crypto/wallet/bets';
+    const answers = { '/crypto': trader({ may_bet: false }), [PATH]: shorts };
+    await open(page, '/crypto', { answers });
+    const sent: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith(PATH)) sent.push(request.postDataJSON());
+    });
+    const wallet = page.locator('.account');
+    const dialog = page.getByRole('dialog');
+    await expect(wallet).toContainText('It holds plain coins, and has no shorts.');
+    await wallet.getByRole('button', { name: 'Allow shorts' }).click();
+    await expect(dialog).toContainText('This is real money');
+    await expect(dialog).toContainText('shorts did not pass our test');
+    await dialog.getByRole('button', { name: 'Only plain coins' }).click();
+    expect(sent).toEqual([]);
+    await wallet.getByRole('button', { name: 'Allow shorts' }).click();
+    await dialog.getByRole('button', { name: 'Allow shorts' }).click();
+    await expect(wallet).toContainText('ETH targetShort 31%');
+    expect(sent).toEqual([{ allowed: true }]);
+
+    const own = page.getByRole('group', { name: 'ETH short on GMX' });
+    await expect(own).toContainText('The wallet’s rule opened it');
+    await expect(own.getByRole('button', { name: 'Remove the stop' })).toHaveCount(0);
+    await expect(page.getByRole('group', { name: 'ETH long on GMX' })).not.toContainText('rule');
+    await expect(page.getByRole('region', { name: 'Orders on GMX' })).toContainText(
+      'Open for $25.50The rule',
+    );
+    // Only what the owner opened stays open.
+    await wallet.getByRole('button', { name: 'Wallet to cash' }).click();
+    await expect(dialog).toContainText('Shorts that its rule has opened on GMX are closed too');
+    await expect(dialog).toContainText('does not close what you have on GMX: ETH long.');
+    await dialog.getByRole('button', { name: 'Keep it running' }).click();
+    await wallet.getByRole('button', { name: 'No more shorts' }).click();
+    await dialog.getByRole('button', { name: 'No more shorts' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(sent).toEqual([{ allowed: true }, { allowed: false }]);
+  });
+
   test.describe('a position that was opened by hand on GMX', () => {
     const PATH = '/crypto/wallet/positions/0xaa';
     const held = (position: Partial<WalletPosition>, more: Partial<WalletReport> = {}): Crypto => ({
@@ -1465,14 +1523,14 @@ test.describe('crypto', () => {
         { ...CHANGED, id: 1, at: LAST_DAY + 1, state: 'done', paid: 9.12 },
       ];
       await open(page, '/crypto', { answers: { '/crypto': held({}, { changes }) } });
-      const table = page.getByRole('region', { name: 'What you changed on GMX' });
+      const table = page.getByRole('region', { name: 'Orders on GMX' });
       await expect(table.locator('tbody tr')).toHaveText([
-        /ETH longClose 50%Is being sent–$/,
-        /ETH longStop at 1,545\.60Waits at GMX–$/,
-        /ETH longClose allNot at GMX any more\. Looking up why–$/,
-        /ETH longStop at 1,545\.60Over\. You changed it–$/,
-        /ETH longClose all\s?Not done\. GMX did not do it\. The price moved too far–$/,
-        /ETH longStop at 1,545\.60Done\$9\.12$/,
+        /ETH longClose 50%YouIs being sent–$/,
+        /ETH longStop at 1,545\.60YouWaits at GMX–$/,
+        /ETH longClose allYouNot at GMX any more\. Looking up why–$/,
+        /ETH longStop at 1,545\.60YouOver\. You changed it–$/,
+        /ETH longClose allYou\s?Not done\. GMX did not do it\. The price moved too far–$/,
+        /ETH longStop at 1,545\.60YouDone\$9\.12$/,
       ]);
     });
 
@@ -1495,7 +1553,7 @@ test.describe('crypto', () => {
       const problem = 'GMX has replaced a contract';
       show(held({}, { positions_problem: problem, other_positions: 1 }));
       await expect(
-        page.getByText(`has trouble with your positions on GMX: ${problem}.`),
+        page.getByText(`has trouble with the positions on GMX: ${problem}.`),
       ).toBeVisible();
       await expect(page.getByText('One more position on GMX can only be changed')).toBeVisible();
       // An older program knows nothing of it, so the page shows what it can see on its own.

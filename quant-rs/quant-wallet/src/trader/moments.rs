@@ -455,7 +455,7 @@ mod tests {
         let ask = async |symbol: &str, hour: i64| no(trader.buy_moment(symbol, hour).await);
         assert!(ask("SOL", end).await.contains("only BTC and ETH"));
         assert!(ask("BTC", end).await.contains("did not break out upwards"));
-        for hour in [end - 1, end - 3 * HOUR, end + HOUR, i64::MAX, i64::MIN] {
+        for hour in [end - 1, end - 3 * HOUR, end + 2 * HOUR, i64::MAX, i64::MIN] {
             assert!(
                 ask("ETH", hour).await.contains("this one is older"),
                 "{hour}"

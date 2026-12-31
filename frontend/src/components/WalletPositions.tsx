@@ -31,7 +31,7 @@ const at = (p: WalletPosition, then: number) => ({
 export const showsPositions = (trader?: Trader | null) =>
   Boolean(trader?.report?.positions && !trader.report.other_positions && !trader.silence);
 
-/** The positions that the owner has opened by hand on GMX, and what can make them safer. */
+/** The positions on GMX, and what can make them safer. */
 export function WalletPositions({ trader: { silence, report } }: { trader: Trader }) {
   // An older version of the wallet's program knows nothing of them.
   if (report?.positions === undefined) return null;
@@ -40,7 +40,7 @@ export function WalletPositions({ trader: { silence, report } }: { trader: Trade
     <>
       {problem && (
         <p className="warning">
-          <WarningIcon /> The wallet’s program has trouble with your positions on GMX: {problem}.
+          <WarningIcon /> The wallet’s program has trouble with the positions on GMX: {problem}.
         </p>
       )}
       {positions?.map((p) => (
@@ -59,10 +59,11 @@ export function WalletPositions({ trader: { silence, report } }: { trader: Trade
 
 /** What someone who turns the wallet into cash has to know. */
 export function StaysOpen({ report: { positions } }: { report: WalletReport }) {
-  if (!positions?.length) return null;
+  const own = positions?.filter(({ by_rule }) => !by_rule);
+  if (!own?.length) return null;
   return (
     <p>
-      <WarningIcon /> This does not close what you have on GMX: {positions.map(nameOf).join(', ')}.
+      <WarningIcon /> This does not close what you have on GMX: {own.map(nameOf).join(', ')}.
       It has its own “Close all”.
     </p>
   );
@@ -82,6 +83,13 @@ function Position({ of: p, report, canAct }: PositionProps) {
   return (
     <div className="position" role="group" aria-label={`${nameOf(p)} on GMX`}>
       <h3>{nameOf(p)} on GMX</h3>
+      {p.by_rule && (
+        <p>
+          The wallet’s rule opened it, and closes it when prices turn. If you close all of it, the
+          rule can open a new one in the next hour. If you close half, the rest is yours, and the
+          rule leaves it alone.
+        </p>
+      )}
       {stops.length === 0 && (
         <p className="warning">
           <WarningIcon /> It has no stop. You can lose all of the {money(p.brings)} that is in it.
@@ -109,7 +117,8 @@ function Position({ of: p, report, canAct }: PositionProps) {
       {canAct && !coming && (
         <div className="answers">
           <SetOrder kind="stop" of={p} report={report} old={stops[0]} />
-          {stops.length > 0 && <RemoveOrder kind="stop" of={p} />}
+          {/* The rule would set it again. */}
+          {stops.length > 0 && !p.by_rule && <RemoveOrder kind="stop" of={p} />}
           <SetOrder kind="take_profit" of={p} report={report} old={profits[0]} />
           {profits.length > 0 && <RemoveOrder kind="take_profit" of={p} />}
           <ClosePosition of={p} report={report} part={0.5} label="Close half" />
@@ -324,18 +333,19 @@ const isOnItsWay = ({ state, change: kind, gone }: WalletChange) =>
   state === 'asked' || (state === 'placed' && !gone && kind !== 'stop' && kind !== 'take_profit');
 
 function describe({ change: kind, amount }: WalletChange) {
+  if (kind === 'open') return `Open for ${money(amount ?? 0)}`;
   if (kind === 'close') return `Close ${amount === 1 ? 'all' : share(amount ?? 0)}`;
   if (kind === 'remove_stop') return 'Remove the stop';
   if (kind === 'remove_take_profit') return 'Remove the take-profit';
   return `${kind === 'stop' ? 'Stop' : 'Take-profit'} at ${price(amount ?? 0)}`;
 }
 
-/** What the owner wanted of the positions, and what became of it. */
+/** What the owner and the rule wanted of the positions, and what became of it. */
 function WalletChanges({ changes }: { changes: WalletChange[] }) {
   if (changes.length === 0) return null;
   return (
     <DataTable
-      caption="What you changed on GMX"
+      caption="Orders on GMX"
       rows={changes}
       columns={columns}
       rowKey={({ id }) => String(id)}
@@ -359,10 +369,13 @@ function State({ of: c }: { of: WalletChange }) {
   return c.ended_at ? `Done, ${moment(c.ended_at)}` : 'Done';
 }
 
+const by = (c: WalletChange) => (c.by_rule ? 'The rule' : 'You');
+
 const columns: Column<WalletChange>[] = [
   { label: 'Asked', value: (c) => c.at, show: (c) => moment(c.at) },
   { label: 'Position', value: nameOf, show: nameOf },
   { label: 'Change', value: (c) => c.change, show: describe },
+  { label: 'By', value: by, show: by },
   { label: 'State', value: (c) => c.state, show: (c) => <State of={c} /> },
   {
     label: 'GMX paid',

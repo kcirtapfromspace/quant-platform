@@ -3,11 +3,12 @@
 //! It holds the wallet's private key, so it is a program of its own, does little, and runs where
 //! nobody else gets in. Every hour it asks one fixed rule how much of the wallet belongs in BTC and
 //! in ETH, and swaps the difference on Uniswap for dollars or back. It also buys a breakout of one
-//! of the two when the owner says so, and sells it at its stop. It takes no loans, bets on no
-//! falling price, and has no function that sends money to another address.
+//! of the two when the owner says so, and sells it at its stop. It takes no loans, and has no
+//! function that sends money to another address.
 //!
 //! The owner may have positions on GMX, opened by hand. The program can make them smaller or safer
-//! when the owner says so, and has no way to open one or to add to it.
+//! when the owner says so. If the owner allows it, the rule also bets on falling prices there, with
+//! positions of its own that have as many dollars behind them as they are large.
 //!
 //! Without `--live` it only watches and says what it would do.
 

@@ -326,12 +326,12 @@ a way around its rules on where people live. If dYdX refuses to answer, the page
 ### A real wallet
 
 `quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_shares` in
-`hourly.rs`: the wave for BTC and ETH, without its bets on falling prices. It is a program of its own
-because it holds the private key. Every hour it decides, and swaps between USDC, BTC and ETH on
-Uniswap when a coin is off by more than a fifth of the wallet. Smaller swaps cost more than they
-brought in past prices. It cannot borrow, bet on a falling price, or send money to any other
-address: there is no code for it. Of a position that its owner has opened by hand on GMX it can
-change the stop and the take-profit, and close it. It cannot open one or add to it.
+`hourly.rs`: the wave for BTC and ETH. It is a program of its own because it holds the private key.
+Every hour it decides, and swaps between USDC, BTC and ETH on Uniswap when a coin is off by more than
+a fifth of the wallet. Smaller swaps cost more than they brought in past prices. It cannot borrow or
+send money to any other address: there is no code for it. Of a position that its owner has opened by
+hand on GMX it can change the stop and the take-profit, and close it. It bets on falling prices only
+after its owner has allowed it, see below.
 
 - It only watches and logs what it would do, until it gets `--live`.
 - A swap has to pay at least 99.2% of Coinbase's price, or nothing is sent. When it sells everything,
@@ -340,9 +340,29 @@ change the stop and the take-profit, and close it. It cannot open one or add to 
   puts in or takes out does not count as a gain or a loss.
 - Buying is limited to $60 at once and $100 a day (`WALLET_MOST_PER_BUY`, `WALLET_MOST_PER_DAY`), so
   a larger deposit is put to work over days. Selling has no limit.
-- The dashboard can tell it "to cash", "trade again", "buy this breakout" and "change this position
-  on GMX", and nothing else.
+- The dashboard can tell it "to cash", "trade again", "allow shorts" or not, "buy this breakout" and
+  "change this position on GMX", and nothing else.
   `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
+
+"Allow shorts" lets the rule open shorts on GMX when prices fall. It is off in a new wallet. **In our
+test with past prices, shorts did not pass:** they made the result worse from 2020 to 2023, and better
+since 2024.
+
+- A short is half as large as a coin would be at the same strength of the wave, and has as many
+  dollars behind it as it is large. It counts as buying in the limits above. Rising prices need no
+  position: plain coins cost less.
+- Each short gets a stop at GMX, 20% above its entry, for a time when the program is down. The rule
+  itself leaves long before that. If somebody removes the stop or moves it further away, the program
+  sets it again.
+- The table `bets` says which positions belong to the program, how large they can be by its orders, and
+  when they were last added to. A position that is not so is the owner's from then on. The rule leaves
+  it alone, and the stop that waits there stays until the owner removes it. Where the owner already has
+  the same position, the rule opens none.
+- When a short ends at its stop, or because the owner closed it, the rule opens no other one in that
+  coin before the next hour.
+- An opening gets at most 0.5% less than the price, or GMX refuses it and the dollars come back. The
+  rule then waits for the next hour. If no keeper does it, the program takes the order back.
+- "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that.
 
 A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to that rule
 and apart from its coins. **The rule behind it is not proven.**
@@ -364,13 +384,13 @@ and apart from its coins. **The rule behind it is not proven.**
 The owner's positions in BTC and ETH on GMX can be made smaller or safer from the dashboard: set, move
 or remove one stop and one take-profit for all of the position, or close a part or all of it.
 
-- Nothing happens by itself. One press makes at most one order, and it is never tried again. If the
+- Nothing happens to them by itself. One press makes at most one order, and it is never tried again. If the
   ether is short, the program first unwraps a little of its own WETH.
 - The dashboard sends the position's key, the kind of change, and a price or a part. The program reads
   the position from the chain and checks the rest. A stop has to be on the losing side of the price
   and before the liquidation.
-- Every order that it can make closes a part or all of a position that is there now, and pays the
-  wallet itself.
+- Every order that it can make for them closes a part or all of a position that is there now, and pays
+  the wallet itself.
 - A stop is an order at GMX, so it also works while the program is down. GMX's keepers carry it out.
   It has no limit for the price, like a stop from GMX's own page, so it also works in a crash, and
   then sells for less than the stop. **GMX does not promise that a stop is carried out.** A
@@ -379,7 +399,7 @@ or remove one stop and one take-profit for all of the position, or close a part 
   freezes a take-profit until it is moved. The page shows both.
 - A part that is closed leaves the collateral in the position, so its leverage only falls.
 - An order locks a fee for GMX's keepers, about three times what they need. GMX gives the rest back.
-- "To cash" does not close positions on GMX. What GMX pays counts as money that the owner put in.
+- "To cash" does not close positions that the owner opened. What GMX pays for them counts as money that the owner put in.
 - GMX replaces its contracts a few times a year. Then changes are refused, with the reason, until
   the addresses in `quant-wallet/src/gmx.rs` are updated. Orders that wait at GMX still work.
 - `quant_wallet_positions_without_a_stop` counts the positions that have no stop.

@@ -1085,7 +1085,7 @@ async fn shows_a_wallet_without_touching_the_paper_account() {
 }
 
 #[tokio::test]
-async fn passes_two_wishes_on_to_the_trader_of_the_wallet_and_no_others() {
+async fn passes_its_wishes_on_to_the_trader_of_the_wallet_and_no_others() {
     let fixture = started().await;
     let (status, answer) = fixture.send("POST", "/wallet/cash", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
@@ -1121,7 +1121,17 @@ async fn passes_two_wishes_on_to_the_trader_of_the_wallet_and_no_others() {
     assert!(answer["error"].as_str().unwrap().contains("still sells"));
     assert_eq!(send("resume").await.0, StatusCode::OK);
     assert_eq!(send("transfer").await.0, StatusCode::NOT_FOUND);
-    let wishes = ["POST /cash", "POST /resume", "POST /resume"];
+    let bets = |body: Value| fixture.send("POST", "/wallet/bets", body);
+    assert_eq!(bets(json!({ "allowed": true })).await.0, StatusCode::OK);
+    for wrong in [json!({}), json!({ "allowed": true, "dollars": 9 })] {
+        assert_eq!(bets(wrong).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let wishes = [
+        "POST /cash",
+        "POST /resume",
+        "POST /resume",
+        "POST /bets {\"allowed\":true}",
+    ];
     assert_eq!(*told.lock().unwrap(), wishes);
 }
 
