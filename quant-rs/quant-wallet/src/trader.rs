@@ -699,7 +699,7 @@ impl Trader {
             closes.push(hours.into_iter().map(|hour| hour.close).collect());
         }
         let mut shares = Vec::with_capacity(COINS.len());
-        for (symbol, share) in COINS.into_iter().zip(wallet_shares(&closes)) {
+        for (symbol, share) in COINS.into_iter().zip(wallet_shares(&closes, false)) {
             // The rule cannot say this. If it does, it must not trade.
             ensure!(
                 (0.0..=1.0).contains(&share),

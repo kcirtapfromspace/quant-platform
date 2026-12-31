@@ -75,12 +75,17 @@ function rhythm(strategies: CoinStrategy[]): string {
   const asking = running.filter(({ moments }) => moments);
   return [
     daily && `The daily ones decide next ${soonAt(nextMidnight())}, and trade right after.`,
-    ...hourly.map(({ name }) => `${name} decides every hour.`),
+    hourly.length > 0 &&
+      `${listOf(hourly.map(({ name }) => name))} ${hourly.length > 1 ? 'decide' : 'decides'} every hour.`,
     ...asking.map(({ name }) => `${name} looks every hour too, but asks you before it buys.`),
   ]
     .filter(Boolean)
     .join(' ');
 }
+
+/** "A", "A and B", "A, B and C". */
+const listOf = (names: string[]) =>
+  [names.slice(0, -1).join(', '), names.at(-1)].filter(Boolean).join(' and ');
 
 const soonAt = (time: number) => {
   const text = soon(time);

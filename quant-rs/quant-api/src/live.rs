@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::{
     alpaca::{Account, Alpaca, Clock, History, Order, Position, Snapshot, TradingDay},
-    crypto::{ClosedBy, CryptoView, StopReason, StrategyView},
+    crypto::{ClosedBy, CoinView, CryptoView, StopReason, StrategyView},
     ws::WsEvent,
     AppState,
 };
@@ -714,6 +714,30 @@ fn render(known: &Known, crypto: &CryptoView) -> String {
             "When the crypto account was last valued at GMX's prices. 0 means never since the start.",
             &[("", seconds(crypto.updated_at))],
         );
+        let both_ways = |name: &str, value: fn(&CoinView) -> [f64; 2]| {
+            let one = |coin: &CoinView| {
+                let label = |way: &str| format!("{{symbol=\"{}\",way=\"{way}\"}}", coin.symbol);
+                let [long, short] = value(coin);
+                [(label("long"), long), (label("short"), short)]
+            };
+            (
+                name.to_owned(),
+                crypto.coins.iter().flat_map(one).collect::<Vec<_>>(),
+            )
+        };
+        for ((name, values), help) in [
+            (
+                both_ways("quant_crypto_holding_cost_yearly_ratio", |c| [c.cost_long, c.cost_short]),
+                "What holding a position on GMX costs in a year, as a fraction. Negative: it earns.",
+            ),
+            (
+                both_ways("quant_crypto_room_dollars", |c| [c.room_long, c.room_short]),
+                "Dollars that can still be opened on GMX.",
+            ),
+        ] {
+            let values: Vec<_> = (values.iter()).map(|(label, v)| (label.as_str(), Some(*v))).collect();
+            gauge(&name, help, &values);
+        }
         let account = crypto.account.as_ref();
         gauge(
             "quant_crypto_drawdown_ratio",

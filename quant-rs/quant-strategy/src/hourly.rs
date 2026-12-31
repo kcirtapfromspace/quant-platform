@@ -56,6 +56,31 @@ pub const BREAKOUTS: HourlyRule = HourlyRule {
     since: SINCE,
 };
 
+/// The rule of the real wallet, with play money at GMX. The two differ only in bets on falling
+/// prices, so what they bring apart from each other is what those bets bring.
+pub const WALLET_LONGS: HourlyRule = HourlyRule {
+    key: "wallet-longs",
+    name: "Wallet rule without shorts",
+    rule: "What your wallet does, with play money at GMX. Every hour it asks the wave about BTC and \
+           ETH, holds what rises, and is in cash otherwise. It trades only what is off by more than \
+           a fifth of the account.",
+    tested: "In past prices it grew by 19% a year from 2024 to 2026, with a largest fall of 17%.",
+    since: WALLET_SINCE,
+};
+
+pub const WALLET_BOTH: HourlyRule = HourlyRule {
+    key: "wallet-both",
+    name: "Wallet rule with shorts",
+    rule:
+        "The same as the wallet rule for rising prices, and it also bets on falling ones, half as \
+           large. Next to the other one it shows what those bets bring.",
+    tested: "In past prices it grew by 24% a year from 2024 to 2026, with a largest fall of 13%. \
+             From 2020 to 2023 the bets on falling prices lost a little. This is not proven.",
+    since: WALLET_SINCE,
+};
+
+const WALLET_SINCE: NaiveDate = NaiveDate::from_ymd_opt(2027, 1, 1).expect("a valid day");
+
 /// One hour of prices.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hour {
@@ -188,31 +213,32 @@ pub fn wave_is_off(share: f64, held: f64) -> bool {
 /// costs a network fee and a part of the price: with [`LEAST`] instead, these ate the gains.
 const WALLET_LEAST: f64 = 0.2;
 
-/// The share of the wallet for each coin, by the wave of the last hour. The wallet has plain coins,
-/// so it does not bet on falling prices, and never has more than all of its money in coins.
+/// The share of the wallet for each coin, by the wave of the last hour, and never more than all of
+/// its money. Negative for a bet on a falling price, which it makes only with `shorts`.
 ///
 /// `closes` has the hours of each coin that the wallet trades. They share the risk of the wave.
-pub fn wallet_shares(closes: &[Vec<f64>]) -> Vec<f64> {
+pub fn wallet_shares(closes: &[Vec<f64>], shorts: bool) -> Vec<f64> {
     let more = HOURLY_COINS.len() as f64 / closes.len() as f64;
+    let least = if shorts { f64::NEG_INFINITY } else { 0.0 };
     let mut shares: Vec<f64> = (closes.iter())
         .map(|closes| {
             wave(closes)
                 .last()
-                .map_or(0.0, |share| share.max(0.0) * more)
+                .map_or(0.0, |share| share.max(least) * more)
         })
         .collect();
-    let all = shares.iter().sum::<f64>().max(1.0);
+    let all = shares.iter().map(|share| share.abs()).sum::<f64>().max(1.0);
     for share in &mut shares {
         *share /= all;
     }
     shares
 }
 
-/// Whether a coin of the wallet is far enough from its share to pay for a swap. What it should not
-/// have at all, it sells in any case.
+/// Whether a coin of the wallet is far enough from its share to pay for a trade. What it should not
+/// have at all, or the other way round, it gives up in any case.
 pub fn wallet_is_off(share: f64, held: f64) -> bool {
     let off = (share - held).abs();
-    off > (BAND * share).max(WALLET_LEAST) || (share == 0.0 && held > 0.0)
+    off > (BAND * share.abs()).max(WALLET_LEAST) || (held != 0.0 && share * held <= 0.0)
 }
 
 // ── Breakouts ─────────────────────────────────────────────────────────────────

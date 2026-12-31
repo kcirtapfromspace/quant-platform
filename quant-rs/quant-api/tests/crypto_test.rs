@@ -51,6 +51,8 @@ struct Pretend {
     history_down: AtomicBool,
     /// Whether BTC rises on Coinbase, and has just left its range. Otherwise no price moves there.
     breaks_out: AtomicBool,
+    /// Whether BTC falls on Coinbase as steadily as it rises otherwise.
+    falls: AtomicBool,
 }
 
 const OWNER: &str = "1111111111111111111111111111111111111111";
@@ -154,7 +156,7 @@ struct Span {
 const HOUR: i64 = 3_600;
 
 /// The hours of a coin. BTC rises a little every hour, and by 2% in the last one, up to $50,000.
-fn hours(breaks_out: bool, symbol: &str, span: &Span) -> Json<Value> {
+fn hours(breaks_out: bool, falls: bool, symbol: &str, span: &Span) -> Json<Value> {
     let time = |text: &str| {
         let time = chrono::DateTime::parse_from_rfc3339(text).unwrap();
         time.timestamp()
@@ -169,6 +171,10 @@ fn hours(breaks_out: bool, symbol: &str, span: &Span) -> Json<Value> {
         .map(|time| {
             let ago = (current - time) / HOUR;
             let (close, volume) = match ago {
+                _ if falls && symbol == "BTC" => {
+                    let swing = if ago % 2 == 0 { 0.998 } else { 1.0 };
+                    (50_000.0 * (1.0 + 5e-5 * ago as f64) * swing, 100.0)
+                }
                 _ if !breaks_out || symbol != "BTC" => (1_000.0, 1.0),
                 ..=1 => (50_000.0, 900.0),
                 _ => {
@@ -193,7 +199,9 @@ async fn earlier(
     }
     if span.granularity == HOUR {
         let breaks_out = gmx.breaks_out.load(Ordering::Relaxed);
-        return Ok(hours(breaks_out, product.trim_end_matches("-USD"), &span));
+        let falls = gmx.falls.load(Ordering::Relaxed);
+        let symbol = product.trim_end_matches("-USD");
+        return Ok(hours(breaks_out, falls, symbol, &span));
     }
     let day = |text: &str| text[..10].parse::<NaiveDate>().unwrap();
     let (first, last) = (day(&span.start), day(&span.end));
@@ -538,6 +546,7 @@ async fn begin_with(
         ethereum_down: AtomicBool::new(false),
         history_down: AtomicBool::new(false),
         breaks_out: AtomicBool::new(breaks_out),
+        falls: AtomicBool::new(false),
     });
     let app = Router::new()
         .route("/prices/tickers", get(tickers))
@@ -605,8 +614,17 @@ async fn figure(state: &Arc<AppState>, name: &str) -> Option<f64> {
     let bytes = answer.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     let friend = &FRIEND.to_lowercase()[..8];
+    // What GMX asks of everybody says nothing about anybody.
+    let of_the_market = |line: &&str| {
+        line.starts_with("quant_crypto_holding_cost_yearly_ratio{")
+            || line.starts_with("quant_crypto_room_dollars{")
+    };
     for hidden in ["BTC", "ETH", "25000", "secret", &OWNER[..8], friend] {
-        assert!(!text.contains(hidden), "{hidden} in\n{text}");
+        let mut others = text.lines().filter(|line| !of_the_market(line));
+        assert!(
+            !others.any(|line| line.contains(hidden)),
+            "{hidden} in\n{text}"
+        );
     }
     text.lines()
         .find_map(|line| line.strip_prefix(name)?.trim().parse().ok())
@@ -1523,6 +1541,24 @@ impl Fixture {
         self.folder = folder;
     }
 
+    /// As if the last decision of these strategies had been one for the hour before.
+    fn decided_an_hour_ago(&self, keys: &[&str]) {
+        let hour = chrono::Utc::now().timestamp() / HOUR * HOUR;
+        let earlier = chrono::DateTime::from_timestamp(hour - HOUR, 0).unwrap();
+        let earlier = earlier.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        for key in keys {
+            let path = self.folder.path().join(format!("strategy-{key}.db"));
+            let file = rusqlite::Connection::open(path).unwrap();
+            file.busy_timeout(Duration::from_secs(5)).unwrap();
+            for change in [
+                "UPDATE strategy SET decided = ?1",
+                "UPDATE targets SET day = ?1",
+            ] {
+                file.execute(change, [&earlier]).unwrap();
+            }
+        }
+    }
+
     fn change_moments(&self, change: &str) {
         let path = self.folder.path().join("strategy-moments.db");
         let file = rusqlite::Connection::open(path).unwrap();
@@ -1563,17 +1599,20 @@ async fn the_wave_follows_every_hour_and_trades_it_once() {
         figure("quant_crypto_strategy_decided_timestamp_seconds{strategy=\"wave\"}").await,
         Some(hour as f64)
     );
+    let cost = |way: &str| {
+        let name = "quant_crypto_holding_cost_yearly_ratio{symbol=\"BTC\",way=\"";
+        format!("{name}{way}\"}}")
+    };
+    let coin = &again["coins"][0];
+    assert_eq!(coin["symbol"], "BTC");
+    for (way, known) in [("long", &coin["cost_long"]), ("short", &coin["cost_short"])] {
+        let shown = self::figure(&gmx.state, &cost(way)).await.unwrap();
+        near(known, shown);
+    }
 
-    // As if that had been an hour ago. In this hour the rise is gone, so the coin is sold.
+    // In this hour the rise is gone, so the coin is sold.
     gmx.gmx.breaks_out.store(false, Ordering::Relaxed);
-    let earlier = chrono::DateTime::from_timestamp(hour - HOUR, 0).unwrap();
-    let earlier = earlier.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let file = rusqlite::Connection::open(gmx.folder.path().join("strategy-wave.db")).unwrap();
-    file.execute("UPDATE strategy SET decided = ?1", [&earlier])
-        .unwrap();
-    file.execute("UPDATE targets SET day = ?1", [&earlier])
-        .unwrap();
-    drop(file);
+    gmx.decided_an_hour_ago(&["wave"]);
     gmx.restart();
     let sold = |view: &Value| {
         let wave = strategy(view, "wave");
@@ -1586,6 +1625,50 @@ async fn the_wave_follows_every_hour_and_trades_it_once() {
     assert!(shares
         .map(|t| number(&t["share"]))
         .all(|share| share == 0.0));
+}
+
+#[tokio::test]
+async fn the_rule_of_the_wallet_turns_with_the_price_only_where_it_may_bet_on_a_fall() {
+    const KEYS: [&str; 2] = ["wallet-longs", "wallet-both"];
+    let mut gmx = begin_with(new_state_with_strategies, true).await;
+    let both_have = |view: &Value, orders: [usize; 2]| {
+        KEYS.into_iter().zip(orders).all(|(key, orders)| {
+            let it = strategy(view, key);
+            it["decided"].is_string() && len(&it["orders"]) == orders
+        })
+    };
+    let view = gmx.until(|view| both_have(view, [1, 1])).await;
+    let mut long = 0.0;
+    for key in KEYS {
+        let it = strategy(&view, key);
+        assert_eq!(it["every"], "hour");
+        // Only the coins of the wallet, and nothing is borrowed.
+        assert_eq!(len(&it["targets"]), 2, "{key}");
+        long = number(&it["targets"][0]["share"]);
+        assert!((0.2..=1.0).contains(&long), "{key} {long}");
+        assert_eq!(it["positions"][0]["side"], "long");
+        near(&it["positions"][0]["size"], long * 5_000.0);
+    }
+
+    gmx.gmx.breaks_out.store(false, Ordering::Relaxed);
+    gmx.gmx.falls.store(true, Ordering::Relaxed);
+    gmx.decided_an_hour_ago(&KEYS);
+    gmx.restart();
+    let view = gmx.until(|view| both_have(view, [2, 3])).await;
+    let longs = strategy(&view, KEYS[0]);
+    assert_eq!(len(&longs["positions"]), 0);
+    assert_eq!(longs["targets"][0]["share"], 0.0);
+    let both = strategy(&view, KEYS[1]);
+    let short = number(&both["targets"][0]["share"]);
+    assert!(short < -0.2 && short > -0.6 * long.max(0.9), "{short}");
+    assert_eq!(both["positions"][0]["side"], "short");
+    let value = number(&both["account"]["value"]);
+    let size = number(&both["positions"][0]["size"]);
+    assert!((size / value + short).abs() < 0.01, "{size} of {value}");
+    // It gets out when the price turns, and says where that is.
+    let out = &both["positions"][0]["way_out"];
+    assert_eq!(out["below"], false);
+    assert!(number(&out["price"]) > 50_000.0);
 }
 
 #[tokio::test]

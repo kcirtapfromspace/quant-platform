@@ -1,8 +1,8 @@
 //! Strategies that trade on their own, each with its own play money in its own file.
 //!
 //! Once a day, after midnight UTC, a strategy decides with the finished days and trades at once, at
-//! GMX's prices, fees and network fee. The wave does so every hour, and [`moments`] asks a person
-//! first. A strategy stays in cash after a person stopped it, or after it lost too much: then it
+//! GMX's prices, fees and network fee. The wave and the rule of the real wallet do so every hour,
+//! and [`moments`] asks a person first. A strategy stays in cash after a person stopped it, or after it lost too much: then it
 //! sells everything and waits for a person.
 
 use axum::body::Bytes;
@@ -11,7 +11,10 @@ use quant_strategy::coins::{
     self, coin_rules, hold_coins, replay_coins, worth_a_trade, CoinBook, CoinRule, COINS,
     COIN_COST, LONG_COST, SAVED,
 };
-use quant_strategy::hourly::{wave, wave_is_off, HourlyRule, BREAKOUTS, HOURLY_COINS, WAVE};
+use quant_strategy::hourly::{
+    self, wallet_is_off, wallet_shares, wave, wave_is_off, HourlyRule, BREAKOUTS, HOURLY_COINS,
+    WALLET_BOTH, WALLET_LONGS, WAVE,
+};
 use rusqlite::OptionalExtension;
 use serde::Serializer;
 
@@ -409,6 +412,10 @@ fn write_target(file: &Connection, until: Until, target: &Target) -> rusqlite::R
 enum Rule {
     Daily(CoinRule),
     Wave,
+    /// That of the real wallet, to see what bets on falling prices would bring it.
+    Wallet {
+        shorts: bool,
+    },
     /// Asks a person, see [`moments`].
     Moments,
 }
@@ -421,6 +428,8 @@ struct Plan {
     shares: Vec<f64>,
     /// Whether a coin is far enough from its share to pay for a trade.
     is_off: fn(f64, f64) -> bool,
+    /// Whether a share is worth a new position, after one the other way round was closed.
+    opens: fn(f64) -> bool,
 }
 
 pub(super) struct Runner {
@@ -493,7 +502,12 @@ pub(super) fn open(
         };
         (Rule::Daily(rule), about)
     });
-    let hourly = [(Rule::Wave, WAVE), (Rule::Moments, BREAKOUTS)];
+    let hourly = [
+        (Rule::Wave, WAVE),
+        (Rule::Wallet { shorts: false }, WALLET_LONGS),
+        (Rule::Wallet { shorts: true }, WALLET_BOTH),
+        (Rule::Moments, BREAKOUTS),
+    ];
     let hourly = hourly.map(|(kind, rule)| (kind, About::from(rule)));
     (daily.chain(hourly))
         .map(|(rule, about)| open(rule, about))
@@ -612,21 +626,22 @@ impl Runner {
                 })
                 .await?
             }
-            Rule::Wave => {
+            Rule::Wave | Rule::Wallet { .. } => {
                 let Some(hours) = desk.hours() else {
                     return Ok(());
                 };
                 let at = decided.end() + HOUR;
+                let is_wave = matches!(self.rule, Rule::Wave);
                 tokio::task::spawn_blocking(move || {
-                    let closes: Vec<Vec<f64>> = (hours.coins.iter())
-                        .map(|hours| hours.iter().map(|hour| hour.close).collect())
-                        .collect();
-                    let share = |closes: &[f64]| wave(closes).last().copied().unwrap_or_default();
+                    let closes = hourly_closes(&hours.coins);
                     // The other coins move its account too. With less than twice of what it trades
                     // at all, nobody can say yet whether it would.
-                    let trades =
-                        |coins: f64, price: f64| wave_is_off(0.0, coins * price / works / 2.0);
-                    ways_out(&held, HOURLY_COINS.iter().zip(&closes), at, share, trades)
+                    // The rule of the wallet gives up a position of any size that is turned.
+                    let trades = |coins: f64, price: f64| {
+                        !is_wave || wave_is_off(0.0, coins * price / works / 2.0)
+                    };
+                    let coins = HOURLY_COINS.iter().zip(&closes);
+                    ways_out(&held, coins, at, last_wave, trades)
                 })
                 .await?
             }
@@ -661,9 +676,10 @@ impl Runner {
                     coins: &COINS,
                     shares,
                     is_off: worth_a_trade,
+                    opens: |_| true,
                 }))
             }
-            Rule::Wave => {
+            Rule::Wave | Rule::Wallet { .. } => {
                 let Some(hours) = desk.hours() else {
                     return Ok(None);
                 };
@@ -672,17 +688,25 @@ impl Runner {
                     // Nothing to do, unless it should have heard more by now.
                     return hours_are_new(hours.end).map(|()| None);
                 }
-                let shares = (hours.coins.iter())
-                    .map(|hours| {
-                        let closes: Vec<f64> = hours.iter().map(|hour| hour.close).collect();
-                        wave(&closes).last().copied().unwrap_or_default()
-                    })
-                    .collect();
-                Ok(Some(Plan {
-                    until,
-                    coins: &HOURLY_COINS,
-                    shares,
-                    is_off: wave_is_off,
+                let mut closes = hourly_closes(&hours.coins);
+                Ok(Some(match self.rule {
+                    Rule::Wallet { shorts } => {
+                        closes.truncate(COINS.len());
+                        Plan {
+                            until,
+                            coins: &COINS,
+                            shares: wallet_shares(&closes, shorts),
+                            is_off: wallet_is_off,
+                            opens: |share| wallet_is_off(share, 0.0),
+                        }
+                    }
+                    _ => Plan {
+                        until,
+                        coins: &HOURLY_COINS,
+                        shares: closes.iter().map(|closes| last_wave(closes)).collect(),
+                        is_off: wave_is_off,
+                        opens: |_| true,
+                    },
                 }))
             }
             Rule::Moments => Ok(None),
@@ -728,11 +752,12 @@ impl Runner {
             }
             let turned = held * share <= 0.0;
             if turned && held != 0.0 {
-                let done = (share == 0.0).then_some((until, &target));
+                let stays_out = share == 0.0 || !(plan.opens)(share);
+                let done = stays_out.then_some((until, &target));
                 let rule = ClosedBy::Rule;
                 self.sell(desk, account, prices, symbol, 1.0, rule, done)
                     .await?;
-                if share == 0.0 {
+                if stays_out {
                     continue;
                 }
             }
@@ -972,6 +997,15 @@ impl Runner {
         self.show(desk, &account)?;
         Ok(())
     }
+}
+
+fn hourly_closes(coins: &[Vec<hourly::Hour>]) -> Vec<Vec<f64>> {
+    let closes = |hours: &Vec<hourly::Hour>| hours.iter().map(|hour| hour.close).collect();
+    coins.iter().map(closes).collect()
+}
+
+fn last_wave(closes: &[f64]) -> f64 {
+    wave(closes).last().copied().unwrap_or_default()
 }
 
 /// For each coin that is held, the price at which `share` turns against the position when it is
