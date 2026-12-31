@@ -134,7 +134,6 @@ pub fn metrics(trader: Arc<Trader>) -> Router {
 }
 
 fn figures(view: &View) -> String {
-    let midnight = |day: chrono::NaiveDate| day.and_time(chrono::NaiveTime::MIN).and_utc();
     let open = || {
         view.moments
             .iter()
@@ -173,9 +172,8 @@ fn figures(view: &View) -> String {
         figures.push(("drawdown_ratio", view.drawdown));
         figures.push(("updated_timestamp_seconds", at as f64 / 1000.0));
     }
-    if let Some(day) = view.decided {
-        let at = midnight(day).timestamp() as f64;
-        figures.push(("decided_timestamp_seconds", at));
+    if let Some(hour) = view.decided {
+        figures.push(("decided_timestamp_seconds", hour.timestamp() as f64));
     }
     (figures.iter())
         .map(|(name, value)| {

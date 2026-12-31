@@ -4,7 +4,7 @@
 use std::{path::Path, str::FromStr};
 
 use anyhow::{Context, Result};
-use chrono::NaiveDate;
+use chrono::{DateTime, SecondsFormat, Utc};
 use quant_strategy::hourly::{self, Breakout};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Serialize;
@@ -186,7 +186,7 @@ pub struct Moment {
     pub closed_at: Option<i64>,
 }
 
-/// The coins of a moment. They are not those of the daily rule.
+/// The coins of a moment. They are not those of the rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bought {
     pub units: u128,
@@ -430,22 +430,25 @@ impl Book {
 
     // ── Decisions ─────────────────────────────────────────────────────────────
 
-    /// The last finished day that it decided with.
-    pub fn decided(&self) -> Result<Option<NaiveDate>> {
-        self.fact("decided")
+    /// The end of the last hour that it decided with. A file from when it decided once a day has a
+    /// day here. That is as good as none, so it decides anew.
+    pub fn decided(&self) -> Result<Option<DateTime<Utc>>> {
+        let text: Option<String> = self.fact("decided")?;
+        Ok(text.and_then(|text| text.parse().ok()))
     }
 
-    pub fn decide(&mut self, day: NaiveDate, shares: &[(&str, f64)]) -> Result<()> {
+    pub fn decide(&mut self, hour: DateTime<Utc>, shares: &[(&str, f64)]) -> Result<()> {
+        let hour = hour.to_rfc3339_opts(SecondsFormat::Secs, true);
         let change = self.file.transaction()?;
         for (symbol, share) in shares {
             change.execute(
                 "INSERT OR REPLACE INTO targets (day, symbol, share) VALUES (?1, ?2, ?3)",
-                params![day.to_string(), symbol, share],
+                params![hour, symbol, share],
             )?;
         }
         change.execute(
             "INSERT OR REPLACE INTO facts VALUES ('decided', ?1)",
-            [day.to_string()],
+            [&hour],
         )?;
         Ok(change.commit()?)
     }
@@ -898,12 +901,13 @@ mod tests {
     fn a_decision_ends_when_the_coin_is_there_and_the_next_one_starts_anew() {
         let folder = tempfile::TempDir::new().unwrap();
         let mut book = book(&folder);
-        let day = "2026-12-27".parse().unwrap();
+        let hour = "2026-12-27T05:00:00Z".parse().unwrap();
         let open = |book: &Book| {
             let targets = book.targets().unwrap();
             targets.into_iter().filter(|target| !target.done).count()
         };
-        book.decide(day, &[("BTC", 0.1), ("ETH", 0.2)]).unwrap();
+        book.decide(hour, &[("BTC", 0.1), ("ETH", 0.2)]).unwrap();
+        assert_eq!(book.decided().unwrap(), Some(hour));
         // One swap can be a part of the way.
         for end in [End::Failed, End::Lost, worked(1.0)] {
             book.settle(&sent(buy()), end, 0.0, 9, None).unwrap();
@@ -911,8 +915,11 @@ mod tests {
         }
         book.note_done("ETH").unwrap();
         assert_eq!(open(&book), 1);
-        book.decide("2026-12-28".parse().unwrap(), &[("BTC", 0.0), ("ETH", 0.0)])
-            .unwrap();
+        book.decide(
+            "2026-12-27T06:00:00Z".parse().unwrap(),
+            &[("BTC", 0.0), ("ETH", 0.0)],
+        )
+        .unwrap();
         assert_eq!(open(&book), 2);
     }
 
@@ -921,7 +928,7 @@ mod tests {
         let folder = tempfile::TempDir::new().unwrap();
         let mut book = book(&folder);
         book.note("highest", 80.0).unwrap();
-        book.decide("2026-12-27".parse().unwrap(), &[("BTC", 0.1)])
+        book.decide("2026-12-27T05:00:00Z".parse().unwrap(), &[("BTC", 0.1)])
             .unwrap();
         book.stop(5, StopReason::Loss).unwrap();
         book.stop(6, StopReason::Person).unwrap();
@@ -1022,7 +1029,7 @@ mod tests {
         assert_eq!((again[0].asked_at, &again[0].why), (3_000, &None));
     }
 
-    /// The daily rule holds ether in it, a person has stopped it, and a sale is on its way.
+    /// The rule holds ether in it, a person has stopped it, and a sale is on its way.
     #[test]
     fn a_file_from_before_there_were_moments_can_be_opened() {
         let folder = tempfile::TempDir::new().unwrap();
@@ -1047,6 +1054,7 @@ mod tests {
             let book = Book::open(&path).unwrap();
             assert_eq!(book.stopped().unwrap().unwrap().by, StopReason::Person);
             assert_eq!(book.targets().unwrap()[0].share, 0.2);
+            assert_eq!(book.decided().unwrap(), None, "a day is no hour");
             assert_eq!(book.bought_since(0).unwrap(), 7.0);
             assert!(book.moments(9).unwrap().is_empty());
         }

@@ -124,13 +124,11 @@ function Daily({ of: key, crypto }: { of: string; crypto: Crypto }) {
           gains saved each month. The network fee is left out: on $5,000 it takes up to 0.6% a year
           more. These years were known when the rules were chosen, and most of the gains are from
           before 2022. Only the time since a rule was written is a test.
-          {results.strategies.some(({ key }) => key === 'wallet') &&
-            ' Your wallet holds plain coins: it pays 0.15% for a trade, with the network fee, and nothing for holding, and it saves nothing.'}
         </p>
       </section>
       <section>
         <h2>{chosen.name}</h2>
-        <p>{live?.rule ?? (chosen.key === 'wallet' ? WALLET_RULE : HOLD_RULE)}</p>
+        <p>{live?.rule ?? HOLD_RULE}</p>
         <div className="desk">
           <article>
             <Growth chosen={chosen} hold={hold} days={results.days} />
@@ -159,9 +157,6 @@ function Orders({ of: { key, name, orders } }: { of: CoinStrategy }) {
 
 const HOLD_RULE =
   'Half of the money in each coin, evened out once a month. A strategy has to do better than this, or fall much less.';
-const WALLET_RULE =
-  'The rule of the real wallet: the mean of Breakout, Weekly momentum and Slow trend, at twice their size. It never holds more than it has, and never bets on a falling price. The results here are without its stop at a loss of 25% and without its limit for buying.';
-
 const columns = (chosen: string): Column<Result>[] => {
   const gain = (label: string, of: (book: CoinBook) => number | null | undefined) => ({
     label,

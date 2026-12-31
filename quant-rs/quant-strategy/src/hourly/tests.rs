@@ -146,6 +146,48 @@ fn small_changes_of_the_wave_are_not_traded() {
 }
 
 #[test]
+fn the_wallet_shares_the_wave_without_bets_on_a_fall_and_without_a_loan() {
+    let closes = |hours: &[Hour]| hours.iter().map(|hour| hour.close).collect::<Vec<_>>();
+    let all = closes(&made(6_000));
+    let mut seen = (0, 0);
+    for end in (1_500..6_000).step_by(250) {
+        let (one, other) = (all[..end].to_vec(), all[700..end].to_vec());
+        let wave = [&one, &other].map(|closes| *super::wave(closes).last().unwrap());
+        let shares = wallet_shares(&[one, other]);
+        let wanted = wave.map(|wave| wave.max(0.0) * 1.5);
+        let most = (wanted[0] + wanted[1]).max(1.0);
+        near(shares[0], wanted[0] / most);
+        near(shares[1], wanted[1] / most);
+        seen.0 += usize::from(wave[0] > 0.0);
+        seen.1 += usize::from(wave[0] < 0.0);
+    }
+    assert!(seen.0 > 3 && seen.1 > 3, "{seen:?}");
+
+    // Calm coins that only rise: the wave wants more than there is.
+    let calm: Vec<f64> = (0..3_000)
+        .map(|hour| 100.0 * 1.0005f64.powi(hour) * if hour % 2 == 0 { 1.0 } else { 1.001 })
+        .collect();
+    let shares = wallet_shares(&[calm.clone(), calm]);
+    near(shares[0], 0.5);
+    near(shares[1], 0.5);
+    assert_eq!(wallet_shares(&[vec![5.0; 3_000], vec![]]), [0.0, 0.0]);
+}
+
+#[test]
+fn the_wallet_swaps_only_what_is_far_off_or_should_be_gone() {
+    for (share, held, swaps) in [
+        (0.3, 0.0, true),
+        (0.19, 0.0, false),
+        (0.1, 0.29, false),
+        (0.1, 0.31, true),
+        (0.0, 0.05, true),
+        (0.0, 0.0, false),
+    ] {
+        assert_eq!(wallet_is_off(share, held), swaps, "{share} {held}");
+    }
+}
+
+#[test]
 fn a_stop_follows_the_price_and_never_goes_back() {
     for long in [true, false] {
         let sign = if long { 1.0 } else { -1.0 };

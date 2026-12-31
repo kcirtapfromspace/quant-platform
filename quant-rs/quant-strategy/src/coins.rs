@@ -176,52 +176,6 @@ pub fn worth_a_trade(target: f64, held: f64) -> bool {
     off > BAND * target.abs() && off > 1e-9
 }
 
-// ── The real wallet ───────────────────────────────────────────────────────────
-
-/// How large the wallet's positions are, next to those of the rules. More than this did not earn
-/// more in the years since 2021, and fell further.
-const WALLET_SIZE: f64 = 2.0;
-/// The wallet buys plain coins: a fee of 0.05%, the distance to the market's price, and the network
-/// fee of a small trade. Holding coins costs nothing.
-pub const WALLET_COST: f64 = 0.0015;
-
-/// The share of the wallet for each coin, at each close: the mean of the rules that never bet on a
-/// falling price, at twice their size. Never more than all of the money, so never with a loan.
-pub fn wallet_targets(closes: &[Vec<f64>]) -> Vec<Vec<f64>> {
-    let rules: Vec<_> = (coin_rules().iter())
-        .filter(|rule| rule.key != "slow-short")
-        .map(|rule| targets(rule, closes))
-        .collect();
-    let mut mix: Vec<Vec<f64>> = (0..closes.len())
-        .map(|coin| {
-            let mean =
-                |day| rules.iter().map(|rule| rule[coin][day]).sum::<f64>() / rules.len() as f64;
-            (0..closes[coin].len())
-                .map(|day| WALLET_SIZE * mean(day))
-                .collect()
-        })
-        .collect();
-    for day in 0..closes.first().map_or(0, Vec::len) {
-        let all: f64 = mix.iter().map(|coin| coin[day]).sum();
-        for coin in &mut mix {
-            coin[day] /= all.max(1.0);
-        }
-    }
-    mix
-}
-
-/// Follows the wallet's mix through all days.
-pub fn replay_wallet(history: &Closes) -> anyhow::Result<CoinBook> {
-    let targets = wallet_targets(&history.closes);
-    let costs = Costs {
-        trade: WALLET_COST,
-        long: 0.0,
-    };
-    follow(RULES_SINCE, history, costs, 0.0, |day, held| {
-        towards(&targets, day, held)
-    })
-}
-
 /// What a rule would have done with one dollar.
 #[derive(Debug, Serialize)]
 pub struct CoinBook {

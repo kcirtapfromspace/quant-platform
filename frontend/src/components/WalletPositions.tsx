@@ -312,7 +312,7 @@ function ClosePosition({ of: p, report, part = 1, label }: CloseProps) {
         moves further, GMX cancels it, and nothing changes.
       </p>
       <Fee report={report} />
-      {all && <p>What GMX pays is then the wallet’s money, and its daily rule trades with it.</p>}
+      {all && <p>What GMX pays is then the wallet’s money, and its rule trades with it.</p>}
     </ConfirmButton>
   );
 }

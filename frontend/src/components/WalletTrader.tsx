@@ -5,26 +5,25 @@ import {
   type Trader,
   type WalletReport,
 } from '../lib/crypto';
-import { moment, money, share, soon } from '../lib/format';
+import { moment, money, share } from '../lib/format';
 import { coinStrategyPath } from '../pages';
 import { ConfirmButton } from './ConfirmButton';
 import { Gain } from './Gain';
 import { StaysOpen } from './WalletPositions';
 import { WarningIcon } from './WarningIcon';
 
-const DAY = 86_400_000;
-const nextMidnight = () => (Math.floor(Date.now() / DAY) + 1) * DAY;
-
 /** What the program that trades the real wallet does. */
 export function WalletTrader({ trader: { silence, report } }: { trader: Trader }) {
   return (
     <>
       <p>
-        It trades on its own, by <a href={coinStrategyPath('wallet')}>one rule</a>: plain coins, no
-        loans, no bets on falling prices.{' '}
+        It trades on its own, by <a href={coinStrategyPath('wave')}>the wave</a>: only BTC and ETH,
+        plain coins, no loans, no bets on falling prices.{' '}
         {report?.moment_limits &&
           'It also buys the breakouts that you tell it to, and sells each one at its stop. '}
-        {report && !report.stopped && `It decides once a day, next at ${soon(nextMidnight())}. `}
+        {report &&
+          !report.stopped &&
+          'It decides every hour, and swaps when a coin is off by more than a fifth of the wallet. '}
         {report &&
           `It buys for at most ${money(report.buys_a_day)} a day. If it falls ${share(report.loss_limit)} below its highest value, it sells everything and stops.`}
       </p>

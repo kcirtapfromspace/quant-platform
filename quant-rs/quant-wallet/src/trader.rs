@@ -1,10 +1,10 @@
-//! Looks at the wallet, decides once a day, and makes at most one transaction at a time.
+//! Looks at the wallet, decides every hour, and makes at most one transaction at a time.
 //!
 //! Every step starts from what the chain says, not from what the last step wanted. So a step that
 //! was cut off, or done twice, ends in the same place.
 //!
 //! The same wallet can hold breakouts that the owner asked for. Their coins stay apart from those of
-//! the daily rule: see [`moments`].
+//! the rule: see [`moments`].
 //!
 //! The owner also has positions on GMX. The wallet's program opens none, but makes them smaller or
 //! safer when the owner says so: see [`positions`].
@@ -18,11 +18,11 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
-use chrono::{Days, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use k256::ecdsa::SigningKey;
 use quant_strategy::{
-    coins::{wallet_targets, worth_a_trade, COINS},
-    hourly,
+    coins::COINS,
+    hourly::{self, wallet_is_off, wallet_shares},
 };
 use serde::Serialize;
 use tokio::{sync::Notify, time::timeout};
@@ -46,8 +46,8 @@ const NOBODY: Address = Address::new("0000000000000000000000000000000000000000")
 
 const LATER: Duration = Duration::from_secs(60);
 const SOON: Duration = Duration::from_secs(3);
-/// The candle of a day needs a moment to be there.
-const AFTER_MIDNIGHT: TimeDelta = TimeDelta::minutes(5);
+/// The candle of an hour needs a moment to be there.
+const AFTER_THE_HOUR: TimeDelta = TimeDelta::minutes(1);
 
 /// In dollars. Less than this is not worth a transaction.
 const SMALLEST: f64 = 1.0;
@@ -114,8 +114,8 @@ pub struct View {
     /// Dollars that may go into coins within 24 hours.
     pub buys_a_day: f64,
     pub stopped: Option<Stop>,
-    /// The last finished day that it decided with.
-    pub decided: Option<NaiveDate>,
+    /// The end of the last hour that it decided with.
+    pub decided: Option<DateTime<Utc>>,
     pub targets: Vec<Target>,
     /// Shares of the wallet's value.
     pub held: Vec<Target>,
@@ -219,13 +219,13 @@ impl Seen {
         TOKENS[coin].amount(self.has.coins[coin] + ether) * self.prices[coin]
     }
 
-    /// The coins of the daily rule: those that belong to no moment.
+    /// The coins of the rule: those that belong to no moment.
     fn of_the_rule(&self, coin: usize) -> u128 {
         let apart = self.moments[coin].map_or(0, |moment| moment.units);
         self.has.coins[coin].saturating_sub(apart)
     }
 
-    /// Dollars that the daily rule has in a coin.
+    /// Dollars that the rule has in a coin.
     fn in_coin_by_the_rule(&self, coin: usize) -> f64 {
         let apart = self.has.coins[coin] - self.of_the_rule(coin);
         self.in_coin(coin) - TOKENS[coin].amount(apart) * self.prices[coin]
@@ -661,7 +661,11 @@ impl Trader {
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
             return (self.exchange(seen.has.old_cash, WORST_PRICE).await).map(Some);
         }
-        self.decide().await?;
+        if self.decide().await? {
+            // That took a while. The next look has the prices and balances of then.
+            self.hurry.notify_one();
+            return Ok(None);
+        }
         self.towards_targets(seen).await
     }
 
@@ -683,16 +687,19 @@ impl Trader {
         Ok(buy.min(buys_a_day - today))
     }
 
-    async fn decide(&self) -> Result<()> {
-        let last = (Utc::now() - AFTER_MIDNIGHT).date_naive() - Days::new(1);
-        if self.book().decided()?.is_some_and(|day| day >= last) {
-            return Ok(());
+    /// Whether there is a new decision.
+    async fn decide(&self) -> Result<bool> {
+        let hour = (Utc::now() - AFTER_THE_HOUR).duration_trunc(TimeDelta::hours(1))?;
+        if self.book().decided()?.is_some_and(|last| last >= hour) {
+            return Ok(false);
         }
-        let closes = self.coinbase.closes(last).await?;
-        let targets = wallet_targets(&closes.closes);
+        let mut closes = Vec::with_capacity(COINS.len());
+        for symbol in COINS {
+            let hours = self.coinbase.hours(symbol, hour.timestamp_millis()).await?;
+            closes.push(hours.into_iter().map(|hour| hour.close).collect());
+        }
         let mut shares = Vec::with_capacity(COINS.len());
-        for (symbol, targets) in COINS.into_iter().zip(&targets) {
-            let share = *targets.last().context("there are no prices")?;
+        for (symbol, share) in COINS.into_iter().zip(wallet_shares(&closes)) {
             // The rule cannot say this. If it does, it must not trade.
             ensure!(
                 (0.0..=1.0).contains(&share),
@@ -700,8 +707,9 @@ impl Trader {
             );
             shares.push((symbol, share));
         }
-        info!("decided with {last}: {shares:?}");
-        self.book().decide(last, &shares)
+        info!("decided with the prices up to {hour}: {shares:?}");
+        self.book().decide(hour, &shares)?;
+        Ok(true)
     }
 
     async fn towards_targets(&self, seen: &Seen) -> Result<Option<Step>> {
@@ -716,10 +724,14 @@ impl Trader {
             }
         }
         open.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut trouble = None;
         for (off, coin, share) in open {
+            if off > 0.0 && trouble.is_some() {
+                break;
+            }
             let (token, price) = (TOKENS[coin], seen.prices[coin]);
             let (has, held) = (seen.of_the_rule(coin), seen.in_coin_by_the_rule(coin));
-            let far = worth_a_trade(share, held / value) && off.abs() >= SMALLEST;
+            let far = wallet_is_off(share, held / value) && off.abs() >= SMALLEST;
             let deal = if !far {
                 None
             } else if off < 0.0 {
@@ -737,7 +749,7 @@ impl Trader {
                 })
             } else {
                 if room < SMALLEST {
-                    // The rest has to wait for another day.
+                    // The rest has to wait until the limits allow it.
                     continue;
                 }
                 let units = USDC.units(off.min(room)).min(seen.has.cash);
@@ -750,11 +762,18 @@ impl Trader {
                 })
             };
             match deal {
-                Some(deal) => return deal.make(self, WORST_PRICE).await.map(Some),
-                None => self.book().note_done(COINS[coin])?,
-            }
+                Some(deal) => match deal.make(self, WORST_PRICE).await {
+                    Ok(step) => return Ok(Some(step)),
+                    // A coin that cannot be sold now holds up no other sale, but every purchase.
+                    Err(error) => trouble.get_or_insert(error),
+                },
+                None => {
+                    self.book().note_done(COINS[coin])?;
+                    continue;
+                }
+            };
         }
-        Ok(None)
+        trouble.map_or(Ok(None), Err)
     }
 
     /// `price` is what one of `from` should bring, in `to`, and `worst` how far below is too far.
@@ -905,7 +924,7 @@ impl Trader {
         let ether = self.coinbase.now().await?[ETHER];
         let fee = WETH.amount(receipt.fee) * ether;
         // What a change of a position takes, and what GMX pays later, is money that the owner moves.
-        // It is no gain and no loss of the daily rule, so the next look has to see it as such.
+        // It is no gain and no loss of the rule, so the next look has to see it as such.
         let known: Option<String> = match sent.change {
             Some(_) => None,
             None => self.book().fact("balances")?,
@@ -1249,8 +1268,8 @@ mod tests {
         assert!((trader.room().unwrap() - 0.5).abs() < 1e-9);
 
         // Then a larger wish waits, without being done and without an error.
-        let day = "2026-12-27".parse().unwrap();
-        trader.book().decide(day, &[("ETH", 1.0)]).unwrap();
+        let hour = "2026-12-27T05:00:00Z".parse().unwrap();
+        trader.book().decide(hour, &[("ETH", 1.0)]).unwrap();
         let next = trader.towards_targets(&seen(1_600.0, 900_000_000)).await;
         assert!(next.unwrap().is_none());
         assert!(!trader.book().targets().unwrap()[0].done);

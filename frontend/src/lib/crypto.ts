@@ -165,7 +165,7 @@ export interface WalletReport {
   /** Dollars that may go into coins within 24 hours. */
   buys_a_day: number;
   stopped: { at: number; by: 'person' | 'loss' } | null;
-  /** The last finished day that it has decided with. */
+  /** The end of the last hour that it has decided with. */
   decided: string | null;
   targets: { symbol: string; share: number }[];
   held: { symbol: string; share: number }[];

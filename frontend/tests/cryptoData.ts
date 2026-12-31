@@ -296,7 +296,7 @@ export const TRADER: Trader = {
     loss_limit: 0.25,
     buys_a_day: 100,
     stopped: null,
-    decided: '2026-12-27',
+    decided: '2026-12-27T05:00:00Z',
     targets: [
       { symbol: 'BTC', share: 0.12 },
       { symbol: 'ETH', share: 0.21 },

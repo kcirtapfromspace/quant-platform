@@ -258,7 +258,7 @@ impl Trader {
 
     // ── Holding ───────────────────────────────────────────────────────────────
 
-    /// Tells the coins of open moments from those of the daily rule. What comes into the wallet
+    /// Tells the coins of open moments from those of the rule. What comes into the wallet
     /// belongs to the rule. What the owner takes out is taken from the rule first.
     pub(super) fn set_apart(&self, seen: &mut Seen) -> Result<()> {
         let book = self.book();
@@ -354,7 +354,7 @@ mod tests {
 
     use super::{super::tests::trader_at, *};
 
-    /// $100: $60 of them free, and the rest in ether that belongs to the daily rule.
+    /// $100: $60 of them free, and the rest in ether that belongs to the rule.
     const RULE: u128 = 25_000_000_000_000_000;
     const CASH: u128 = 60_000_000;
     const PRICE: f64 = 1_600.0;
@@ -666,13 +666,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_daily_rule_sells_and_counts_only_its_own_coins() {
+    async fn the_rule_sells_and_counts_only_its_own_coins() {
         let folder = tempfile::TempDir::new().unwrap();
         let trader = started(&folder);
         open(&trader);
-        let day = "2026-12-27".parse().unwrap();
+        let hour = "2026-12-27T05:00:00Z".parse().unwrap();
         let next = async |share: f64| {
-            trader.book().decide(day, &[("ETH", share)]).unwrap();
+            trader.book().decide(hour, &[("ETH", share)]).unwrap();
             let mut seen = seen(PRICE, RULE + UNITS);
             trader.set_apart(&mut seen).unwrap();
             match trader.towards_targets(&seen).await {
@@ -682,10 +682,11 @@ mod tests {
         };
         // It asks for the price of a swap, and nobody answers. So it wants to sell.
         assert!(next(0.0).await.contains("Uniswap has no price"));
-        // It has $41.92 of $117.92 itself. With the $16 of the moment it would be far off.
-        assert_eq!(next(41.92 / 117.92).await, "");
+        // It has 36% of the wallet itself. With the $16 of the moment it would be 49%: too far from
+        // the first target, and near enough to the second.
+        assert_eq!(next(0.2).await, "");
         assert!(trader.book().targets().unwrap()[0].done);
-        assert!(!next(57.92 / 117.92).await.is_empty());
+        assert!(!next(0.57).await.is_empty());
     }
 
     #[tokio::test]

@@ -325,9 +325,11 @@ a way around its rules on where people live. If dYdX refuses to answer, the page
 
 ### A real wallet
 
-`quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_targets` in
-`coins.rs`. It is a program of its own because it holds the private key. Once a day it swaps between
-USDC, BTC and ETH on Uniswap. It cannot borrow, bet on a falling price, or send money to any other
+`quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_shares` in
+`hourly.rs`: the wave for BTC and ETH, without its bets on falling prices. It is a program of its own
+because it holds the private key. Every hour it decides, and swaps between USDC, BTC and ETH on
+Uniswap when a coin is off by more than a fifth of the wallet. Smaller swaps cost more than they
+brought in past prices. It cannot borrow, bet on a falling price, or send money to any other
 address: there is no code for it. Of a position that its owner has opened by hand on GMX it can
 change the stop and the take-profit, and close it. It cannot open one or add to it.
 
@@ -342,7 +344,7 @@ change the stop and the take-profit, and close it. It cannot open one or add to 
   on GMX", and nothing else.
   `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
 
-A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to the daily rule
+A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to that rule
 and apart from its coins. **The rule behind it is not proven.**
 
 - The dashboard sends only the coin and the hour. The wallet fetches the prices from Coinbase
@@ -356,8 +358,8 @@ and apart from its coins. **The rule behind it is not proven.**
   does not sell while Uniswap pays over 2% less than Coinbase, while the network fee could be over
   $2, or for up to 5 minutes after three sales failed. The metric
   `quant_wallet_moment_past_its_stop_seconds` tells for how long that has been so.
-- What the owner puts into the wallet belongs to the daily rule. What they take out comes from the
-  daily rule's coins first, and then from the breakout's.
+- What the owner puts into the wallet belongs to the rule. What they take out comes from the
+  rule's coins first, and then from the breakout's.
 
 The owner's positions in BTC and ETH on GMX can be made smaller or safer from the dashboard: set, move
 or remove one stop and one take-profit for all of the position, or close a part or all of it.

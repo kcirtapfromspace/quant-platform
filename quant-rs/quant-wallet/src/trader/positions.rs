@@ -169,7 +169,7 @@ impl ChangeView {
 #[derive(Debug, PartialEq)]
 enum Ether {
     Enough,
-    /// There will be, with some of the ether that the daily rule trades.
+    /// There will be, with some of the ether that the rule trades.
     FillUp,
     /// With the reason for the person who asked.
     Short(String),

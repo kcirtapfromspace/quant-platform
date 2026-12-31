@@ -1,7 +1,7 @@
 //! `quant-wallet` — trades one real wallet on Arbitrum.
 //!
 //! It holds the wallet's private key, so it is a program of its own, does little, and runs where
-//! nobody else gets in. Once a day it asks one fixed rule how much of the wallet belongs in BTC and
+//! nobody else gets in. Every hour it asks one fixed rule how much of the wallet belongs in BTC and
 //! in ETH, and swaps the difference on Uniswap for dollars or back. It also buys a breakout of one
 //! of the two when the owner says so, and sells it at its stop. It takes no loans, bets on no
 //! falling price, and has no function that sends money to another address.

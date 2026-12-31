@@ -312,7 +312,7 @@ const WALLET_REPORT: WalletReport = {
   loss_limit: 0.25,
   buys_a_day: 100,
   stopped: null,
-  decided: '2026-03-27',
+  decided: '2026-03-27T05:00:00Z',
   targets: [
     { symbol: 'BTC', share: 0.126 },
     { symbol: 'ETH', share: 0 },

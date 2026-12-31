@@ -182,6 +182,39 @@ pub fn wave_is_off(share: f64, held: f64) -> bool {
     (share - held).abs() > (BAND * share.abs()).max(LEAST)
 }
 
+// ── The real wallet ───────────────────────────────────────────────────────────
+
+/// The wallet changes a coin only when it is off by more than this share of all it has. Every swap
+/// costs a network fee and a part of the price: with [`LEAST`] instead, these ate the gains.
+const WALLET_LEAST: f64 = 0.2;
+
+/// The share of the wallet for each coin, by the wave of the last hour. The wallet has plain coins,
+/// so it does not bet on falling prices, and never has more than all of its money in coins.
+///
+/// `closes` has the hours of each coin that the wallet trades. They share the risk of the wave.
+pub fn wallet_shares(closes: &[Vec<f64>]) -> Vec<f64> {
+    let more = HOURLY_COINS.len() as f64 / closes.len() as f64;
+    let mut shares: Vec<f64> = (closes.iter())
+        .map(|closes| {
+            wave(closes)
+                .last()
+                .map_or(0.0, |share| share.max(0.0) * more)
+        })
+        .collect();
+    let all = shares.iter().sum::<f64>().max(1.0);
+    for share in &mut shares {
+        *share /= all;
+    }
+    shares
+}
+
+/// Whether a coin of the wallet is far enough from its share to pay for a swap. What it should not
+/// have at all, it sells in any case.
+pub fn wallet_is_off(share: f64, held: f64) -> bool {
+    let off = (share - held).abs();
+    off > (BAND * share).max(WALLET_LEAST) || (share == 0.0 && held > 0.0)
+}
+
 // ── Breakouts ─────────────────────────────────────────────────────────────────
 
 /// The hours whose range a price has to leave, and whose volume is the usual one.
