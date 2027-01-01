@@ -327,11 +327,12 @@ a way around its rules on where people live. If dYdX refuses to answer, the page
 
 `quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_shares` in
 `hourly.rs`: the wave for BTC and ETH. It is a program of its own because it holds the private key.
-Every hour it decides, and swaps between USDC, BTC and ETH on Uniswap when a coin is off by more than
-a fifth of the wallet. Smaller swaps cost more than they brought in past prices. It cannot borrow or
-send money to any other address: there is no code for it. Of a position that its owner has opened by
-hand on GMX it can change the stop and the take-profit, and close it. It bets on falling prices only
-after its owner has allowed it, see below.
+Every hour it decides, and swaps between USDC, BTC and ETH on Uniswap when a coin is off by more
+than a fifth of the wallet. Smaller swaps cost more than they brought in past prices. It cannot send
+money to any other address: there is no code for it. It borrows nothing until its owner gives it
+leverage, see below. Of a position that its owner has opened by hand on GMX it can change the stop
+and the take-profit, and close it. It bets on falling prices only after its owner has allowed it,
+see below.
 
 - It only watches and logs what it would do, until it gets `--live`.
 - A swap has to pay at least 99.2% of Coinbase's price, or nothing is sent. When it sells everything,
@@ -340,8 +341,8 @@ after its owner has allowed it, see below.
   puts in or takes out does not count as a gain or a loss.
 - Buying is limited to $60 at once and $100 a day (`WALLET_MOST_PER_BUY`, `WALLET_MOST_PER_DAY`), so
   a larger deposit is put to work over days. Selling has no limit.
-- The dashboard can tell it "to cash", "trade again", "allow shorts" or not, "buy this breakout" and
-  "change this position on GMX", and nothing else.
+- The dashboard can tell it "to cash", "trade again", "allow shorts" or not, how much leverage it may
+  use, "buy this breakout" and "change this position on GMX", and nothing else.
   `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
 
 "Allow shorts" lets the rule open shorts on GMX when prices fall. It is off in a new wallet. **In our
@@ -368,6 +369,27 @@ since 2024.
 - An opening gets at most 0.5% less than the price, or GMX refuses it and the dollars come back. The
   rule then waits for the next hour. If no keeper does it, the program takes the order back.
 - "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that.
+
+"Leverage" says how many times as large as the wallet its positions may be together, from 1 to 25.
+It is 1 in a new wallet, and then nothing is borrowed. **In our test with past prices only 1.5
+passed, but for one thing: GMX closed one small position.** At 3 and more the wallet fell 25% within
+nearly every year, and then it sells everything and stops. At 25 that took six days. Below about
+$300 the fees of GMX eat what leverage brings.
+
+- The rule decides as before, and every share is that many times as large. Rising coins stay plain
+  coins as far as the money goes, because those cost nothing to hold and nobody can close them. Only
+  what is more than that, and every short, is on GMX. `quant-wallet/src/trader/leverage.rs` splits it.
+- Behind a position is a tenth of its size and $1 more, because GMX closes one that has less than $1.
+  From 10 times on it is less than a tenth, or the wallet could not pay for it. What is behind one
+  position can be lost in full, and no more than that.
+- The stop waits at 60% of the way from the entry to where GMX closes the position, or 20% from the
+  entry if that is nearer. It follows when holding the position has cost so much that GMX would close
+  it earlier.
+- A position that borrows much more than the owner allows now is closed. So less leverage counts
+  within minutes, and 1 closes every long on GMX.
+- Nothing is opened that makes all positions together larger than that multiple. They can become a
+  little larger when prices move, or while one is not far enough off to be worth a change.
+- The limits for buying count the dollars that go behind a position, not its size.
 
 A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to that rule
 and apart from its coins. **The rule behind it is not proven.**

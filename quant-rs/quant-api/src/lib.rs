@@ -214,6 +214,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(routes::crypto::allow_wallet_bets),
         )
         .route(
+            "/crypto/wallet/leverage",
+            post(routes::crypto::set_wallet_leverage),
+        )
+        .route(
             "/crypto/wallet/positions/{key}",
             post(routes::crypto::change_wallet_position),
         )

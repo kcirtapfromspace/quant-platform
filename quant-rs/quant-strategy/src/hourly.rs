@@ -252,8 +252,12 @@ pub fn wallet_shares(closes: &[Vec<f64>], shorts: bool) -> Vec<f64> {
 /// Whether a coin of the wallet is far enough from its share to pay for a trade. What it should not
 /// have at all, or the other way round, it gives up in any case.
 pub fn wallet_is_off(share: f64, held: f64) -> bool {
-    let off = (share - held).abs();
-    off > (BAND * share.abs()).max(WALLET_LEAST) || (held != 0.0 && share * held <= 0.0)
+    wallet_is_far(share, held) || (held != 0.0 && share * held <= 0.0)
+}
+
+/// The same for a part of what it has of a coin. Of that it can also want nothing for a while.
+pub fn wallet_is_far(share: f64, held: f64) -> bool {
+    (share - held).abs() > (BAND * share.abs()).max(WALLET_LEAST)
 }
 
 // ── Breakouts ─────────────────────────────────────────────────────────────────

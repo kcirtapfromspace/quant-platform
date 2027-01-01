@@ -1,12 +1,16 @@
 //! The line to `quant-wallet`, the program that trades the real wallet and has its key.
 //!
-//! This server only repeats what the trader reports, and passes on five wishes: everything to cash,
-//! trade again, bet on falling prices or not, buy a breakout, and make a position on GMX smaller or
-//! safer. Of a breakout it says only the coin and the hour, and of a position only its key, the kind
-//! of change, and a price or a part. The trader checks all of it itself. This server could not send an address if it wanted to.
+//! This server only repeats what the trader reports, and passes on six wishes: everything to cash,
+//! trade again, bet on falling prices or not, how much leverage it may use, buy a breakout, and make
+//! a position on GMX smaller or safer. Of a breakout it says only the coin and the hour, and of a
+//! position only its key, the kind of change, and a price or a part. The trader checks all of it
+//! itself. This server could not send an address if it wanted to.
 
 use std::{
-    sync::{PoisonError, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        PoisonError, RwLock,
+    },
     time::Duration,
 };
 
@@ -41,6 +45,9 @@ pub struct Trader {
     address: String,
     token: String,
     heard: RwLock<(i64, Option<Value>)>,
+    /// How many wishes it has answered. News that were asked for before the last of them can say what
+    /// was before it.
+    answered: AtomicU64,
 }
 
 impl Trader {
@@ -79,6 +86,7 @@ impl Trader {
             address,
             token,
             heard: RwLock::new((Utc::now().timestamp_millis(), None)),
+            answered: AtomicU64::new(0),
         })
     }
 
@@ -95,8 +103,12 @@ impl Trader {
     pub async fn listen(&self) {
         let mut told = false;
         loop {
-            match self.ask(self.http.get(self.page("status"))).await {
-                Ok(_) => told = false,
+            let answered = self.answered.load(Ordering::SeqCst);
+            match self.report(self.http.get(self.page("status"))).await {
+                Ok(report) => {
+                    told = false;
+                    self.note(report, Some(answered));
+                }
                 Err(error) if !told => {
                     warn!("no news from the wallet's trader: {}", error.reason());
                     told = true;
@@ -119,6 +131,13 @@ impl Trader {
     pub async fn allow_bets(&self, allowed: bool) -> Result<(), ApiError> {
         let wish = json!({ "allowed": allowed });
         self.ask(self.http.post(self.page("bets")).json(&wish))
+            .await
+    }
+
+    /// How many times as large as the wallet the positions of its rule may be together.
+    pub async fn set_leverage(&self, times: f64) -> Result<(), ApiError> {
+        let wish = json!({ "times": times });
+        self.ask(self.http.post(self.page("leverage")).json(&wish))
             .await
     }
 
@@ -145,7 +164,27 @@ impl Trader {
         format!("{}/{name}", self.address)
     }
 
-    async fn ask(&self, request: RequestBuilder) -> Result<(), ApiError> {
+    /// Passes on a wish. What the trader says then is the newest that is known.
+    async fn ask(&self, wish: RequestBuilder) -> Result<(), ApiError> {
+        let report = self.report(wish).await?;
+        self.note(report, None);
+        Ok(())
+    }
+
+    /// `answered` is for news, and says how many wishes were answered when it asked for them.
+    fn note(&self, report: Value, answered: Option<u64>) {
+        let mut heard = self.heard.write().unwrap_or_else(PoisonError::into_inner);
+        match answered {
+            None => {
+                self.answered.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(before) if self.answered.load(Ordering::SeqCst) != before => return,
+            Some(_) => {}
+        }
+        *heard = (Utc::now().timestamp_millis(), Some(report));
+    }
+
+    async fn report(&self, request: RequestBuilder) -> Result<Value, ApiError> {
         let silent = |_| {
             let text = "The program that trades the wallet does not answer. It may have heard you, so look at its state";
             ApiError::Unavailable(text.into())
@@ -162,15 +201,26 @@ impl Trader {
         let answer = answer.error_for_status().map_err(silent)?;
         let report: Value = answer.json().await.map_err(silent)?;
         report.as_object().context("the trader sent no report")?;
-        let mut heard = self.heard.write().unwrap_or_else(PoisonError::into_inner);
-        *heard = (Utc::now().timestamp_millis(), Some(report));
-        Ok(())
+        Ok(report)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_news_do_not_replace_the_answer_to_a_wish() {
+        let trader = Trader::new("http://127.0.0.1:1".into(), "private".into()).unwrap();
+        let leverage = || trader.view().report.unwrap()["leverage"].clone();
+        trader.note(json!({ "leverage": 1 }), Some(0));
+        // It is asked for news, then told to borrow, and the news come last.
+        trader.note(json!({ "leverage": 25 }), None);
+        trader.note(json!({ "leverage": 1 }), Some(0));
+        assert_eq!(leverage(), 25);
+        trader.note(json!({ "leverage": 2 }), Some(1));
+        assert_eq!(leverage(), 2);
+    }
 
     #[test]
     fn keeps_the_trader_token_inside_the_cluster() {

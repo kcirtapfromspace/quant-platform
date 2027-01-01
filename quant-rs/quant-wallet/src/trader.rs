@@ -7,10 +7,11 @@
 //! the rule: see [`moments`].
 //!
 //! The owner also has positions on GMX. The program makes them smaller or safer when the owner says
-//! so: see [`positions`]. If the owner allows it, the rule bets on falling prices there with
-//! positions of its own: see [`bets`].
+//! so: see [`positions`]. If the owner allows it, the rule has positions of its own there, for
+//! falling prices and for more than the wallet has: see [`bets`] and [`leverage`].
 
 mod bets;
+pub mod leverage;
 pub mod moments;
 pub mod positions;
 
@@ -24,7 +25,7 @@ use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use k256::ecdsa::SigningKey;
 use quant_strategy::{
     coins::COINS,
-    hourly::{self, wallet_is_off, wallet_shares},
+    hourly::{self, wallet_shares},
 };
 use serde::Serialize;
 use tokio::{sync::Notify, time::timeout};
@@ -38,6 +39,7 @@ use crate::{
     uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, ROUTER, USDC, WBTC, WETH},
 };
 use bets::{Bets, Paid};
+use leverage::Wanted;
 use moments::{coin_of, MomentLimits, MomentView, Open};
 use positions::{ChangeView, Known, PositionView};
 
@@ -126,6 +128,8 @@ pub struct View {
     pub targets: Vec<Target>,
     /// Whether the owner lets the rule bet on falling prices.
     pub may_bet: bool,
+    /// How many times as large as the wallet the owner lets its positions be together.
+    pub leverage: f64,
     /// Shares of the wallet's value. Negative for a bet on a falling price.
     pub held: Vec<Target>,
     /// The newest first.
@@ -264,15 +268,15 @@ impl Seen {
         Self { prices, ..*self }.value()
     }
 
-    /// Units of a coin that the rule has too many of. `share` is what it wants of the wallet's value.
-    fn surplus(&self, coin: usize, share: f64) -> u128 {
-        let (share, value, price) = (share.max(0.0), self.value(), self.prices[coin]);
+    /// Units of a coin that the rule has too many of.
+    fn surplus(&self, coin: usize, wanted: Wanted) -> u128 {
+        let price = self.prices[coin];
         let (has, held) = (self.of_the_rule(coin), self.in_coin_by_the_rule(coin));
-        let off = held - share * value;
-        if off < SMALLEST || !wallet_is_off(share, held / value) {
+        let off = held - wanted.coin;
+        if off < SMALLEST || !wanted.coin_is_off {
             return 0;
         }
-        let units = if share == 0.0 {
+        let units = if wanted.coin == 0.0 {
             has
         } else {
             TOKENS[coin].units(off / price).min(has)
@@ -309,6 +313,12 @@ struct Doubt {
 }
 
 impl Doubt {
+    /// Whether the last look saw no loss that is too large. One that did can be wrong. But until others
+    /// say the same or not, nothing is opened or bought.
+    fn is_calm(&self) -> bool {
+        self.losses == 0
+    }
+
     /// Fails while it is worth asking again what the bets brought that are over. Until then the wallet
     /// buys nothing, and its loss is watched as if GMX could not be seen.
     fn about(&mut self, paid: &Result<Paid>) -> Result<()> {
@@ -491,7 +501,7 @@ impl Trader {
         let counted = self.count(&mut seen, &look, before, block, doubt).await?;
         self.set_apart(&mut seen)?;
         if self
-            .tend_positions(&mut seen, block, look, counted.is_ok())
+            .tend_positions(&mut seen, block, look, counted.is_ok() && doubt.is_calm())
             .await
         {
             return Ok(SOON);
@@ -529,6 +539,9 @@ impl Trader {
         }
         // Without them nobody knows what a share of the wallet is.
         counted?;
+        if !doubt.is_calm() {
+            return Ok(LOOK_AGAIN);
+        }
         match self.next(&seen).await? {
             Some(step) => self.act(step, &seen, false).await,
             None if seen.has.ether < LOW_ETHER => {
@@ -770,9 +783,9 @@ impl Trader {
         let (stopped, decided, targets) = (book.stopped()?, book.decided()?, book.targets()?);
         let (orders, fees) = (book.orders(SHOWN_ORDERS)?, book.fees()?);
         let (busy, started_at) = (book.waiting()?.is_some(), book.fact("started_at")?);
-        let may_bet = book.may_bet()?;
+        let (may_bet, leverage) = (book.may_bet()?, book.leverage()?.number());
         self.change_view(|view| {
-            view.may_bet = may_bet;
+            (view.may_bet, view.leverage) = (may_bet, leverage);
             (view.stopped, view.decided, view.targets) = (stopped, decided, targets);
             (view.orders, view.fees, view.busy) = (orders, fees, busy);
             view.started_at = started_at;
@@ -909,16 +922,22 @@ impl Trader {
     }
 
     async fn towards_targets(&self, seen: &Seen) -> Result<Option<Step>> {
-        let (value, room) = (seen.value(), self.room()?);
+        let room = self.room()?;
+        let (targets, wants) = {
+            let book = self.book();
+            (book.targets()?, seen.wants(&book)?)
+        };
         // Sales come first, because they pay for what is bought.
         let mut open = Vec::new();
-        for target in self.book().targets()? {
+        for target in targets {
             let coin = coin_of(&target.symbol)?;
             if !target.done {
-                // Coins cannot be fewer than none. The rest of a negative share is a bet.
-                let share = target.share.max(0.0);
-                let off = share * value - seen.in_coin_by_the_rule(coin);
-                open.push((off, coin, share));
+                let has = seen.in_coin_by_the_rule(coin);
+                let wanted = wants[coin].coin;
+                // Less than it has is sold, but more than all together may be is not bought.
+                let wanted = wanted.min(wants[coin].most_coins.max(has));
+                let off = wanted - has;
+                open.push((off, coin, wants[coin]));
             }
         }
         open.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -930,14 +949,14 @@ impl Trader {
         } else {
             USDC.units(bets::FREE)
         };
-        for (off, coin, share) in open {
+        for (off, coin, wanted) in open {
             if off > 0.0 && (trouble.is_some() || bets_first) {
                 break;
             }
-            let (price, held) = (seen.prices[coin], seen.in_coin_by_the_rule(coin));
-            let far = wallet_is_off(share, held / value) && off.abs() >= SMALLEST;
+            let price = seen.prices[coin];
+            let far = wanted.coin_is_off && off.abs() >= SMALLEST;
             let deal = if off < 0.0 {
-                let units = seen.surplus(coin, share);
+                let units = seen.surplus(coin, wanted);
                 (units > 0).then_some(Deal {
                     coin,
                     price,
@@ -1099,12 +1118,12 @@ impl Trader {
             "it was stopped in the meantime, so it does not {}",
             sent.why
         );
-        let opens = match sent.change {
-            Some(change) => book.opens(change)?,
-            None => false,
+        let is_allowed = match sent.change {
+            Some(change) => book.may_still(change)?,
+            None => true,
         };
         ensure!(
-            !opens || book.may_bet()?,
+            is_allowed,
             "it may not bet any more, so it does not {}",
             sent.why
         );

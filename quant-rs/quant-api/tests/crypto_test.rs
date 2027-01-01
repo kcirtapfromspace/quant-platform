@@ -1126,11 +1126,22 @@ async fn passes_its_wishes_on_to_the_trader_of_the_wallet_and_no_others() {
     for wrong in [json!({}), json!({ "allowed": true, "dollars": 9 })] {
         assert_eq!(bets(wrong).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let leverage = |body: Value| fixture.send("POST", "/wallet/leverage", body);
+    assert_eq!(leverage(json!({ "times": 1.5 })).await.0, StatusCode::OK);
+    for wrong in [
+        json!({}),
+        json!({ "times": "3" }),
+        json!({ "times": 3, "to": "0xabc" }),
+    ] {
+        let (status, _) = leverage(wrong).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
     let wishes = [
         "POST /cash",
         "POST /resume",
         "POST /resume",
         "POST /bets {\"allowed\":true}",
+        "POST /leverage {\"times\":1.5}",
     ];
     assert_eq!(*told.lock().unwrap(), wishes);
 }

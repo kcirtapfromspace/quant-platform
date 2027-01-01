@@ -332,8 +332,11 @@ function ClosePosition({ of: p, report, part = 1, label }: CloseProps) {
 const isOnItsWay = ({ state, change: kind, gone }: WalletChange) =>
   state === 'asked' || (state === 'placed' && !gone && kind !== 'stop' && kind !== 'take_profit');
 
-function describe({ change: kind, amount }: WalletChange) {
-  if (kind === 'open') return `Open for ${money(amount ?? 0)}`;
+function describe({ change: kind, amount, size }: WalletChange) {
+  if (kind === 'open') {
+    const behind = money(amount ?? 0);
+    return size && size > (amount ?? 0) ? `Open ${money(size)} with ${behind}` : `Open for ${behind}`;
+  }
   if (kind === 'close') return `Close ${amount === 1 ? 'all' : share(amount ?? 0)}`;
   if (kind === 'remove_stop') return 'Remove the stop';
   if (kind === 'remove_take_profit') return 'Remove the take-profit';

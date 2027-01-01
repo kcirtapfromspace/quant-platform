@@ -1313,7 +1313,8 @@ test.describe('crypto', () => {
       ...CRYPTO,
       trader: { silence: null, report: { ...WALLET_REPORT, ...more } },
     });
-    const short = { ...ON_GMX, long: false, by_rule: true, orders: [STOP] };
+    // As many dollars behind it as it is large.
+    const short = { ...ON_GMX, size: 10, long: false, by_rule: true, orders: [STOP] };
     const shorts = trader({
       may_bet: true,
       targets: [{ symbol: 'ETH', share: -0.31 }],
@@ -1364,6 +1365,80 @@ test.describe('crypto', () => {
     await dialog.getByRole('button', { name: 'No more shorts' }).click();
     await expect(dialog).toHaveCount(0);
     expect(sent).toEqual([{ allowed: true }, { allowed: false }]);
+  });
+
+  test('borrows only as much as its owner has chosen, and says what that did before', async ({
+    page,
+  }) => {
+    const trader = (more: Partial<WalletReport>): Crypto => ({
+      ...CRYPTO,
+      trader: { silence: null, report: { ...WALLET_REPORT, may_bet: false, ...more } },
+    });
+    const PATH = '/crypto/wallet/leverage';
+    const long = { ...ON_GMX, by_rule: true, orders: [STOP] };
+    const borrowed = trader({
+      leverage: 2,
+      targets: [{ symbol: 'ETH', share: 0.6 }],
+      positions: [long],
+      changes: [
+        { ...CHANGED, change: 'open', amount: 5.33, size: 43.33, by_rule: true, long: true },
+      ],
+    });
+    await open(page, '/crypto', { answers: { '/crypto': trader({ leverage: 1 }), [PATH]: borrowed } });
+    const sent: unknown[] = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith(PATH)) sent.push(request.postDataJSON());
+    });
+    const wallet = page.locator('.account');
+    const dialog = page.getByRole('dialog');
+    await expect(wallet).toContainText('only BTC and ETH, no loans.');
+    await wallet.getByRole('button', { name: 'Leverage: 1x' }).click();
+    await expect(dialog).toContainText('Nothing is borrowed then');
+    await expect(dialog.getByRole('button', { name: 'Keep 1x' })).toBeVisible();
+    await dialog.getByText('25x', { exact: true }).click();
+    await expect(dialog).toContainText('25x did not pass our test');
+    await expect(dialog).toContainText('a move of 1% against it is enough');
+    await expect(dialog).toContainText('100% of starts, after 6 days');
+    await expect(dialog).toContainText('The growth above is without that limit');
+    await dialog.getByRole('button', { name: 'Change nothing' }).click();
+    expect(sent).toEqual([]);
+    await wallet.getByRole('button', { name: 'Leverage: 1x' }).click();
+    await dialog.getByText('1.5x', { exact: true }).click();
+    await expect(dialog).toContainText('but for one thing: GMX closed a small position');
+    await dialog.getByText('2x', { exact: true }).click();
+    await expect(dialog).toContainText('It opens shorts only if you allow them too.');
+    await dialog.getByRole('button', { name: 'Set 2x' }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(sent).toEqual([{ times: 2 }]);
+    await expect(wallet.getByRole('button', { name: 'Leverage: 2x' })).toBeVisible();
+    await expect(wallet).toContainText('You let its positions be 2 times as large as the wallet.');
+    await expect(wallet).toContainText('ETH target120%');
+    await expect(page.getByRole('region', { name: 'Orders on GMX' })).toContainText(
+      'Open $43.33 with $5.33The rule',
+    );
+    await wallet.getByRole('button', { name: 'Wallet to cash' }).click();
+    await expect(dialog).toContainText('Positions that its rule has opened on GMX are closed too');
+  });
+
+  test('says that it still borrows until all of that is closed', async ({ page }) => {
+    const long = { ...ON_GMX, by_rule: true, size: 60, brings: 7, gain: 0, orders: [STOP] };
+    const trader = (more: Partial<WalletReport>): Crypto => ({
+      ...CRYPTO,
+      trader: { silence: null, report: { ...WALLET_REPORT, leverage: 1, ...more } },
+    });
+    const wallet = page.locator('.account');
+    await open(page, '/crypto', { answers: { '/crypto': trader({ positions: [long] }) } });
+    await expect(wallet).toContainText('it is closing what it still has borrowed on GMX');
+    await expect(wallet).not.toContainText('no loans');
+    // As much behind it as it is large is no loan.
+    const own = { ...long, size: 60, brings: 60 };
+    await open(page, '/crypto', { answers: { '/crypto': trader({ positions: [own] }) } });
+    await expect(wallet).toContainText('no loans');
+    // With leverage, the end of its shorts is not the end of its positions there.
+    const both = trader({ leverage: 2, may_bet: true });
+    await open(page, '/crypto', { answers: { '/crypto': both } });
+    await wallet.getByRole('button', { name: 'No more shorts' }).click();
+    await expect(page.getByRole('dialog')).toContainText('because of your leverage');
   });
 
   test.describe('a position that was opened by hand on GMX', () => {

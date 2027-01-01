@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::{
     chain::{from_hex, hex, Word},
     gmx::{self, Change},
+    trader::leverage::Leverage,
 };
 
 const TABLES: &str = "
@@ -52,7 +53,13 @@ CREATE TABLE IF NOT EXISTS bets (
 );";
 /// What a transaction is for, and who wanted a change. Files from before there were such things do
 /// not have these.
-const LATER_COLUMNS: [(&str, &str, &str); 4] = [
+const LATER_COLUMNS: [(&str, &str, &str); 5] = [
+    // Without it an opening is as large as the dollars behind it.
+    (
+        "changes",
+        "size",
+        "ALTER TABLE changes ADD COLUMN size REAL",
+    ),
     (
         "bets",
         "deposit",
@@ -280,6 +287,13 @@ impl Progress {
     }
 }
 
+fn read_wish(kind: &str, amount: Option<f64>, size: Option<f64>) -> Option<Change> {
+    match (Change::named(kind, amount)?, size) {
+        (Change::Open { dollars, .. }, Some(size)) => Some(Change::Open { dollars, size }),
+        (change, _) => Some(change),
+    }
+}
+
 fn read_change(row: &Row) -> rusqlite::Result<Asked> {
     let broken = || rusqlite::Error::InvalidQuery;
     let amount = row.get::<_, Option<f64>>("amount")?;
@@ -291,6 +305,7 @@ fn read_change(row: &Row) -> rusqlite::Result<Asked> {
         Progress::Done,
         Progress::Ended,
     ];
+    let change = read_wish(&kind, amount, row.get("size")?).ok_or_else(broken)?;
     let order: Option<String> = row.get("gmx_order")?;
     let order = order.map(|key| from_hex(&key).ok().and_then(|key| key.try_into().ok()));
     Ok(Asked {
@@ -298,7 +313,7 @@ fn read_change(row: &Row) -> rusqlite::Result<Asked> {
         position: row.get("position")?,
         symbol: row.get("symbol")?,
         long: row.get("long")?,
-        change: Change::named(&kind, amount).ok_or_else(broken)?,
+        change,
         by_rule: row.get("by_rule")?,
         at: row.get("asked_at")?,
         state: (all.into_iter().find(|known| known.name() == state)).unwrap_or(Progress::Failed),
@@ -486,6 +501,13 @@ impl Book {
             "INSERT OR REPLACE INTO facts VALUES ('decided', ?1)",
             [&hour],
         )?;
+        let first = "UPDATE facts SET value = ?1 WHERE name = 'adjusts' AND value = 'next'";
+        change.execute(first, [&hour])?;
+        change.execute(
+            "INSERT OR REPLACE INTO facts
+             SELECT 'asked_before', CAST(COALESCE(MAX(id), 0) AS TEXT) FROM changes",
+            [],
+        )?;
         Ok(change.commit()?)
     }
 
@@ -512,12 +534,15 @@ impl Book {
         Ok(())
     }
 
-    /// The rule bets no more on this coin before the next decision. What it wants of the coin
-    /// itself stays.
-    pub fn note_no_bet(&self, symbol: &str) -> Result<()> {
-        let change = "UPDATE targets SET done = 1 WHERE symbol = ?1 AND share < 0
-                          AND day = (SELECT value FROM facts WHERE name = 'decided')";
-        self.file.execute(change, [symbol])?;
+    /// GMX did not do this opening. The rule bets no more on this direction of the coin before the
+    /// next decision. If it has decided again since it asked for it, that one still counts.
+    pub fn note_no_bet(&self, asked: &Asked) -> Result<()> {
+        let change = "UPDATE targets SET done = 1
+                      WHERE symbol = ?1 AND iif(?2, share > 0, share < 0)
+                          AND day = (SELECT value FROM facts WHERE name = 'decided')
+                          AND ?3 > COALESCE((SELECT CAST(value AS INTEGER) FROM facts
+                                             WHERE name = 'asked_before'), 0)";
+        (self.file).execute(change, params![asked.symbol, asked.long, asked.id])?;
         Ok(())
     }
 
@@ -828,15 +853,55 @@ impl Book {
         Ok(self.fact("may_bet")?.unwrap_or(false))
     }
 
-    /// It decides anew then, also in the same hour.
+    /// Whether it lets the rule bet in this direction. On rising prices it does so only with more
+    /// than the wallet has.
+    pub fn may_bet_on(&self, long: bool) -> Result<bool> {
+        if long {
+            Ok(self.leverage()?.borrows())
+        } else {
+            self.may_bet()
+        }
+    }
+
     pub fn allow_bets(&mut self, yes: bool) -> Result<()> {
+        self.decide_anew_with(&[("may_bet", &yes.to_string())])
+    }
+
+    /// How many times as large as the wallet the positions of the rule may be together.
+    pub fn leverage(&self) -> Result<Leverage> {
+        Ok(Leverage::of(self.fact("leverage")?))
+    }
+
+    pub fn set_leverage(&mut self, times: f64) -> Result<()> {
+        self.decide_anew_with(&[("leverage", &times.to_string()), ("adjusts", "next")])
+    }
+
+    /// Whether the last decision is the first one with another leverage.
+    pub fn adjusts(&self) -> Result<bool> {
+        let hour: Option<String> = self.fact("decided")?;
+        Ok(hour.is_some() && hour == self.fact("adjusts")?)
+    }
+
+    /// The owner has changed what the rule may do. It follows also in the same hour.
+    fn decide_anew_with(&mut self, facts: &[(&str, &str)]) -> Result<()> {
         let change = self.file.transaction()?;
         change.execute("DELETE FROM facts WHERE name = 'decided'", [])?;
-        change.execute(
-            "INSERT OR REPLACE INTO facts VALUES ('may_bet', ?1)",
-            [yes.to_string()],
-        )?;
+        for (name, value) in facts {
+            change.execute(
+                "INSERT OR REPLACE INTO facts VALUES (?1, ?2)",
+                [name, value],
+            )?;
+        }
         Ok(change.commit()?)
+    }
+
+    /// Whether the last bet of the rule on this coin was on a rising price, and whether it was larger
+    /// than the dollars behind it, whatever the owner allows now. It has one at a time.
+    pub fn last_bet(&self, symbol: &str) -> Result<(bool, bool)> {
+        let last = "SELECT long, COALESCE(size > amount, 0) FROM changes
+                    WHERE symbol = ?1 AND kind = 'open' AND by_rule ORDER BY id DESC LIMIT 1";
+        let last = (self.file).query_row(last, [symbol], |row| Ok((row.get(0)?, row.get(1)?)));
+        Ok(last.optional()?.unwrap_or_default())
     }
 
     /// The positions on GMX that belong to the program.
@@ -905,13 +970,18 @@ impl Book {
         at: i64,
     ) -> Result<()> {
         let (kind, amount) = wish.name();
+        let size = match wish {
+            Change::Open { size, .. } => Some(size),
+            _ => None,
+        };
         let change = self.file.transaction()?;
         change.execute(
-            "INSERT INTO changes (position, symbol, long, kind, amount, asked_at, state, by_rule)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'asked', 1)",
-            params![position, symbol, long, kind, amount, at],
+            "INSERT INTO changes
+                 (position, symbol, long, kind, amount, asked_at, state, by_rule, size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'asked', 1, ?7)",
+            params![position, symbol, long, kind, amount, at, size],
         )?;
-        if let Change::Open(_) = wish {
+        if size.is_some() {
             change.execute(
                 "INSERT OR IGNORE INTO bets (position, symbol, sizes) VALUES (?1, ?2, '0')",
                 [position, symbol],
@@ -920,16 +990,35 @@ impl Book {
         Ok(change.commit()?)
     }
 
+    /// Whether it has made a bet on this coin smaller for the last decision already.
+    pub fn has_closed_a_part(&self, symbol: &str) -> Result<bool> {
+        let query = "SELECT EXISTS (SELECT 1 FROM changes
+                     WHERE by_rule AND symbol = ?1 AND kind = 'close' AND amount < 1
+                         AND state IN ('asked', 'placed', 'done')
+                         AND id > COALESCE((SELECT CAST(value AS INTEGER) FROM facts
+                                            WHERE name = 'asked_before'), 0))";
+        Ok(self.file.query_row(query, [symbol], |row| row.get(0))?)
+    }
+
     /// How many orders of the rule GMX ever had.
     pub fn orders_of_the_rule(&self) -> Result<usize> {
         let query = "SELECT count(*) FROM changes WHERE by_rule AND gmx_order IS NOT NULL";
         Ok(self.file.query_row(query, [], |row| row.get(0))?)
     }
 
-    /// Whether this change opens a position.
-    pub fn opens(&self, change: i64) -> Result<bool> {
-        let query = "SELECT kind = 'open' FROM changes WHERE id = ?1";
-        Ok(self.file.query_row(query, [change], |row| row.get(0))?)
+    /// Whether the owner still lets the rule do this change. What opens nothing it may always do.
+    pub fn may_still(&self, change: i64) -> Result<bool> {
+        let asked = self.some_changes(&format!("WHERE id = {change}"))?;
+        let asked = asked
+            .first()
+            .context("a change that was never written down")?;
+        let Change::Open { dollars, size } = asked.change else {
+            return Ok(true);
+        };
+        // The owner has changed what it may do, and it has not decided anew yet.
+        let is_old = self.decided()?.is_none();
+        let borrows_too_much = self.leverage()?.is_too_little(dollars, size);
+        Ok(self.may_bet_on(asked.long)? && !borrows_too_much && !is_old)
     }
 
     /// How many orders of the rule for the same as `wish` failed since then.
@@ -1058,9 +1147,13 @@ fn read_sizes(text: &str) -> Option<Vec<u128>> {
 
 fn forget_bet(change: &Transaction, position: &str) -> Result<()> {
     // Its stop was reached, or the owner closed it or took it over. The rule opens no other one
-    // before the next hour then.
+    // before the next hour then. Without borrowed money it opens no long at all. So the coin that it
+    // wants in place of one does not have to wait.
     change.execute(
-        "UPDATE targets SET done = 1 WHERE share < 0
+        "UPDATE targets SET done = 1
+         WHERE iif((SELECT long FROM changes WHERE position = ?1 ORDER BY id DESC LIMIT 1),
+                   share > 0, share < 0)
+             AND (share < 0 OR (SELECT CAST(value AS REAL) FROM facts WHERE name = 'leverage') > 1)
              AND day = (SELECT value FROM facts WHERE name = 'decided')
              AND symbol = (SELECT symbol FROM bets
                            WHERE position = ?1 AND (sizes != '0' OR entered_at IS NOT NULL))",
@@ -1073,20 +1166,23 @@ fn forget_bet(change: &Transaction, position: &str) -> Result<()> {
 /// GMX has done this order, or maybe if it is not sure. If it is one of the rule, the bet has another
 /// size now.
 fn resize_bet(file: &Connection, id: i64, sure: bool) -> Result<()> {
-    let query = "SELECT bets.position, kind, amount, sizes FROM changes JOIN bets USING (position)
+    let query = "SELECT bets.position, kind, amount, sizes, size
+                 FROM changes JOIN bets USING (position)
                  WHERE id = ?1 AND by_rule AND state IN ('asked', 'placed')";
     let found = file.query_row(query, [id], |row| {
         let (position, kind): (String, String) = (row.get(0)?, row.get(1)?);
-        Ok((position, kind, row.get(2)?, row.get::<_, String>(3)?))
+        let wish = read_wish(&kind, row.get(2)?, row.get(4)?);
+        Ok((position, wish, row.get::<_, String>(3)?))
     });
-    let Some((position, kind, amount, sizes)) = found.optional()? else {
+    let Some((position, wish, sizes)) = found.optional()? else {
         return Ok(());
     };
     let before = read_sizes(&sizes).context("a bet without a size")?;
     let mut sizes = if sure { Vec::new() } else { before.clone() };
-    match Change::named(&kind, amount) {
-        Some(Change::Open(dollars)) => {
-            let more = gmx::size(dollars);
+    let opens = matches!(wish, Some(Change::Open { .. }));
+    match wish {
+        Some(Change::Open { size, .. }) => {
+            let more = gmx::units_of_size(size);
             sizes.extend(before.iter().map(|units| units + more));
             // The stop of the old one can have come first. Then this is all.
             sizes.push(more);
@@ -1104,13 +1200,20 @@ fn resize_bet(file: &Connection, id: i64, sure: bool) -> Result<()> {
     let change =
         "UPDATE bets SET sizes = ?2, entered_at = iif(?3, NULL, entered_at), deposit = NULL
                   WHERE position = ?1";
-    file.execute(change, params![position, sizes.join(" "), kind == "open"])?;
+    file.execute(change, params![position, sizes.join(" "), opens])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Book {
+        /// Changes something behind the back of the program.
+        pub fn run(&self, change: &str, value: &str) {
+            self.file.execute(change, [value]).unwrap();
+        }
+    }
 
     fn book(folder: &tempfile::TempDir) -> Book {
         Book::open(&folder.path().join("wallet.db")).unwrap()
@@ -1455,7 +1558,7 @@ mod tests {
         let mut book = book(&folder);
         assert_eq!(book.last_sent().unwrap(), 0);
         let open = |book: &mut Book, nonce: u64, dollars: f64| {
-            let wish = Change::Open(dollars);
+            let wish = Change::open(dollars);
             book.ask_by_rule(("0xcc", "ETH", false), wish, 5).unwrap();
             let id = book.asked_changes().unwrap()[0].id;
             let mut sent = sent(buy());
@@ -1483,7 +1586,7 @@ mod tests {
         assert_eq!(book.went_in(counted, "ETH").unwrap(), Some(false));
         assert_eq!(book.went_in(counted, "BTC").unwrap(), None);
         // One that is given up can still get into the chain.
-        (book.ask_by_rule(("0xcc", "ETH", false), Change::Open(8.0), 8)).unwrap();
+        (book.ask_by_rule(("0xcc", "ETH", false), Change::open(8.0), 8)).unwrap();
         let mut last = sent(buy());
         let id = book.asked_changes().unwrap()[0].id;
         (last.nonce, last.trade, last.change) = (3, None, Some(id));
@@ -1516,7 +1619,7 @@ mod tests {
         let folder = tempfile::TempDir::new().unwrap();
         let mut book = book(&folder);
         let hour = "2027-01-01T06:00:00Z".parse().unwrap();
-        let (seven, five) = (gmx::size(7.0), gmx::size(5.0));
+        let (seven, five) = (gmx::units_of_size(7.0), gmx::units_of_size(5.0));
         // GMX has this order, and then nobody or everybody knows what it did.
         fn does(book: &mut Book, wish: Change, sure: bool) -> Vec<u128> {
             book.ask_by_rule(("0xcc", "ETH", false), wish, 5).unwrap();
@@ -1534,14 +1637,14 @@ mod tests {
             book.end_change(id, end, None, None, 6).unwrap();
             book.bets().unwrap()[0].sizes.clone()
         }
-        assert_eq!(does(&mut book, Change::Open(7.0), false), [0, seven]);
+        assert_eq!(does(&mut book, Change::open(7.0), false), [0, seven]);
         book.count_bet("0xcc", seven, 60, 7).unwrap();
         assert_eq!(does(&mut book, Change::Stop(9.0), true), [seven]);
         assert_eq!(book.bets().unwrap()[0].entered_at, Some(60));
         assert_eq!(book.bets().unwrap()[0].deposit, Some(7));
         // What was there can have ended at its stop just before.
         assert_eq!(
-            does(&mut book, Change::Open(5.0), true),
+            does(&mut book, Change::open(5.0), true),
             [five, seven + five]
         );
         assert_eq!(book.bets().unwrap()[0].entered_at, None);
@@ -1556,15 +1659,56 @@ mod tests {
         // When it is over, this hour opens no other one. What is wanted of the coin itself stays.
         book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
         book.forget_bet("0xcc").unwrap();
-        book.note_no_bet("BTC").unwrap();
+        let refused = |book: &mut Book, key: &str, symbol: &str, long: bool| {
+            (book.ask_by_rule((key, symbol, long), Change::open(7.0), 5)).unwrap();
+            book.changes(1).unwrap().remove(0)
+        };
+        let other_way = refused(&mut book, "0xaa", "BTC", false);
+        book.note_no_bet(&other_way).unwrap();
+        // One that it asked for before it decided again says nothing about that.
+        let old = refused(&mut book, "0xab", "BTC", true);
         let done = |book: &Book| {
             let targets = book.targets().unwrap().into_iter();
             targets.map(|target| target.done).collect::<Vec<_>>()
         };
         assert_eq!(done(&book), [false, true]);
+        book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
+        book.note_no_bet(&old).unwrap();
+        assert_eq!(done(&book), [false, false]);
+        let new = refused(&mut book, "0xac", "BTC", true);
+        book.note_no_bet(&new).unwrap();
+        assert_eq!(done(&book), [true, false]);
+        // A bet is made smaller once for a decision, and then again for the next one.
+        for (part, is_one) in [(1.0, false), (0.4, true)] {
+            book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
+            assert!(!book.has_closed_a_part("ETH").unwrap());
+            (book.ask_by_rule(("0xcc", "ETH", false), Change::Close(part), 5)).unwrap();
+            assert_eq!(book.has_closed_a_part("ETH").unwrap(), is_one);
+            assert!(!book.has_closed_a_part("BTC").unwrap());
+            let id = book.changes(1).unwrap()[0].id;
+            (book.end_change(id, Progress::Done, None, None, 6)).unwrap();
+            assert_eq!(book.has_closed_a_part("ETH").unwrap(), is_one);
+        }
+        // A long closes the hour too, but not when no other one can come.
+        for (key, times, closes) in [("0xdd", 2.0, true), ("0xee", 1.0, false)] {
+            book.set_leverage(times).unwrap();
+            book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
+            let opens = Change::Open {
+                dollars: 2.0,
+                size: 10.0,
+            };
+            (book.ask_by_rule((key, "BTC", true), opens, 5)).unwrap();
+            book.count_bet(key, gmx::units_of_size(10.0), 60, 2)
+                .unwrap();
+            book.forget_bet(key).unwrap();
+            assert_eq!(done(&book), [closes, false], "{times}");
+            // It borrowed, whatever the owner allows by now.
+            assert_eq!(book.last_bet("BTC").unwrap(), (true, true));
+        }
+        assert_eq!(book.last_bet("ETH").unwrap(), (false, false));
         // One that never came to be closes no hour.
         book.decide(hour, &[("BTC", 0.4), ("ETH", -0.5)]).unwrap();
-        (book.ask_by_rule(("0xcc", "ETH", false), Change::Open(7.0), 5)).unwrap();
+        (book.ask_by_rule(("0xcc", "ETH", false), Change::open(7.0), 5)).unwrap();
         book.forget_bet("0xcc").unwrap();
         assert_eq!(done(&book), [false, false]);
     }

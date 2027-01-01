@@ -155,6 +155,24 @@ pub async fn allow_wallet_bets(
     Ok(Json(desk.view()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Leverage {
+    times: f64,
+}
+
+/// How many times as large as the real wallet the positions of its rule may be together. The
+/// wallet's program knows the most that it takes.
+pub async fn set_wallet_leverage(
+    State(state): State<Arc<AppState>>,
+    Json(wish): Json<Leverage>,
+) -> ApiResult<Json<CryptoView>> {
+    let desk = state.crypto.desk()?;
+    desk.trader()?.set_leverage(wish.times).await?;
+    let _ = state.broadcast_tx.send(desk.event());
+    Ok(Json(desk.view()))
+}
+
 /// A change of a position that the owner has opened on GMX with the real wallet.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

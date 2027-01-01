@@ -153,6 +153,8 @@ pub struct ChangeView {
     pub by_rule: bool,
     /// The price in dollars, or the part to close, or the dollars to open it with.
     pub amount: Option<f64>,
+    /// Of what it opens, in dollars.
+    pub size: Option<f64>,
     pub at: i64,
     pub state: Progress,
     pub why: Option<String>,
@@ -188,7 +190,10 @@ enum Ether {
 
 fn describe(change: Change, symbol: &str) -> String {
     match change {
-        Change::Open(dollars) => format!("bet ${dollars:.2} on {symbol} on GMX"),
+        Change::Open { dollars, size } if size > dollars => {
+            format!("bet ${size:.2} on {symbol} on GMX with ${dollars:.2} behind it")
+        }
+        Change::Open { dollars, .. } => format!("bet ${dollars:.2} on {symbol} on GMX"),
         Change::Stop(price) => format!("set the stop of {symbol} on GMX to {price:.2}"),
         Change::TakeProfit(price) => {
             format!("set the take-profit of {symbol} on GMX to {price:.2}")
@@ -310,6 +315,10 @@ impl Trader {
                 change,
                 by_rule: asked.by_rule,
                 amount,
+                size: match asked.change {
+                    Change::Open { size, .. } => Some(size),
+                    _ => None,
+                },
                 waits: asked.change.waits(),
                 at: asked.at,
                 state: asked.state,
@@ -381,8 +390,9 @@ impl Trader {
 
     /// Why nothing may be sent any more for what the owner wanted. Missing if it may.
     fn is_over(&self, asked: &Asked) -> Option<String> {
-        let is_wanted =
-            || !matches!(asked.change, Change::Open(_)) || self.still_wants(asked).unwrap_or(false);
+        let is_wanted = || {
+            !matches!(asked.change, Change::Open { .. }) || self.still_wants(asked).unwrap_or(false)
+        };
         if !self.live {
             Some("The wallet's program only watches now".into())
         } else if !is_wanted() {
@@ -421,7 +431,9 @@ impl Trader {
     ) -> Result<bool> {
         let mut asked = self.book().asked_changes()?;
         // What the wallet has must be known before the rule bets more of it.
-        asked.retain(|asked| counted || !asked.by_rule || !matches!(asked.change, Change::Open(_)));
+        asked.retain(|asked| {
+            counted || !asked.by_rule || !matches!(asked.change, Change::Open { .. })
+        });
         let forgotten = self.forgotten_order(look)?;
         if look.positions.is_empty() && asked.is_empty() && forgotten.is_none() {
             return Ok(false);
@@ -485,13 +497,14 @@ impl Trader {
             }
         }
         let action = match (asked.change, position) {
-            (Change::Open(dollars), _) => {
-                let opening = self.opening(coin_of(&asked.symbol)?, asked.long, dollars, seen);
+            (Change::Open { dollars, size }, _) => {
+                let how = (dollars, size);
+                let opening = self.opening(coin_of(&asked.symbol)?, asked.long, how, seen);
                 ensure!(
                     hex(&opening.key()) == asked.position && look.trouble.is_none(),
                     "it cannot tell what it has on GMX, so it opens nothing"
                 );
-                if let Some(why) = self.is_no_longer_right(asked, dollars, position, seen)? {
+                if let Some(why) = self.is_no_longer_right(asked, how, position, seen)? {
                     self.fail(asked.id, why)?;
                     return Ok(false);
                 }
@@ -531,7 +544,9 @@ impl Trader {
                 opening.action(terms, base_fee)
             }
             (Change::Close(share), Some(bet)) if asked.by_rule => {
-                bet.close_with_its_dollars(share, terms, base_fee)
+                let leverage = self.book().leverage()?;
+                let stays = leverage.behind(bet.size * (1.0 - share));
+                bet.close_with_its_dollars(share, stays, terms, base_fee)
             }
             (change, Some(position)) => position.action(change, terms, base_fee),
             (_, None) => {
@@ -583,7 +598,7 @@ impl Trader {
             return Ok(false);
         }
         // A wallet that is stopped, or on its way out, still closes a position.
-        let leaving = !matches!(asked.change, Change::Open(_));
+        let leaving = !matches!(asked.change, Change::Open { .. });
         self.send(step, seen, leaving).await?;
         Ok(true)
     }
@@ -702,7 +717,7 @@ impl Trader {
                 (Progress::Failed, Some(why.into()), None)
             }
             // An opening pays nothing, so it is over also when the node has no receipt for it.
-            Some(Outcome::Executed(_)) if matches!(placed.change, Change::Open(_)) => {
+            Some(Outcome::Executed(_)) if matches!(placed.change, Change::Open { .. }) => {
                 (Progress::Done, None, None)
             }
             Some(Outcome::Executed(hash)) => {
@@ -719,7 +734,7 @@ impl Trader {
                 let paid = gmx::brought(&receipt, self.me, &seen.prices)?;
                 (Progress::Done, None, Some(paid))
             }
-            Some(Outcome::Withdrawn(_)) if matches!(placed.change, Change::Open(_)) => {
+            Some(Outcome::Withdrawn(_)) if matches!(placed.change, Change::Open { .. }) => {
                 let why = "GMX's keepers did not do it in time, so its dollars were taken back";
                 (Progress::Failed, Some(why.into()), None)
             }
@@ -745,8 +760,8 @@ impl Trader {
         paid: Option<f64>,
     ) -> Result<()> {
         // The rule does not try the same again and again. The next hour decides anew.
-        if state != Progress::Done && matches!(placed.change, Change::Open(_)) {
-            self.book().note_no_bet(&placed.symbol)?;
+        if state != Progress::Done && matches!(placed.change, Change::Open { .. }) {
+            self.book().note_no_bet(placed)?;
         }
         let what = describe(placed.change, &placed.symbol);
         info!(
@@ -854,6 +869,9 @@ pub(in crate::trader) mod tests {
         pub positions: u128,
         /// Dollars in a short position with as much behind it, and in an order that opens one.
         pub bet: Option<u128>,
+        /// Or it is a long one, with fewer dollars behind it, in the smallest unit.
+        pub long: bool,
+        pub behind: Option<u128>,
         pub opening: Option<u128>,
         /// What somebody took out of what is behind it, in the smallest unit.
         pub taken_out: u128,
@@ -903,6 +921,8 @@ pub(in crate::trader) mod tests {
             block: 9,
             positions: 1,
             bet: None,
+            long: false,
+            behind: None,
             opening: None,
             taken_out: 0,
             bet_at: 70,
@@ -1036,14 +1056,16 @@ pub(in crate::trader) mod tests {
             if let Some(size) = chain.bet {
                 let tokens = size * 10u128.pow(18) / chain.entry;
                 let twin = chain.twin.then_some((WETH.address, tokens));
+                let in_it = chain.behind.unwrap_or(size * 1_000_000);
                 for (behind, units) in twin
                     .into_iter()
-                    .chain([(USDC.address, size * 1_000_000 - chain.taken_out)])
+                    .chain([(USDC.address, in_it - chain.taken_out)])
                 {
                     list.extend([me.word(), MARKET.word(), behind.word()]);
                     list.extend([dollars(size), uint(tokens), uint(units)]);
                     list.extend([uint(0); 8]);
-                    list.extend([uint(chain.bet_at), uint(0), uint(0), uint(0), uint(0)]);
+                    list.extend([uint(chain.bet_at), uint(0), uint(0), uint(0)]);
+                    list.push(uint(chain.long.into()));
                 }
             }
             list
@@ -1067,7 +1089,8 @@ pub(in crate::trader) mod tests {
                 order[1] = if *readable { uint(6) } else { [0xff; 32] };
                 order[3] = [0xff; 32];
                 order[5] = uint(chain.stop * 10u128.pow(12));
-                (order[14], order[17]) = (uint(chain.bet.is_none().into()), uint(1));
+                let is_long = chain.long || chain.bet.is_none();
+                (order[14], order[17]) = (uint(is_long.into()), uint(1));
                 order[16] = uint(chain.frozen.into());
                 write(*key, order);
             }
@@ -1086,7 +1109,8 @@ pub(in crate::trader) mod tests {
         } else if data.len() > 400 {
             // What would be left of the collateral, and what has to be.
             let left = chain.bet.filter(|_| chain.positions == 0).unwrap_or(49);
-            vec![uint(0), uint(160), dollars(left), dollars(1), dollars(1)]
+            let left = (chain.behind).map_or(dollars(left), |units| uint(units * 10u128.pow(24)));
+            vec![uint(0), uint(160), left, dollars(1), dollars(1)]
         } else if to == USDC.address.to_string() {
             vec![uint(chain.cash)]
         } else if to == WETH.address.to_string() {
@@ -1141,6 +1165,7 @@ pub(in crate::trader) mod tests {
                 .await
                 .unwrap()
                 .is_ok();
+            let counted = counted && doubt.is_calm();
             *self.doubt.lock().unwrap() = doubt;
             let sent = self
                 .trader

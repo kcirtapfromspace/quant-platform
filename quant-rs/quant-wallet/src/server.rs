@@ -6,7 +6,8 @@
 //! take-profit, or the part to close. The trader checks all of them, and can only make a position
 //! smaller with them. Nothing that is sent here can name an address or an amount of money.
 //!
-//! And it can say whether the rule may bet on falling prices.
+//! And it can say whether the rule may bet on falling prices, and how many times as large as the
+//! wallet its positions may be together.
 
 use std::sync::Arc;
 
@@ -25,7 +26,11 @@ use crate::{
     book::{State as Is, StopReason},
     chain::keccak,
     gmx::{Change, Kind},
-    trader::{moments::No, Trader, View},
+    trader::{
+        leverage::{Leverage, MOST},
+        moments::No,
+        Trader, View,
+    },
 };
 
 const TOKEN: &str = "x-wallet-token";
@@ -49,6 +54,7 @@ pub fn app(trader: Arc<Trader>, token: &str) -> Router {
         .route("/moment", post(moment))
         .route("/position", post(position))
         .route("/bets", post(bets))
+        .route("/leverage", post(leverage))
         .layer(from_fn_with_state(app.clone(), known))
         .with_state(app)
 }
@@ -127,6 +133,23 @@ async fn bets(State(app): State<App>, Json(wish): Json<Bets>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfAll {
+    times: f64,
+}
+
+async fn leverage(State(app): State<App>, Json(wish): Json<OfAll>) -> Response {
+    if !Leverage::is_allowed(wish.times) {
+        let why = format!("The leverage is from 1 to {MOST}");
+        return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+    }
+    match app.trader.set_leverage(wish.times) {
+        Ok(()) => Json(app.trader.view()).into_response(),
+        Err(error) => broken(&error),
+    }
+}
+
 fn answer(app: &App, done: Result<(), No>) -> Response {
     match done {
         Ok(()) => Json(app.trader.view()).into_response(),
@@ -169,6 +192,7 @@ fn figures(view: &View) -> String {
         ),
         ("busy", f64::from(view.busy)),
         ("shorts_allowed", f64::from(view.may_bet)),
+        ("leverage", view.leverage),
         ("network_fees_dollars", view.fees),
         ("moments_open", open().count() as f64),
         ("moment_past_its_stop_seconds", late as f64 / 1000.0),

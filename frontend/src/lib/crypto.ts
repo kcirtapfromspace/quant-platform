@@ -169,9 +169,14 @@ export interface WalletReport {
    * Whether the rule may open shorts on GMX. Missing when the program is of a version that cannot.
    */
   may_bet?: boolean;
+  /**
+   * How many times as large as the wallet its positions may be together. Missing when the program is
+   * of a version that borrows nothing.
+   */
+  leverage?: number;
   /** The end of the last hour that it has decided with. */
   decided: string | null;
-  /** Negative for a short. */
+  /** Negative for a short. Without what is borrowed. */
   targets: { symbol: string; share: number }[];
   held: { symbol: string; share: number }[];
   /** Newest first. */
@@ -267,6 +272,8 @@ export interface WalletChange {
   by_rule?: boolean;
   /** The price, or the part to close, or the dollars to open it with. */
   amount: number | null;
+  /** In dollars, of what it opens. Missing when the program is of a version that borrows nothing. */
+  size?: number | null;
   at: number;
   state: 'asked' | 'placed' | 'done' | 'ended' | 'failed';
   why: string | null;
@@ -555,6 +562,9 @@ export const resumeWallet = () => apiPost<Crypto>('/crypto/wallet/resume', {});
 /** Lets the wallet's rule open shorts on GMX, or makes it close those that it has. */
 export const allowShorts = (allowed: boolean) =>
   apiPost<Crypto>('/crypto/wallet/bets', { allowed });
+/** From 1, with nothing borrowed, to 25. */
+export const setLeverage = (times: number) =>
+  apiPost<Crypto>('/crypto/wallet/leverage', { times });
 
 /** Changes once a day. The server works it out again when a day is over. */
 export const coinResultsQuery = queryOptions({

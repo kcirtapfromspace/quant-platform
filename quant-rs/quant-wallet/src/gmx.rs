@@ -120,9 +120,12 @@ pub enum Kind {
 /// What a person or the rule can want of a position. Prices are in dollars.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
-    /// Opens it with this many dollars, or adds them to it. Only for the rule, see
-    /// [`Change::is_for_people`].
-    Open(f64),
+    /// Opens it with these dollars behind it, or adds them to it, and makes it larger by this size.
+    /// Only for the rule, see [`Change::is_for_people`].
+    Open {
+        dollars: f64,
+        size: f64,
+    },
     /// Sets the stop, or moves the one that is there. Afterwards there is one, for all of it.
     Stop(f64),
     TakeProfit(f64),
@@ -136,7 +139,7 @@ impl Change {
     /// How it is written down and asked for: its name, and its price or its part.
     pub fn name(self) -> (&'static str, Option<f64>) {
         match self {
-            Self::Open(dollars) => ("open", Some(dollars)),
+            Self::Open { dollars, .. } => ("open", Some(dollars)),
             Self::Stop(price) => ("stop", Some(price)),
             Self::TakeProfit(price) => ("take_profit", Some(price)),
             Self::Close(share) => ("close", Some(share)),
@@ -147,7 +150,7 @@ impl Change {
 
     /// Whether somebody may ask for it from outside of this program.
     pub fn is_for_people(self) -> bool {
-        !matches!(self, Self::Open(_))
+        !matches!(self, Self::Open { .. })
     }
 
     /// Whether it makes an order that waits for a price. All others are over within a minute.
@@ -155,10 +158,18 @@ impl Change {
         matches!(self, Self::Stop(_) | Self::TakeProfit(_))
     }
 
+    /// With nothing borrowed.
+    pub fn open(dollars: f64) -> Self {
+        Self::Open {
+            dollars,
+            size: dollars,
+        }
+    }
+
     /// Missing for a name that is not known, and for one with an amount too many or too few.
     pub fn named(name: &str, amount: Option<f64>) -> Option<Self> {
         match (name, amount) {
-            ("open", Some(dollars)) => Some(Self::Open(dollars)),
+            ("open", Some(dollars)) => Some(Self::open(dollars)),
             ("stop", Some(price)) => Some(Self::Stop(price)),
             ("take_profit", Some(price)) => Some(Self::TakeProfit(price)),
             ("close", Some(share)) => Some(Self::Close(share)),
@@ -622,14 +633,17 @@ fn text(name: &str) -> Vec<u8> {
 
 /// A bet of the rule on a rising or a falling price, in the market of its coin that takes dollars.
 ///
-/// As many dollars are behind it as it is large. So it loses at most what its coins would, and GMX
-/// closes one on a falling price only when the price has nearly doubled.
+/// It loses at most the dollars behind it. If they are as many as it is large, GMX closes one on a
+/// falling price only when the price has nearly doubled.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Opening {
     pub owner: Address,
     pub coin: usize,
     pub long: bool,
+    /// Behind it.
     pub dollars: f64,
+    /// In dollars too.
+    pub size: f64,
     /// Of the coin, now.
     pub price: f64,
 }
@@ -668,7 +682,7 @@ impl Opening {
             collateral: &USDC,
             long: self.long,
             kind: OPENS,
-            size: uint(size(self.dollars)),
+            size: uint(units_of_size(self.size)),
             // GMX counts what it was sent.
             takes_out: 0,
             trigger: uint(0),
@@ -708,7 +722,8 @@ impl Position {
     }
 
     /// Whether the position loses when the price goes from here to there.
-    fn loses(&self, from: f64, to: f64) -> bool {
+    /// Whether it loses when the price goes from one to the other.
+    pub fn loses(&self, from: f64, to: f64) -> bool {
         if self.long {
             to < from
         } else {
@@ -725,7 +740,10 @@ impl Position {
     /// can say now. While one is being changed, nobody can.
     pub fn needs_a_stop(&self, limit: f64) -> bool {
         let mut stops = self.orders_of(Kind::Stop);
-        let is_near = |price: f64| !self.loses(limit, price) || (price / limit - 1.0).abs() < 0.01;
+        // A tenth of the way to a near one is as little as a hundredth of the price to a far one.
+        let little = ((limit / self.entry() - 1.0).abs() / 10.0).min(0.01);
+        let is_near =
+            |price: f64| !self.loses(limit, price) || (price / limit - 1.0).abs() < little;
         self.whole
             && !stops.any(|order| {
                 order.pending.is_some()
@@ -755,7 +773,7 @@ impl Position {
     /// Fails while one of its orders is not readable, because then nobody can say what is there
     /// already. Closing needs none of them.
     pub fn known_for(&self, change: Change) -> Result<(), String> {
-        if self.whole || matches!(change, Change::Close(_) | Change::Open(_)) {
+        if self.whole || matches!(change, Change::Close(_) | Change::Open { .. }) {
             return Ok(());
         }
         Err(
@@ -785,7 +803,7 @@ impl Position {
         match change {
             Change::Stop(price) => one(Kind::Stop, price),
             Change::TakeProfit(price) => one(Kind::TakeProfit, price),
-            Change::Open(_) | Change::Close(_) => false,
+            Change::Open { .. } | Change::Close(_) => false,
             Change::RemoveStop => stays(Kind::Stop).next().is_none(),
             Change::RemoveTakeProfit => stays(Kind::TakeProfit).next().is_none(),
         }
@@ -802,7 +820,7 @@ impl Position {
         let kind = match change {
             Change::Stop(_) | Change::RemoveStop => Some(Kind::Stop),
             Change::TakeProfit(_) | Change::RemoveTakeProfit => Some(Kind::TakeProfit),
-            Change::Close(_) | Change::Open(_) => None,
+            Change::Close(_) | Change::Open { .. } => None,
         };
         let mut orders = kind.into_iter().flat_map(|kind| self.orders_of(kind));
         if orders.any(|order| order.pending.is_some()) {
@@ -848,16 +866,16 @@ impl Position {
                     self.price
                 ))
             }
-            Change::Open(dollars) if !(dollars.is_finite() && dollars >= 1.0) => {
+            Change::Open { dollars, .. } if !(dollars.is_finite() && dollars >= 1.0) => {
                 Err("GMX takes no position of less than a dollar".into())
             }
-            Change::Open(_) if self.collateral != &USDC => {
+            Change::Open { .. } if self.collateral != &USDC => {
                 Err("This position has coins behind it, and only dollars can be added".into())
             }
             Change::Close(share) if !(share > 0.0 && share <= 1.0) => {
                 Err("A part of a position is more than nothing and at most all of it".into())
             }
-            Change::Close(_) | Change::Open(_) => {
+            Change::Close(_) | Change::Open { .. } => {
                 if self.orders_of(Kind::Close).any(|order| !order.expired) {
                     return Err(
                         "GMX is already closing a part of it. Wait until that is done".into(),
@@ -878,12 +896,13 @@ impl Position {
             router_call(terms.changer, 0, orders.collect())
         };
         match change {
-            Change::Open(dollars) => {
+            Change::Open { dollars, size } => {
                 let opening = Opening {
                     owner: self.owner,
                     coin: self.coin,
                     long: self.long,
                     dollars,
+                    size,
                     price: self.price,
                 };
                 opening.action(terms, base_fee)
@@ -896,9 +915,25 @@ impl Position {
         }
     }
 
-    /// Closes a part, and takes its dollars out. So a bet of the rule never becomes larger than the
-    /// dollars behind it. For a person the collateral stays in.
-    pub fn close_with_its_dollars(&self, share: f64, terms: Terms, base_fee: u128) -> Action {
+    /// The dollars behind it, without what it has gained or cost since.
+    pub fn behind(&self) -> f64 {
+        let price = if self.collateral == &USDC {
+            1.0
+        } else {
+            self.price
+        };
+        self.collateral.amount(self.deposit) * price
+    }
+
+    /// Closes a part, and takes its dollars out, so that `stays` of them are behind the rest. For a
+    /// person the collateral stays in.
+    pub fn close_with_its_dollars(
+        &self,
+        share: f64,
+        stays: f64,
+        terms: Terms,
+        base_fee: u128,
+    ) -> Action {
         let takes_out = if share < 1.0 {
             // GMX takes the loss of the part out of the collateral too, at the worst price that the
             // order allows, and all that the position has cost so far.
@@ -906,7 +941,7 @@ impl Position {
             let worst = self.price * (1.0 - up * WORST_PRICE);
             let loss = (up * (self.size - self.tokens * worst) * share).max(0.0);
             let deposit = self.collateral.amount(self.deposit);
-            let spare = deposit - loss - self.costs.max(0.0) - self.size * (1.0 - share);
+            let spare = deposit - loss - self.costs.max(0.0) - stays;
             self.collateral.units(spare.clamp(0.0, deposit * share))
         } else {
             // With all of it, GMX gives back everything anyway.
@@ -1077,8 +1112,8 @@ pub fn part(units: u128, share: f64) -> u128 {
     }
 }
 
-/// The size of a position that was opened with this many dollars, in GMX's units.
-pub fn size(dollars: f64) -> u128 {
+/// A size in dollars in GMX's units.
+pub fn units_of_size(dollars: f64) -> u128 {
     USDC.units(dollars) * 10u128.pow(24)
 }
 
@@ -1197,15 +1232,25 @@ fn number_in(data: &[u8], name: &str) -> Option<Word> {
     found[0].try_into().ok()
 }
 
-/// What GMX paid for a position between two blocks, and whether that was its end. Missing if it paid
-/// nothing. Whatever has the same name after its end is another one.
+/// What GMX paid for a position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Payout {
+    pub dollars: f64,
+    /// Whether that was its end.
+    pub is_over: bool,
+    /// Of the coin, when GMX did it. Missing if its note does not say so.
+    pub price: Option<f64>,
+}
+
+/// What GMX paid for a position between two blocks. Missing if it did nothing with it. Whatever has
+/// the same name after its end is another one.
 pub async fn paid(
     node: &Node,
     me: Address,
-    position: Word,
+    (coin, position): (usize, Word),
     prices: &AllPrices,
     blocks: (u64, u64),
-) -> Result<Option<(f64, bool)>> {
+) -> Result<Option<Payout>> {
     let topics = [None, Some(keccak(b"PositionDecrease")), Some(me.word())];
     let mut paid = None;
     for note in node.notes(EVENTS, &topics, blocks).await? {
@@ -1217,10 +1262,17 @@ pub async fn paid(
         let hash = note["transactionHash"].as_str();
         let hash = hash.context("the node sent a note without its transaction")?;
         let receipt = self::receipt(node, hash).await?;
-        let (dollars, is_over) = paid.get_or_insert((0.0, false));
-        *dollars += brought(&receipt, me, prices)?;
-        *is_over = left == uint(0);
-        if *is_over {
+        let payout = paid.get_or_insert(Payout {
+            dollars: 0.0,
+            is_over: false,
+            price: None,
+        });
+        payout.dollars += brought(&receipt, me, prices)?;
+        payout.is_over = left == uint(0);
+        let price = number_in(&data, "executionPrice").and_then(|price| number(&price).ok());
+        let decimals = [&WBTC, &WETH][coin].decimals;
+        payout.price = price.map(|price| price as f64 / 10f64.powi(30 - decimals));
+        if payout.is_over {
             break;
         }
     }
@@ -1478,6 +1530,7 @@ pub(crate) mod tests {
                 coin,
                 long,
                 dollars: 27.31,
+                size: 27.31,
                 price,
             };
             let action = opening.action(TERMS, BASE_FEE);
@@ -1535,14 +1588,21 @@ pub(crate) mod tests {
             words[3]
         };
         // $100 with $50 behind it has none to spare.
-        let bet = |share: f64| takes(position.close_with_its_dollars(share, TERMS, BASE_FEE));
+        let bet = |share: f64| {
+            takes(position.close_with_its_dollars(share, 100.0 * (1.0 - share), TERMS, BASE_FEE))
+        };
         assert_eq!((bet(0.4), bet(1.0)), (uint(0), uint(0)));
         // With $100 behind it, what is left never has less behind it than it is large.
         for gain in [20.0, 0.0, -10.0, -30.0] {
             let mut bet = position.clone();
             (bet.deposit, bet.tokens, bet.long) = (100_000_000, 0.05 * (1.0 - gain / 100.0), false);
             for share in [0.1, 0.5, 0.75, 0.9] {
-                let takes = number(&takes(bet.close_with_its_dollars(share, TERMS, BASE_FEE)));
+                let takes = number(&takes(bet.close_with_its_dollars(
+                    share,
+                    100.0 * (1.0 - share),
+                    TERMS,
+                    BASE_FEE,
+                )));
                 let takes = takes.unwrap() as f64 / 1e6;
                 let worst = 2_000.0 * (1.0 + WORST_PRICE);
                 let loss = (bet.tokens * worst - 100.0) * share;
@@ -1757,7 +1817,7 @@ pub(crate) mod tests {
             assert!(change.is_for_people());
         }
         let open = Change::named("open", Some(20.0)).unwrap();
-        assert_eq!(open, Change::Open(20.0));
+        assert_eq!(open, Change::open(20.0));
         assert!(!open.is_for_people());
         for (name, amount) in [
             ("stop", None),
