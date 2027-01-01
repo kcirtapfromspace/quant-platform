@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS bets (
     position TEXT PRIMARY KEY, symbol TEXT NOT NULL, sizes TEXT NOT NULL,
     entered_at INTEGER, deposit TEXT
 );";
+/// Why an order that no keeper tried is over.
+pub const NOT_IN_TIME: &str = "GMX's keepers did not do it within five minutes";
 /// What a transaction is for, and who wanted a change. Files from before there were such things do
 /// not have these.
 const LATER_COLUMNS: [(&str, &str, &str); 8] = [
@@ -763,13 +765,16 @@ impl Book {
                 close_moment(&change, id, fill.price, at)?;
             }
         }
-        let sells = sent.trade.as_ref().is_some_and(|trade| !trade.bought);
-        if let (End::Lost, Some(id), true) = (end, sent.moment, sells) {
-            // It is most likely sold. Otherwise its coins are the rule's now, and never sold twice.
+        if let (End::Lost, Some(id), Some(trade)) = (end, sent.moment, &sent.trade) {
+            // It is most likely done, and never done twice. What is there is the rule's now.
+            let why = if trade.bought {
+                "No node can say whether it was bought, so its coins belong to the rule"
+            } else {
+                "No node can say what its sale brought"
+            };
             change.execute(
-                "UPDATE moments SET state = 'closed', closed_at = ?2,
-                     why = 'No node can say what its sale brought' WHERE id = ?1",
-                params![id, at],
+                "UPDATE moments SET state = 'closed', closed_at = ?2, why = ?3 WHERE id = ?1",
+                params![id, at, why],
             )?;
         }
         if let End::Lost = end {
@@ -810,6 +815,12 @@ impl Book {
         Ok(self
             .file
             .query_row(query, params![at, token], |row| row.get(0))?)
+    }
+
+    /// When the last transaction was sent that says this of itself.
+    pub fn last_sent_for(&self, what: &str) -> Result<Option<i64>> {
+        let query = "SELECT MAX(at) FROM sent WHERE instr(why, ?1) > 0";
+        Ok(self.file.query_row(query, [what], |row| row.get(0))?)
     }
 
     /// Also those that did not arrive: taking one back costs a fee too. Without those for positions on
@@ -1100,9 +1111,15 @@ impl Book {
         Ok(change.commit()?)
     }
 
-    /// The orders of the rule for this position that GMX had.
+    /// The orders of the rule for this position that GMX had. Once everything is sold, also those of the
+    /// owner: what they leave is still to be closed.
     pub fn orders_for(&self, position: &str) -> Result<Vec<Word>> {
-        let asked = self.some_changes("WHERE by_rule AND gmx_order IS NOT NULL")?;
+        let is_stopped = self.stopped()?.is_some();
+        let asked = self.some_changes(if is_stopped {
+            "WHERE gmx_order IS NOT NULL"
+        } else {
+            "WHERE by_rule AND gmx_order IS NOT NULL"
+        })?;
         let of_it = asked.into_iter().filter(|asked| asked.position == position);
         Ok(of_it.filter_map(|asked| asked.order).collect())
     }
@@ -1123,14 +1140,29 @@ impl Book {
         Ok(self.file.query_row(query, [], |row| row.get(0))?)
     }
 
-    /// Whether the owner still lets the rule do this change. What opens nothing it may always do.
+    /// Whether nobody could say what became of a transaction that came after this one.
+    pub fn has_lost_since(&self, sent: i64) -> Result<bool> {
+        let query = "SELECT EXISTS (SELECT 1 FROM sent WHERE state = 'lost' AND id > ?1)";
+        Ok(self.file.query_row(query, [sent], |row| row.get(0))?)
+    }
+
+    /// Whether the owner still lets the rule do this change. What opens nothing it may always do, but a part
+    /// of its position is not enough any more when all of it may have to go.
     pub fn may_still(&self, change: i64) -> Result<bool> {
         let asked = self.some_changes(&format!("WHERE id = {change}"))?;
         let asked = asked
             .first()
             .context("a change that was never written down")?;
-        let Change::Open { dollars, size } = asked.change else {
-            return Ok(true);
+        let (dollars, size) = match asked.change {
+            Change::Open { dollars, size } => (dollars, size),
+            Change::Close(part) if part < 1.0 => {
+                let is_it = |bet: &OwnBet| bet.position == asked.position;
+                let all_of_it = self.stopped()?.is_some()
+                    || self.decided()?.is_none()
+                    || !self.may_bet_on(asked.long)?;
+                return Ok(!all_of_it || !self.bets()?.iter().any(is_it));
+            }
+            _ => return Ok(true),
         };
         // The owner has changed what it may do, and it has not decided anew yet.
         let is_old = self.decided()?.is_none();
@@ -1160,16 +1192,39 @@ impl Book {
         Ok(self.file.query_row(query, [change], |row| row.get(0))?)
     }
 
-    /// How many orders of the rule for the same as `wish` failed since then.
+    /// How many orders of the rule for the same as `wish` failed since then. To close a part is not the
+    /// same as to close all of it.
     pub fn failed_by_rule(&self, symbol: &str, wish: Change, at: i64) -> Result<u32> {
         let query = "SELECT count(*) FROM changes
                      WHERE by_rule AND state = 'failed' AND symbol = ?1 AND kind = ?2
-                         AND asked_at >= ?3";
-        let values = params![symbol, wish.name().0, at];
+                         AND asked_at >= ?3 AND (kind != 'close' OR (amount < 1) = ?4)";
+        let (kind, amount) = wish.name();
+        let is_part = amount.is_some_and(|amount| amount < 1.0);
+        let values = params![symbol, kind, at, is_part];
+        Ok(self.file.query_row(query, values, |row| row.get(0))?)
+    }
+
+    /// The same for those that GMX refused. Each of them cost a fee. One that no keeper tried did not. Here
+    /// too, those for a part hold up no close of all of it.
+    pub fn refused_by_gmx(&self, symbol: &str, wish: Change, at: i64) -> Result<u32> {
+        let query = "SELECT count(*) FROM changes
+                     WHERE by_rule AND state = 'failed' AND gmx_order IS NOT NULL AND symbol = ?1
+                         AND kind = ?2 AND asked_at >= ?3 AND instr(COALESCE(why, ''), ?4) = 0
+                         AND (kind != 'close' OR (amount < 1) = ?5)";
+        let (kind, amount) = wish.name();
+        let is_part = amount.is_some_and(|amount| amount < 1.0);
+        let values = params![symbol, kind, at, NOT_IN_TIME, is_part];
         Ok(self.file.query_row(query, values, |row| row.get(0))?)
     }
 
     // ── What becomes of changes ───────────────────────────────────────────────
+
+    /// Forgets a wish for which nothing was ever sent, so it counts as nothing. Says whether it was one.
+    pub fn drop_change(&self, id: i64) -> Result<bool> {
+        let query = "DELETE FROM changes WHERE id = ?1 AND state = 'asked'
+                         AND NOT EXISTS (SELECT 1 FROM sent WHERE change = ?1)";
+        Ok(self.file.execute(query, [id])? == 1)
+    }
 
     /// Its order was still there in this block, so what becomes of it is found in a later one.
     pub fn still_waits(&self, id: i64, block: u64) -> Result<()> {
@@ -1288,13 +1343,13 @@ impl Book {
         Ok(())
     }
 
-    /// There is nothing left to sell, and so there is no result.
     /// When the first stop was hit of those that are not sold yet.
     pub fn first_hit(&self) -> Result<Option<i64>> {
         let query = "SELECT MIN(hit_at) FROM moments WHERE state = 'open'";
         Ok(self.file.query_row(query, [], |row| row.get(0))?)
     }
 
+    /// There is nothing left to sell, and so there is no result.
     pub fn lose_moment(&self, id: i64, why: &str, at: i64) -> Result<()> {
         let change = "UPDATE moments SET state = 'closed', why = ?2, closed_at = ?3 WHERE id = ?1";
         self.file.execute(change, params![id, why, at])?;
@@ -1516,7 +1571,7 @@ mod tests {
         book.ask_moment(&wish("ETH", 7), 1_000).unwrap();
         let id = book.asked_moments().unwrap()[0].id;
         // What does not work changes nothing but the fees.
-        for end in [End::Failed, End::Lost] {
+        for end in [End::Failed, End::TakenBack] {
             trade(&mut book, id, true, end);
             assert_eq!(book.asked_moments().unwrap().len(), 1, "{end:?}");
         }
@@ -1872,9 +1927,6 @@ mod tests {
         let mut book = book(&folder);
         book.ask_moment(&wish("ETH", 7), 1_000).unwrap();
         let id = book.asked_moments().unwrap()[0].id;
-        // A purchase that nobody knows of can be tried again for as long as the wish is good.
-        trade(&mut book, id, true, End::Lost);
-        assert_eq!(book.asked_moments().unwrap().len(), 1);
         trade(&mut book, id, true, worked(2_000.0));
         assert_eq!(book.first_hit().unwrap(), None);
         book.note_hit(id, 77).unwrap();
@@ -1883,6 +1935,31 @@ mod tests {
         assert!(book.open_moments().unwrap().is_empty());
         assert_eq!(book.first_hit().unwrap(), None);
         assert_eq!(book.moments(1).unwrap()[0].state, State::Closed);
+
+        // A purchase that nobody knows of is most likely done, and the same is not bought again.
+        book.ask_moment(&wish("ETH", 8), 1_000).unwrap();
+        let id = book.asked_moments().unwrap()[0].id;
+        trade(&mut book, id, true, End::Lost);
+        assert!(book.asked_moments().unwrap().is_empty());
+        book.ask_moment(&wish("ETH", 8), 2_000).unwrap();
+        assert!(book.asked_moments().unwrap().is_empty());
+        let moment = book.moments(1).unwrap().remove(0);
+        assert!(moment.why.unwrap().contains("belong to the rule"));
+    }
+
+    #[test]
+    fn a_part_that_cannot_be_closed_holds_up_no_end() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let mut book = book(&folder);
+        for _ in 0..3 {
+            (book.ask_by_rule(("0x1", "ETH", false), Change::Close(0.4), 1_000)).unwrap();
+            let id = book.asked_changes().unwrap()[0].id;
+            (book.end_change(id, Progress::Failed, None, None, 1_000)).unwrap();
+        }
+        let failed = |wish| book.failed_by_rule("ETH", wish, 0).unwrap();
+        assert_eq!(failed(Change::Close(0.2)), 3);
+        assert_eq!(failed(Change::Close(1.0)), 0);
+        assert_eq!(failed(Change::Stop(2_000.0)), 0);
     }
 
     #[test]

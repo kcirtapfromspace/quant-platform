@@ -11,20 +11,21 @@ use std::collections::HashMap;
 
 use super::{leverage::still_borrows, moments::No, *};
 use crate::{
-    book::{Asked, OwnBet, Progress},
+    book::{Asked, OwnBet, Progress, NOT_IN_TIME},
     chain::hex,
-    gmx::{Change, Kind, Look, Outcome, Pending, Position, Terms},
+    gmx::{Change, Kind, Look, Outcome, Pending, Position, Terms, MOST_WORK},
     prices::HOUR,
 };
 
 /// In milliseconds. After this the prices are not those that the owner said yes to.
-const SENDS_WITHIN: i64 = 5 * 60_000;
+pub(super) const SENDS_WITHIN: i64 = 5 * 60_000;
 /// In milliseconds. The same part of a position closed twice within this time is a double click.
 const SAME_CLOSE: i64 = 60_000;
 /// GMX changes its fees and its contracts a few times in a year.
 const TERMS_LAST: Duration = Duration::from_secs(600);
-/// More work than any of the changes is for the network.
-const MOST_WORK: u128 = 3_500_000;
+/// Nothing else is done for so long while a position of the rule has no stop.
+const STOP_COMES_FIRST: Duration = Duration::from_secs(600);
+
 const SHOWN: usize = 30;
 /// Blocks that are searched at once, a little less than a day. The public node still allows three
 /// days, and refuses a week.
@@ -51,6 +52,8 @@ pub struct Known {
     pub(super) used: Option<(i64, i64)>,
     /// An opening of the rule was done since the last look.
     pub(super) has_opened: bool,
+    /// Since when one of the rule's positions has no stop at GMX.
+    pub(super) bare: Option<Instant>,
 }
 
 struct Gone {
@@ -143,6 +146,12 @@ impl PositionView {
         }
     }
 
+    /// It has no stop at GMX, or not for long.
+    pub fn is_bare(&self) -> bool {
+        let mut orders = self.orders.iter();
+        !orders.any(|order| order.kind == Kind::Stop && !order.leaves && !order.frozen)
+    }
+
     /// GMX does something to one of its orders within seconds.
     pub fn is_changing(&self) -> bool {
         let mut orders = self.orders.iter();
@@ -190,8 +199,8 @@ enum Ether {
     Enough,
     /// There will be, with some of the ether that the rule trades.
     FillUp,
-    /// With the reason for the person who asked, and what is needed.
-    Short(String, u128),
+    /// With the reason for the person who asked.
+    Short(String),
     /// More would not help: the network is too expensive now.
     Dear(String),
 }
@@ -257,7 +266,7 @@ impl Trader {
         self.tell_apart(&mut seen)?;
         let action = position.action(change, terms, base_fee);
         let ether = self.ether_for(&seen, action.value, base_fee);
-        if let Ether::Short(why, _) | Ether::Dear(why) = ether {
+        if let Ether::Short(why) | Ether::Dear(why) = ether {
             return Err(No::Refused(why));
         }
         {
@@ -359,17 +368,40 @@ impl Trader {
             Ok(mut look) => {
                 troubles.push(self.note_orders(&look, block).err());
                 troubles.push(self.show_positions(&look).err());
+                troubles.push(self.look_for_stops(&look).err());
+                let mut fetches = false;
                 if may_send {
-                    troubles.push(self.wish_for_bets(&look, seen, counted).err());
+                    match self.wish_for_bets(&look, seen, counted) {
+                        Ok(first) => fetches = first,
+                        Err(error) => troubles.push(Some(error)),
+                    }
+                }
+                // One that GMX has done needs its stop before anything is sent for another one.
+                let follows = self.has_an_opening_to_follow();
+                let followed = matches!(follows, Ok(true));
+                troubles.push(follows.err());
+                if followed {
+                    troubles.push(self.follow_orders(&look, seen).await.err());
+                }
+                let has_opened = self.known().has_opened;
+                if may_send && !has_opened {
                     match self.next_change(&look, seen, counted).await {
                         Ok(done) => sent = done,
                         Err(error) => troubles.push(Some(error)),
                     }
+                    if fetches && !sent {
+                        match self.fill_the_purse(seen).await {
+                            Ok(done) => sent = done,
+                            Err(error) => troubles.push(Some(error)),
+                        }
+                    }
                 }
                 troubles.push(look.trouble.take().map(anyhow::Error::msg));
                 // The rest can wait for the next look, which comes soon then.
-                if !sent {
-                    troubles.push(self.follow_orders(&look, seen).await.err());
+                if !sent && !has_opened {
+                    if !followed {
+                        troubles.push(self.follow_orders(&look, seen).await.err());
+                    }
                     let learns = self.learn_normal_days(&look.positions);
                     let is_urgent = self.known().has_opened;
                     if !is_urgent && timeout(SEARCHES_FOR, learns).await.is_err() {
@@ -389,6 +421,33 @@ impl Trader {
         }
         self.change_view(|view| view.positions_problem = problem);
         sent
+    }
+
+    /// Openings of the rule that GMX has, or had at the last look. They are done or taken back after some
+    /// minutes, and if one is not, it holds up nothing any more.
+    fn openings(&self) -> Result<Vec<i64>> {
+        let mut placed = self.book().placed_changes()?;
+        placed.retain(|placed| {
+            let opens = matches!(placed.change, Change::Open { .. });
+            placed.by_rule && opens && now() - placed.at < 2 * SENDS_WITHIN
+        });
+        Ok(placed.into_iter().map(|placed| placed.id).collect())
+    }
+
+    pub(super) fn waits_for_an_opening(&self) -> Result<bool> {
+        Ok(!self.openings()?.is_empty())
+    }
+
+    /// The same for a position without its stop: to send it can fail, and the next look tries again.
+    pub(super) fn waits_for_a_stop(&self) -> bool {
+        let bare = self.known().bare;
+        bare.is_some_and(|since| since.elapsed() < STOP_COMES_FIRST)
+    }
+
+    fn has_an_opening_to_follow(&self) -> Result<bool> {
+        let openings = self.openings()?;
+        let known = self.known();
+        Ok(openings.iter().any(|id| known.gone.contains_key(id)))
     }
 
     /// An old wish must not be done at a new price, also when GMX cannot be seen for long.
@@ -444,16 +503,23 @@ impl Trader {
         counted: bool,
     ) -> Result<bool> {
         let mut asked = self.book().asked_changes()?;
-        // What the wallet has must be known before the rule bets more of it.
-        asked.retain(|asked| {
-            counted || !asked.by_rule || !matches!(asked.change, Change::Open { .. })
-        });
+        // What the wallet has must be known before the rule bets more of it, and all that is there has its
+        // stop before that.
+        let may_open = counted && self.known().bare.is_none();
+        asked.retain(|asked| may_open || !matches!(asked.change, Change::Open { .. }));
         let forgotten = self.forgotten_orders(look)?;
         if look.positions.is_empty() && asked.is_empty() && forgotten.is_empty() {
             return Ok(false);
         }
         let (terms, base_fee) = tokio::try_join!(self.terms(), self.node.base_fee())?;
-        let fee = WETH.amount(terms.fee(base_fee)) * seen.prices[ETHER];
+        // The network can have got dearer since the look.
+        let orders = Some(terms.costs(base_fee));
+        let seen = &Seen {
+            base_fee,
+            orders,
+            ..*seen
+        };
+        let fee = seen.price_of(terms.fee(base_fee));
         self.change_view(|view| view.order_fee = Some(fee));
         let mut trouble = None;
         for asked in asked {
@@ -470,21 +536,63 @@ impl Trader {
             }
         }
         for (order, change) in forgotten {
-            // That takes GMX some seconds, or much longer if no keeper does it.
-            if change.waits() && gmx::is_changing(&self.node, order).await? {
-                continue;
+            // None of them holds up the others.
+            match self.take_back_an_order(order, change, terms, seen).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) => {
+                    trouble.get_or_insert(error);
+                }
             }
-            let step = Step {
-                why: "take back an order that GMX did not do".into(),
-                trade: None,
-                moment: None,
-                change: None,
-                action: gmx::take_back(order, change, terms),
-            };
-            self.send(step, seen, true).await?;
-            return Ok(true);
         }
         trouble.map_or(Ok(false), Err)
+    }
+
+    /// Says whether it sent something.
+    async fn take_back_an_order(
+        &self,
+        order: crate::chain::Word,
+        change: Change,
+        terms: Terms,
+        seen: &Seen,
+    ) -> Result<bool> {
+        // That takes GMX some seconds, or much longer if no keeper does it.
+        if change.waits() && gmx::is_changing(&self.node, order).await? {
+            return Ok(false);
+        }
+        let step = Step {
+            why: format!("take back order {} that GMX did not do", &hex(&order)[..10]),
+            trade: None,
+            moment: None,
+            change: None,
+            action: gmx::take_back(order, change, terms),
+        };
+        self.can_be_tried(&step.why, &step.why)?;
+        self.send(step, seen, true).await?;
+        Ok(true)
+    }
+
+    /// Fails if what says this of itself did not work some times in the last minutes. It comes before the
+    /// sales each time, and could hold them up for ever.
+    pub(super) fn can_be_tried(&self, why: &str, what: &str) -> Result<()> {
+        let within = FAILURES_WITHIN_OUT;
+        let failures = self.book().failed_with(what, now() - within)?;
+        ensure!(
+            failures < MOST_FAILURES,
+            "could not {why} {failures} times within {} minutes, so it waits",
+            within / 60_000
+        );
+        Ok(())
+    }
+
+    /// Fails for some hours after too many transactions did.
+    pub(super) fn may_open_after_failures(&self) -> Result<()> {
+        let failures = self.book().failed_since(now() - FAILURES_WITHIN, false)?;
+        ensure!(
+            failures < MOST_FAILURES,
+            "{failures} transactions failed, so it opens nothing for some hours"
+        );
+        Ok(())
     }
 
     /// Says whether it sent something. Without that, and without trouble, the change is over.
@@ -529,32 +637,22 @@ impl Trader {
                     hex(&opening.key()) == asked.position && look.trouble.is_none(),
                     "it cannot tell what it has on GMX, so it opens nothing"
                 );
+                // Enough for this order, and for those that end it, so nothing has to be fetched for what
+                // is there. Otherwise that is no failure: the next look asks for it anew.
+                let can_end = seen.for_an_opening();
+                if can_end.is_none_or(|orders| seen.has.ether < orders.purse) {
+                    let why = "The network has become dearer, so its stop has to be paid for first";
+                    info!("a change on GMX is not done yet: {why}");
+                    if !self.book().drop_change(asked.id)? {
+                        self.fail(asked.id, why)?;
+                    }
+                    return Ok(false);
+                }
                 if let Some(why) = self.is_no_longer_right(asked, how, position, seen)? {
                     self.fail(asked.id, why)?;
                     return Ok(false);
                 }
-                let failures = self.book().failed_since(now() - FAILURES_WITHIN, false)?;
-                ensure!(
-                    failures < MOST_FAILURES,
-                    "{failures} transactions failed, so it opens nothing for some hours"
-                );
-                // Its stop and its end cost more than this order, and the network can get dearer.
-                let fee = WETH.amount(terms.fee(base_fee)) * seen.prices[ETHER];
-                ensure!(
-                    fee < DEAREST_FEE_OUT * 0.75,
-                    "the network is busy, and a stop would cost ${fee:.2}, so it opens nothing now"
-                );
-                // Enough for this order, and for those that end it.
-                let filled = seen.has.ether >= KEEP_ETHER / 4 * 3;
-                let ready = if filled {
-                    None
-                } else {
-                    self.fetch_ether(seen, 0).await?
-                };
-                if let Some(step) = ready {
-                    self.send(step, seen, false).await?;
-                    return Ok(true);
-                }
+                self.may_open_after_failures()?;
                 if !opening.is_allowed(&self.node).await? {
                     let step = Step {
                         why: "let GMX take the dollars of the next bet".into(),
@@ -582,6 +680,7 @@ impl Trader {
                 return Ok(false);
             }
         };
+        let opens = matches!(asked.change, Change::Open { .. });
         let mut step = Step {
             why: describe(asked.change, &asked.symbol),
             trade: None,
@@ -589,32 +688,34 @@ impl Trader {
             change: Some(asked.id),
             action,
         };
-        match self.ether_for(seen, step.action.value, base_fee) {
-            Ether::Enough => {}
-            Ether::FillUp => {
-                step = Step {
-                    why: "get ether ready for a change on GMX".into(),
-                    trade: None,
-                    moment: None,
-                    change: None,
-                    action: unwrap(KEEP_ETHER),
-                }
+        if asked.by_rule {
+            // In a moment it can be less, so this is no failure, and the next look tries again.
+            let fee = seen.price_of(step.action.value);
+            ensure!(
+                fee <= DEAREST_FEE_OUT,
+                "GMX's keepers would cost up to ${fee:.2} now, so it waits to {}",
+                step.why
+            );
+            if !opens {
+                let ready = self.ether_for_an_end(&step.action, seen, base_fee).await?;
+                step = ready.unwrap_or(step);
             }
-            Ether::Short(why, needs) => {
-                let ready = if asked.by_rule {
-                    self.fetch_ether(seen, needs).await?
-                } else {
-                    None
-                };
-                let Some(ready) = ready else {
+        } else {
+            match self.ether_for(seen, step.action.value, base_fee) {
+                Ether::Enough => {}
+                Ether::FillUp => {
+                    step = Step {
+                        why: format!("get ether ready {FOR_GMX}"),
+                        trade: None,
+                        moment: None,
+                        change: None,
+                        action: unwrap(KEEP_ETHER),
+                    }
+                }
+                Ether::Short(why) | Ether::Dear(why) => {
                     self.fail(asked.id, &why)?;
                     return Ok(false);
-                };
-                step = ready;
-            }
-            Ether::Dear(why) => {
-                self.fail(asked.id, &why)?;
-                return Ok(false);
+                }
             }
         }
         // The last moment before something is signed for it, also for the ether that it needs.
@@ -623,19 +724,11 @@ impl Trader {
             return Ok(false);
         }
         // A wallet that is stopped, or on its way out, still closes a position.
-        let leaving = !matches!(asked.change, Change::Open { .. });
-        if leaving && step.change.is_none() {
-            // What only makes it ready goes first each time, and could hold up the sales for ever.
-            let within = FAILURES_WITHIN_OUT;
-            let failures = self.book().failed_with(&step.why, now() - within)?;
-            ensure!(
-                failures < MOST_FAILURES,
-                "could not {} {failures} times within {} minutes, so it waits",
-                step.why,
-                within / 60_000
-            );
+        if !opens && step.change.is_none() {
+            // Each time it can be for another amount.
+            self.can_be_tried(&step.why, FOR_GMX)?;
         }
-        self.send(step, seen, leaving).await?;
+        self.send(step, seen, !opens).await?;
         Ok(true)
     }
 
@@ -671,11 +764,10 @@ impl Trader {
                     && look.is_expired(&order)
                     && !is_taken_back
                 {
-                    let why = "GMX's keepers did not do it within five minutes. Closing again \
-                               takes the old order back";
+                    let why = format!("{NOT_IN_TIME}. Closing again takes the old order back");
                     // Until then a keeper can still do it.
                     self.book()
-                        .end_in_doubt(placed.id, Progress::Failed, why, now())?;
+                        .end_in_doubt(placed.id, Progress::Failed, &why, now())?;
                 }
             } else if block > placed.block {
                 let gone = || Gone {
@@ -847,7 +939,9 @@ impl Trader {
     /// What has to be there: GMX's fee, the most that the network can take, and enough to sell the
     /// wallet's own coins afterwards, if it has any.
     fn ether_for(&self, seen: &Seen, value: u128, base_fee: u128) -> Ether {
+        // Ether pays for its own sale.
         let sells = (0..COINS.len())
+            .filter(|coin| *coin != ETHER)
             .any(|coin| TOKENS[coin].amount(seen.has.coins[coin]) * seen.prices[coin] >= SMALLEST);
         let stays = if sells { LOW_ETHER } else { 0 };
         let needed = value + MOST_WORK * base_fee * 2 + stays;
@@ -869,7 +963,7 @@ impl Trader {
                 dollars(seen.has.ether),
                 dollars(needed)
             );
-            Ether::Short(why, needed)
+            Ether::Short(why)
         }
     }
 
@@ -877,7 +971,7 @@ impl Trader {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn terms(&self) -> Result<Terms> {
+    pub(super) async fn terms(&self) -> Result<Terms> {
         let known = self.known().terms;
         if let Some((_, terms)) = known.filter(|(at, _)| at.elapsed() < TERMS_LAST) {
             return Ok(terms);
@@ -960,7 +1054,7 @@ pub(in crate::trader) mod tests {
         searches: Vec<(u64, u64)>,
         pub is_busy: bool,
         /// So many transactions are refused before one is tried.
-        refuses: u32,
+        pub refuses: u32,
         /// Transactions get into the chain.
         pub mines: bool,
         /// They do not even get to it, and wait here.
@@ -984,6 +1078,8 @@ pub(in crate::trader) mod tests {
         pub cash: u128,
         pub coins: u128,
         pub base_fee: u128,
+        /// It does not say what the network takes.
+        pub hides_fee: bool,
         /// GMX's notes about the order.
         pub notes: Vec<Value>,
         /// What a transaction paid to the wallet, in dollars.
@@ -1015,6 +1111,7 @@ pub(in crate::trader) mod tests {
             closing: false,
             stop: 1_800,
             frozen: false,
+            hides_fee: false,
             orders: Vec::new(),
             searches: Vec::new(),
             is_busy: false,
@@ -1105,7 +1202,8 @@ pub(in crate::trader) mod tests {
             "eth_estimateGas" => json!("0x100000"),
             "eth_getBlockByNumber" => {
                 let (fee, time) = (chain.base_fee, chain.time);
-                json!({ "baseFeePerGas": format!("{fee:#x}"), "timestamp": format!("{time:#x}") })
+                let fee = (!chain.hides_fee).then(|| format!("{fee:#x}"));
+                json!({ "baseFeePerGas": fee, "timestamp": format!("{time:#x}") })
             }
             "eth_getLogs" => {
                 let of = |value: &Value| {
@@ -1322,6 +1420,8 @@ pub(in crate::trader) mod tests {
                 .trader
                 .tend_positions(&mut seen, block, look, counted)
                 .await;
+            // As in a step: the next look begins at once then.
+            self.trader.known().has_opened = false;
             self.trader.show_book().unwrap();
             sent
         }

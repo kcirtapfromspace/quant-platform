@@ -14,7 +14,10 @@ use quant_strategy::{
 };
 
 use super::{bets, Seen, Trader};
-use crate::{book::Book, gmx::Position};
+use crate::{
+    book::Book,
+    gmx::{Position, WORST_PRICE_TO_OPEN},
+};
 
 /// GMX itself would allow more.
 pub const MOST: f64 = 25.0;
@@ -33,8 +36,12 @@ const NOTHING_BORROWED: f64 = 1.05;
 /// What is opened stays this much below the largest that it may become, because prices move until
 /// GMX does it, and its keepers and the network want some ten cents for each order.
 const BELOW_THE_MOST: f64 = 0.98;
-/// GMX's fees to open and to close a position, of its size. The wallet's value loses both at once, and the
-/// more it may borrow, the more that makes of what is allowed.
+/// In dollars. What GMX's keepers and the network take at least for an opening and its stop. That makes
+/// the wallet smaller, and what it may have many times as much.
+const COSTS_OF_ORDERS: f64 = 0.30;
+/// GMX's fees to open and to close a position, of its size. The wallet's value loses both at once, and
+/// what an opening may pay more than the price too. The more it may borrow, the more that makes of what
+/// is allowed.
 const FEES: f64 = 0.001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,6 +194,9 @@ impl Seen {
         let held = |coin: usize| self.in_coin_by_the_rule(coin);
         let on_gmx = |coin: usize| self.bets.per_dollar(coin) * self.prices[coin];
         let has_bets = (0..COINS.len()).any(|coin| on_gmx(coin) != 0.0);
+        // A purse is for an end too, and offers twice what the network takes now.
+        let orders = (self.orders).map_or(0.0, |orders| self.price_of(orders.purse / 2));
+        let orders = orders.max(COSTS_OF_ORDERS) * leverage.0;
         // All positions, with the coins that it will still buy.
         let altogether: f64 = (0..COINS.len())
             .map(|coin| held(coin).max(split[coin].0) + on_gmx(coin).abs())
@@ -224,7 +234,6 @@ impl Seen {
                 };
             }
             let coin_is_off = wallet_is_off(coins / all, held / all);
-            // The ether for fees does not make it a coin on the other side.
             let turns = shares[coin] * has <= 0.0 && has.abs() >= bets::SMALLEST_BET;
             let is_off = follows || turns || wallet_is_far(shares[coin], has / all);
             let is_near =
@@ -232,11 +241,13 @@ impl Seen {
             Wanted {
                 coin: coins,
                 bet,
-                most: (all - altogether + on_gmx.abs()).max(0.0) / (1.0 + leverage.0 * FEES),
+                most: (all - altogether + on_gmx.abs() - orders).max(0.0)
+                    / (1.0 + leverage.0 * (FEES + WORST_PRICE_TO_OPEN)),
                 most_coins: (all - altogether + held.max(coins)).max(0.0),
                 coin_is_off: (is_off && (too_many || !is_near(coins, held))) || coin_is_off,
-                bet_is_off: (is_off && (too_much || !is_near(bet, on_gmx)))
-                    || wallet_is_far(bet / all, on_gmx / all),
+                bet_is_off: !is_small
+                    && ((is_off && (too_much || !is_near(bet, on_gmx)))
+                        || wallet_is_far(bet / all, on_gmx / all)),
             }
         }))
     }
@@ -445,6 +456,17 @@ mod tests {
     }
 
     #[test]
+    fn what_orders_cost_stays_free_below_the_limit() {
+        // The ether is 96% of what all may be together, and near enough to what it should be. Only
+        // $1.20 more are allowed, and the orders for a short would cost a part of that many times.
+        let has = ([0.0; 2], [0.0, 480.0], 26.0);
+        let wanted = wants(10.0, false, [-0.2, 0.8], has);
+        let left = wanted[0].may_become(-1.0);
+        let without_costs = wanted[0].most + COSTS_OF_ORDERS * 10.0 / (1.0 + 10.0 * FEES);
+        assert!(left < without_costs * BELOW_THE_MOST - 2.9, "{wanted:?}");
+    }
+
+    #[test]
     fn a_little_stays_free_below_the_limit() {
         let wanted = Wanted {
             bet: -90.0,
@@ -495,7 +517,8 @@ mod tests {
         // GMX's fees for it make the wallet smaller, and with it what is allowed.
         let (coins, most) = (wanted[1].coin, wanted[1].most);
         let all = 250.0 + coins + most;
-        let allowed = 5.0 * (100.0 - most * FEES);
+        // GMX may open it at a worse price, too.
+        let allowed = 5.0 * (100.0 - most * (FEES + WORST_PRICE_TO_OPEN) - COSTS_OF_ORDERS);
         assert!((all - allowed).abs() < 1e-6, "{all} {allowed}");
         assert_eq!(wanted[1].may_become(1.0), wanted[1].most * BELOW_THE_MOST);
         assert_eq!(wanted[1].may_become(-1.0), 0.0);

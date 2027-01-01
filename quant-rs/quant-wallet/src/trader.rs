@@ -34,7 +34,7 @@ use tracing::{info, warn};
 use crate::{
     book::{Book, End, Fill, Instead, Order, Sent, State, Stop, StopReason, Target, Trade},
     chain::{address_of, Action, Address, Node, Receipt, Transaction, ARBITRUM},
-    gmx,
+    gmx::{self, Costs},
     prices::Coinbase,
     uniswap::{unwrap, wrap, Swap, Token, OLD_USDC, ROUTER, USDC, WBTC, WETH},
 };
@@ -54,11 +54,19 @@ const SOON: Duration = Duration::from_secs(3);
 /// The candle of an hour needs a moment to be there.
 const AFTER_THE_HOUR: TimeDelta = TimeDelta::minutes(1);
 
+/// How the notes of swaps begin, and how those of transactions end that fetch ether for GMX.
+const SWAPS: &str = "change";
+const FOR_GMX: &str = "for an order on GMX";
+/// While there is something on GMX, ether that was fetched for it is not wrapped again so soon.
+const STAYS_FETCHED: i64 = 3_600_000;
+
 /// In dollars. Less than this is not worth a transaction.
 const SMALLEST: f64 = 1.0;
 /// Ether that stays ether, for network fees. Below the lower mark it is filled up.
 const KEEP_ETHER: u128 = 1_200_000_000_000_000;
 const LOW_ETHER: u128 = 400_000_000_000_000;
+/// Twice the network's work for two sales, each with leave for Uniswap to take the coin.
+const WORK_OF_SALES: u128 = 2 * 2 * 275_000;
 /// In dollars. More than this for one transaction means that something is wrong with the network.
 const DEAREST_FEE: f64 = 0.50;
 /// On the way out of everything. Networks are expensive when prices fall.
@@ -231,6 +239,14 @@ struct Seen {
     moments: [Option<Open>; COINS.len()],
     /// What belongs to the program on GMX.
     bets: Bets,
+    /// What the network takes now for a unit of work.
+    base_fee: u128,
+    /// What orders on GMX cost. Missing if the rule may have none, or if GMX does not say it.
+    orders: Option<Costs>,
+    /// Something is to be opened now.
+    opens: bool,
+    /// As much ether as was fetched for an order on GMX within the last hour, in both of its forms.
+    kept: u128,
 }
 
 impl Seen {
@@ -240,7 +256,67 @@ impl Seen {
             prices,
             moments: [None; COINS.len()],
             bets: Bets::default(),
+            base_fee: 0,
+            orders: None,
+            opens: false,
+            kept: 0,
         }
+    }
+
+    /// Below this there may not be enough ether for two sales. Networks can be many times as dear as on
+    /// other days.
+    fn low_ether(&self) -> u128 {
+        LOW_ETHER.max(WORK_OF_SALES * self.base_fee)
+    }
+
+    /// The ether that is not wrapped while nothing is on GMX.
+    fn keeps_ether(&self) -> u128 {
+        KEEP_ETHER.max(self.low_ether() / 2 * 3)
+    }
+
+    /// Dollars for this much ether.
+    fn price_of(&self, ether: u128) -> f64 {
+        WETH.amount(ether) * self.prices[ETHER]
+    }
+
+    /// What orders cost, if something may be opened at that. Missing if its stop would be too dear: it
+    /// costs more than the opening, and the network can get dearer still.
+    fn for_an_opening(&self) -> Option<Costs> {
+        let orders = self.orders?;
+        (self.price_of(orders.keepers) < DEAREST_FEE_OUT * 0.75).then_some(orders)
+    }
+
+    /// It offers twice what the network takes now. What sells or ends something offers what is left, if that
+    /// is enough now.
+    fn offers(&self, action: &Action, gas: u64, max_fee: u128) -> u128 {
+        let left = self.has.ether.saturating_sub(action.value) / u128::from(gas.max(1));
+        if left >= max_fee / 20 * 11 {
+            max_fee.min(left)
+        } else {
+            max_fee
+        }
+    }
+
+    /// What it costs to end what the program has on GMX. Nothing if that is too dear to be sent.
+    fn for_ends(&self) -> u128 {
+        let can_be_sent = |orders: &Costs| self.price_of(orders.keepers) <= DEAREST_FEE_OUT;
+        let orders = self.orders.filter(can_be_sent);
+        orders.map_or(0, |orders| self.bets.count() as u128 * orders.one)
+    }
+
+    /// Wrapped ether that orders on GMX may still need, so it is not sold before. On the way out of
+    /// everything that is only what it costs to end what is there.
+    fn for_gmx(&self, leaves: bool) -> u128 {
+        let needs = if leaves {
+            self.for_ends()
+        } else {
+            // What was fetched stays, whatever the fees are now, or it would be sold and bought again.
+            let orders = self.orders.filter(|_| self.opens);
+            let opening = orders.map_or(0, |orders| bets::with_some_more(orders.purse));
+            opening.max(self.kept).max(2 * self.for_ends())
+        };
+        let missing = needs.saturating_sub(self.has.ether);
+        missing.min(self.of_the_rule(ETHER))
     }
 
     /// Dollars in a coin. Ether counts in both of its forms.
@@ -285,8 +361,13 @@ impl Seen {
     /// Units of a coin that the rule has too many of.
     fn surplus(&self, coin: usize, wanted: Wanted) -> u128 {
         let price = self.prices[coin];
-        let (has, held) = (self.of_the_rule(coin), self.in_coin_by_the_rule(coin));
-        let off = held - wanted.coin;
+        let kept = if coin == ETHER {
+            self.for_gmx(false)
+        } else {
+            0
+        };
+        let has = self.of_the_rule(coin) - kept;
+        let off = self.in_coin_by_the_rule(coin) - wanted.coin;
         if off < SMALLEST || !wanted.coin_is_off {
             return 0;
         }
@@ -535,7 +616,7 @@ impl Trader {
             self.drop_asked()?;
             self.ways_out(&seen)?
         } else {
-            self.sales(&seen, hit, 0.0)?
+            self.ways_at_a_stop(&seen, hit)?
         };
         let no_bets = counted.is_ok() && seen.bets.is_empty();
         self.change_view(|view| view.in_cash = stopped && ways.is_empty() && no_bets);
@@ -546,6 +627,20 @@ impl Trader {
         } else {
             FAILURES_WITHIN
         };
+        // GMX needs seconds for an opening. What takes long now would hold up its stop.
+        if !leaving && self.waits_for_an_opening()? {
+            return Ok(SOON);
+        }
+        if !leaving && self.waits_for_a_stop() {
+            // Nothing else begins, but a sale that the rule wants anyway can pay for it.
+            let is_short = seen.has.ether < seen.for_ends();
+            let paid = if is_short && knows {
+                self.pays_for_a_stop(&seen, within).await
+            } else {
+                Ok(None)
+            };
+            return Ok(paid.ok().flatten().unwrap_or(SOON));
+        }
         // Its bets follow the decision of the hour, also while nothing else can be traded.
         if !leaving && !no_bets && self.decide().await? {
             return Ok(SOON);
@@ -557,27 +652,45 @@ impl Trader {
             None => 0,
         };
         let failures = (self.book()).failed_since((now() - within).max(since), leaving)?;
-        ensure!(
-            failures < MOST_FAILURES,
-            "{failures} transactions failed within {} minutes, so it waits",
-            within / 60_000
-        );
+        let tired = (failures >= MOST_FAILURES).then(|| {
+            anyhow::anyhow!(
+                "{failures} transactions failed within {} minutes, so it waits",
+                within / 60_000
+            )
+        });
         if leaving {
-            return self.sell_all(&seen, ways).await;
+            return match tired {
+                Some(tired) => Err(tired),
+                None => self.sell_all(&seen, ways).await,
+            };
         }
         // Without them nobody knows what a share of the wallet is.
         counted?;
         if !doubt.is_calm() {
             return Ok(LOOK_AGAIN);
         }
+        if let Some(tired) = tired {
+            // What did not fail itself can still be sold, if the rule of this hour wants that.
+            if self.decide().await? {
+                return Ok(SOON);
+            }
+            // The ether for the sales comes first. Sold instead, none would be left for the others.
+            if let Some(step) = self.ether_first(&seen) {
+                self.can_be_tried(&step.why, &step.why)?;
+                return self.act(step, &seen, false).await;
+            }
+            let sold = self.towards_targets(&seen, Some(now() - within)).await?;
+            return sold.ok_or(tired);
+        }
         match self.next(&seen).await? {
-            Some(step) => self.act(step, &seen, false).await,
-            None if seen.has.ether < LOW_ETHER => {
+            Some(pause) => Ok(pause),
+            None if seen.has.ether < seen.low_ether() => {
                 // Its bets need orders to end, and each of those needs ether.
                 let step = if seen.bets.is_empty() {
                     None
                 } else {
-                    self.fetch_ether(&seen, LOW_ETHER).await?
+                    let (needs, wants) = (seen.low_ether(), seen.keeps_ether());
+                    self.fetch_ether(&seen, needs, wants).await?
                 };
                 let step = step.context("the wallet has little ether left for network fees")?;
                 self.act(step, &seen, false).await
@@ -619,13 +732,28 @@ impl Trader {
 
     async fn look(&self, block: u64) -> Result<Seen> {
         let (node, me) = (&self.node, self.me);
-        let (ether, bitcoin, weth, cash, old_cash, prices) = tokio::try_join!(
+        let may_bet = {
+            let book = self.book();
+            book.may_bet_on(true)? || book.may_bet_on(false)? || !book.bets()?.is_empty()
+        };
+        let terms = async {
+            // Without them it opens nothing, and everything else goes on.
+            let terms = if may_bet {
+                self.terms().await.ok()
+            } else {
+                None
+            };
+            Ok(terms)
+        };
+        let (ether, bitcoin, weth, cash, old_cash, prices, base_fee, terms) = tokio::try_join!(
             node.ether(me, block),
             WBTC.balance(node, me, block),
             WETH.balance(node, me, block),
             USDC.balance(node, me, block),
             OLD_USDC.balance(node, me, block),
             self.coinbase.now(),
+            node.base_fee(),
+            terms,
         )?;
         let has = Balances {
             ether,
@@ -633,7 +761,12 @@ impl Trader {
             cash,
             old_cash,
         };
-        Ok(Seen::new(has, prices))
+        Ok(Seen {
+            base_fee,
+            orders: terms.map(|terms| terms.costs(base_fee)),
+            kept: self.kept()?,
+            ..Seen::new(has, prices)
+        })
     }
 
     /// Follows the value, and stops when too much is lost. `before` are the prices of the last look.
@@ -677,13 +810,29 @@ impl Trader {
             highest *= (1.0 - taken / whole).max(0.0);
         }
         // What a bet brought in the end is a gain or a loss. All else that came or went is not.
-        let costs = seen.bets.costs_since(&bets, &seen.prices);
-        let costs = costs.or(ended.map(|_| bets::COSTS));
-        let costs = at_risk.map(|lost| lost + bets::COSTS).or(costs);
+        let fees = seen.fees_of_an_order();
+        let costs = seen.bets.costs_since(&bets, &seen.prices, fees);
+        // An order that is only placed takes something, and brings back nothing.
+        let only_placed = costs.is_some() && ended.is_none() && seen.bets.only_placed(&bets);
+        let costs = costs.or(ended.map(|_| fees));
+        let costs = at_risk.map(|lost| lost + fees).or(costs);
+        // Nobody knows what such a transaction did, and prices have moved since. So what is missing counts
+        // as a loss, and not as money that the owner took.
+        let costs = match book.fact("counted_sent")? {
+            Some(counted) if book.has_lost_since(counted)? => Some(f64::INFINITY),
+            _ => costs,
+        };
         if let Some(has) = known.filter(|has| costs.is_some() || *has != seen.has) {
             let before = Seen { has, bets, ..*seen }.value() + ended.unwrap_or(0.0);
             // An order of the program turned dollars into a bet or back.
-            if costs.is_some_and(|costs| (value - before).abs() <= costs) {
+            let most = |costs: f64| {
+                if only_placed && value > before {
+                    costs.min(SMALLEST)
+                } else {
+                    costs
+                }
+            };
+            if costs.is_some_and(|costs| (value - before).abs() <= most(costs)) {
                 info!(
                     "an order of its bets changed the wallet by ${:.2}",
                     value - before
@@ -754,8 +903,9 @@ impl Trader {
         block: u64,
         doubt: &mut Doubt,
     ) -> Result<Result<()>> {
+        let stopped = self.book().stopped()?.map(|stop| stop.at);
         let smaller = self.who_made_smaller(look, block).await;
-        let counted = self.count_bets(seen, look, &smaller, block);
+        let counted = self.count_bets(seen, look, (&smaller, stopped), block);
         let paid = self.paid_for_ended(seen, counted.is_ok(), block).await;
         let counted = counted.and_then(|()| doubt.about(&paid));
         if counted.is_ok() {
@@ -829,13 +979,16 @@ impl Trader {
     /// Ether pays the fees in one form and is traded in the other. That of a moment is not used.
     fn prepare(&self, seen: &Seen) -> Option<Step> {
         let has = &seen.has;
-        if has.ether < LOW_ETHER && seen.of_the_rule(ETHER) >= KEEP_ETHER {
+        let missing = seen.keeps_ether().saturating_sub(has.ether);
+        let ready = seen.of_the_rule(ETHER).min(missing);
+        // Also a part of it can pay for a sale. Sold instead, it would be gone for that.
+        if has.ether < seen.low_ether() && ready >= LOW_ETHER / 4 {
             return Some(Step {
                 why: "fill up the ether for network fees".into(),
                 trade: None,
                 moment: None,
                 change: None,
-                action: unwrap(KEEP_ETHER - has.ether),
+                action: unwrap(ready),
             });
         }
         // An order on GMX may need more, and what was made ready for it is not taken away again. The
@@ -844,12 +997,21 @@ impl Trader {
         let has_any = (self.view().positions).is_some_and(|positions| !positions.is_empty());
         let needs_none =
             !has_any && seen.bets.is_empty() && changes.is_ok_and(|asked| asked.is_empty());
+        // On the way out of everything nothing is opened any more.
+        let stopped = self.book().stopped();
+        let leaves = !stopped.is_ok_and(|stopped| stopped.is_none());
         let keeps = if needs_none {
-            KEEP_ETHER
+            seen.keeps_ether()
+        } else if leaves {
+            (3 * KEEP_ETHER).max(bets::with_some_more(seen.for_ends()))
         } else {
-            3 * KEEP_ETHER
+            (3 * KEEP_ETHER).max(seen.orders.map_or(0, |orders| orders.purse / 2 * 3))
         };
         let spare = has.ether.saturating_sub(keeps);
+        // However dear an order is, what it needed is not wrapped again while it may be tried again.
+        if !leaves && (seen.opens || seen.kept > 0) {
+            return None;
+        }
         (WETH.amount(spare) * seen.prices[ETHER] >= SMALLEST).then(|| Step {
             why: "make its ether ready to trade".into(),
             trade: None,
@@ -857,6 +1019,36 @@ impl Trader {
             change: None,
             action: wrap(spare),
         })
+    }
+
+    /// The same if there is too little ether for the sales. Then it comes first, and alone: whatever else
+    /// is sent could leave too little to try it again. The wrapped ether itself is not sold before.
+    fn ether_first(&self, seen: &Seen) -> Option<Step> {
+        self.prepare(seen)
+            .filter(|_| seen.has.ether < seen.low_ether())
+    }
+
+    /// Sells what the rule wants to sell anyway, to have the ether for a stop.
+    async fn pays_for_a_stop(&self, seen: &Seen, within: i64) -> Result<Option<Duration>> {
+        if let Some(step) = self.ether_first(seen) {
+            self.can_be_tried(&step.why, &step.why)?;
+            return self.act(step, seen, false).await.map(Some);
+        }
+        // What failed is left out only after too many failures.
+        let since = now() - within;
+        let is_tired = self.book().failed_since(since, false)? >= MOST_FAILURES;
+        let since = if is_tired { since } else { now() };
+        self.towards_targets(seen, Some(since)).await
+    }
+
+    /// As much ether as was fetched for an order on GMX within the last hour. Zero if none was.
+    fn kept(&self) -> Result<u128> {
+        let book = self.book();
+        let fetched = book.last_sent_for(FOR_GMX)?;
+        if fetched.is_none_or(|at| at < now() - STAYS_FETCHED) {
+            return Ok(0);
+        }
+        Ok(book.fact("kept")?.unwrap_or(KEEP_ETHER))
     }
 
     /// The sales of this many units of each coin, in the order to try them. Each one also ends the
@@ -874,23 +1066,37 @@ impl Trader {
                     units,
                     moment: seen.moments[coin].map(|moment| moment.id),
                 };
-                sales.push((failed, -seen.in_coin(coin), deal));
+                sales.push(((failed, coin == ETHER), -seen.in_coin(coin), deal));
             }
         }
-        // The largest first, but what failed before goes last.
+        // The largest first, but ether after the others, because they need some of it. What failed before
+        // goes last.
         sales.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         let sales = sales.into_iter().map(|(_, _, deal)| WayOut::Sell(deal));
         Ok(sales.collect())
     }
 
+    /// The sales of what reached its stop.
+    fn ways_at_a_stop(&self, seen: &Seen, hit: [u128; COINS.len()]) -> Result<Vec<WayOut>> {
+        let sales = self.sales(seen, hit, 0.0)?;
+        Ok(match self.ether_first(seen) {
+            Some(step) if !sales.is_empty() => vec![WayOut::Prepare(step)],
+            _ => sales,
+        })
+    }
+
     /// Everything that is not in dollars yet, in the order to try it.
     fn ways_out(&self, seen: &Seen) -> Result<Vec<WayOut>> {
-        let mut ways = self.sales(seen, seen.has.coins, SMALLEST)?;
+        if let Some(step) = self.ether_first(seen) {
+            return Ok(vec![WayOut::Prepare(step)]);
+        }
+        let mut units = seen.has.coins;
+        units[ETHER] -= seen.for_gmx(true);
+        let mut ways = self.sales(seen, units, SMALLEST)?;
         if let Some(step) = self.prepare(seen) {
-            // What did not work before holds up no sale. But without ether for fees there is none.
-            let can_wait = seen.has.ether >= LOW_ETHER;
+            // What did not work before holds up no sale.
             let failed = self.book().failed_with(&step.why, now() - DAY)? > 0;
-            let at = if failed && can_wait { ways.len() } else { 0 };
+            let at = if failed { ways.len() } else { 0 };
             ways.insert(at, WayOut::Prepare(step));
         }
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
@@ -899,22 +1105,24 @@ impl Trader {
         Ok(ways)
     }
 
-    async fn next(&self, seen: &Seen) -> Result<Option<Step>> {
+    /// Does the next thing, and says how long to wait after it. Missing if there is none.
+    async fn next(&self, seen: &Seen) -> Result<Option<Duration>> {
         if let Some(step) = self.prepare(seen) {
-            return Ok(Some(step));
+            return self.act(step, seen, false).await.map(Some);
         }
         if let Some(step) = self.towards_moments(seen).await? {
-            return Ok(Some(step));
+            return self.act(step, seen, false).await.map(Some);
         }
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
-            return (self.exchange(seen.has.old_cash, WORST_PRICE).await).map(Some);
+            let step = self.exchange(seen.has.old_cash, WORST_PRICE).await?;
+            return self.act(step, seen, false).await.map(Some);
         }
         if self.decide().await? {
             // That took a while. The next look has the prices and balances of then.
             self.hurry.notify_one();
             return Ok(None);
         }
-        self.towards_targets(seen).await
+        self.towards_targets(seen, None).await
     }
 
     async fn exchange(&self, units: u128, worst: f64) -> Result<Step> {
@@ -963,7 +1171,9 @@ impl Trader {
         Ok(true)
     }
 
-    async fn towards_targets(&self, seen: &Seen) -> Result<Option<Step>> {
+    /// Makes the first trade that is possible. After too many failures it only sells, and nothing that
+    /// failed since `tired`.
+    async fn towards_targets(&self, seen: &Seen, tired: Option<i64>) -> Result<Option<Duration>> {
         let room = self.room()?;
         let (targets, wants) = {
             let book = self.book();
@@ -992,8 +1202,13 @@ impl Trader {
             USDC.units(bets::FREE)
         };
         for (off, coin, wanted) in open {
-            if off > 0.0 && (trouble.is_some() || bets_first) {
+            if off > 0.0 && (trouble.is_some() || bets_first || tired.is_some()) {
                 break;
+            }
+            if let Some(since) = tired {
+                if self.book().failed_with(TOKENS[coin].symbol, since)? > 0 {
+                    continue;
+                }
             }
             let price = seen.prices[coin];
             let far = wanted.coin_is_off && off.abs() >= SMALLEST;
@@ -1025,13 +1240,19 @@ impl Trader {
                 })
             };
             match deal {
-                Some(deal) => match deal.make(self, WORST_PRICE).await {
-                    Ok(step) => return Ok(Some(step)),
-                    // A coin that cannot be sold now holds up no other sale, but every purchase.
-                    Err(error) => trouble.get_or_insert(error),
-                },
+                Some(deal) => {
+                    let done = match deal.make(self, WORST_PRICE).await {
+                        Ok(step) => self.act(step, seen, false).await,
+                        Err(error) => Err(error),
+                    };
+                    match done {
+                        Ok(pause) => return Ok(Some(pause)),
+                        // A coin that cannot be sold now holds up no other sale, but every purchase.
+                        Err(error) => trouble.get_or_insert(error),
+                    }
+                }
                 None => {
-                    if !seen.bets.is_off[coin] {
+                    if !seen.bets.is_off[coin] && !seen.bets.put_off[coin] {
                         self.book().note_done(COINS[coin])?;
                     }
                     continue;
@@ -1051,7 +1272,7 @@ impl Trader {
     ) -> Result<Step> {
         let Swap { from, to, units } = swap;
         let what = format!(
-            "change {} {} to {}",
+            "{SWAPS} {} {} to {}",
             from.amount(units),
             from.symbol,
             to.symbol
@@ -1104,6 +1325,12 @@ impl Trader {
             nonce >= self.book().next_nonce()?,
             "this machine of the Arbitrum node is behind"
         );
+        let sells = leaving || trade.as_ref().is_some_and(|trade| !trade.bought);
+        let max_fee = if sells {
+            seen.offers(&action, gas, max_fee)
+        } else {
+            max_fee
+        };
         let most = u128::from(gas).saturating_mul(max_fee);
         let dollars = WETH.amount(most) * seen.prices[ETHER];
         let dearest = if leaving {
@@ -1276,6 +1503,16 @@ impl Trader {
         match &sent.trade {
             Some(trade) => self.fill_of(trade, receipt).is_ok(),
             None if sent.change.is_some() => gmx::order_in(receipt, self.me).is_some(),
+            // One of dollars, or for ether, changes the books too.
+            None if sent.why.starts_with(SWAPS) => {
+                let all = [&USDC, &OLD_USDC, &WETH, &WBTC];
+                let moves = |of: &dyn Fn(&Token) -> Result<u128>| {
+                    all.into_iter()
+                        .any(|token| of(token).is_ok_and(|units| units > 0))
+                };
+                moves(&|token| receipt.sent(token.address, self.me))
+                    && moves(&|token| receipt.received(token.address, self.me))
+            }
             None => !receipt.logs().is_empty(),
         }
     }
@@ -1666,9 +1903,20 @@ mod tests {
         ));
         // And one that is no trade has to be readable too.
         let mut allows = bought(1.0);
-        allows.trade = None;
+        (allows.trade, allows.why) = (None, "let Uniswap take it".into());
         assert!(trader.says_all(&allows, "", &receipt(vec![paid.clone()])));
-        assert!(!trader.says_all(&allows, "", &receipt(vec![paid, left.clone()])));
+        assert!(!trader.says_all(&allows, "", &receipt(vec![paid.clone(), left.clone()])));
+        // A swap for ether, or of old dollars, has two sides too.
+        let old = log(&OLD_USDC, me, pool, 1_000_000);
+        let new = log(&USDC, pool, me, 999_000);
+        allows.why = "change 1 USDC.e to USDC".into();
+        for (logs, is_all) in [
+            (vec![old.clone()], false),
+            (vec![new.clone()], false),
+            (vec![old, new], true),
+        ] {
+            assert_eq!(trader.says_all(&allows, "", &receipt(logs)), is_all);
+        }
     }
 
     #[test]
@@ -1712,7 +1960,8 @@ mod tests {
         let trader = trader(&folder);
         let mut seen = seen(1_600.0, 0);
         (seen.has.coins[0], seen.has.old_cash) = (100_000, 5_000_000);
-        let order = || {
+        let mut order = |ether: u128| {
+            seen.has.ether = ether;
             let ways = trader.ways_out(&seen).unwrap();
             let name = |way: WayOut| match way {
                 WayOut::Prepare(_) => "prepare",
@@ -1721,11 +1970,13 @@ mod tests {
             };
             ways.into_iter().map(name).collect::<Vec<_>>()
         };
-        assert_eq!(order(), ["prepare", "BTC", "ETH", "dollars"]);
+        // The ether is the last of the coins. What makes it ready for the sales comes first, and alone.
+        assert_eq!(order(0), ["prepare"]);
+        assert_eq!(order(LOW_ETHER), ["BTC", "ETH", "dollars"]);
         trader.book().note_sent(&bought(1.0)).unwrap();
         let sent = trader.book().waiting().unwrap().unwrap();
         (trader.book().settle(&sent, End::Failed, 0.0, 9, None)).unwrap();
-        assert_eq!(order(), ["prepare", "ETH", "BTC", "dollars"]);
+        assert_eq!(order(LOW_ETHER), ["ETH", "BTC", "dollars"]);
         assert_eq!(trader.book().next_nonce().unwrap(), 8);
     }
 
@@ -1738,7 +1989,7 @@ mod tests {
             seen.has.ether = ether;
             let is_ready_first = || {
                 let ways = trader.ways_out(&seen).unwrap();
-                assert_eq!(ways.len(), 2);
+                assert_eq!(ways.len(), if ether == 0 { 1 } else { 2 });
                 matches!(ways[0], WayOut::Prepare(_))
             };
             assert!(is_ready_first());
@@ -1748,7 +1999,7 @@ mod tests {
             trader.book().note_sent(&prepares).unwrap();
             let sent = trader.book().waiting().unwrap().unwrap();
             (trader.book().settle(&sent, End::TakenBack, 0.0, 9, None)).unwrap();
-            assert_eq!(is_ready_first(), is_first);
+            assert_eq!(is_ready_first(), is_first, "{nonce}");
         }
         // What GMX needs for an order is not taken away again.
         assert!(trader.prepare(&seen).is_some());
@@ -1756,6 +2007,52 @@ mod tests {
         assert!(trader.prepare(&seen).is_none());
         seen.has.ether = 4 * KEEP_ETHER;
         assert!(trader.prepare(&seen).is_some());
+        // However much that was. It can fail again and again.
+        let mut fetches = bought(1.0);
+        (fetches.trade, fetches.nonce, fetches.at) = (None, 10, now() - STAYS_FETCHED - 9_000);
+        fetches.why = format!("get ether ready {FOR_GMX}");
+        for (nonce, at, is_wrapped) in [(10, fetches.at, true), (11, now(), false)] {
+            (fetches.nonce, fetches.at) = (nonce, at);
+            trader.book().note_sent(&fetches).unwrap();
+            let sent = trader.book().waiting().unwrap().unwrap();
+            (trader.book().settle(&sent, End::Worked(None), 0.0, 9, None)).unwrap();
+            seen.kept = trader.kept().unwrap();
+            assert_eq!(trader.prepare(&seen).is_some(), is_wrapped);
+        }
+        // Also while the next one is not there yet. Once everything is sold, it is.
+        seen.bets = bets::Bets::default();
+        assert!(trader.prepare(&seen).is_none());
+        trader.to_cash().unwrap();
+        assert!(trader.prepare(&seen).is_some());
+    }
+
+    #[test]
+    fn what_is_missing_after_one_that_nobody_knows_of_is_a_loss() {
+        for (end, start) in [(End::Lost, 50.0), (End::TakenBack, 46.8)] {
+            let folder = tempfile::TempDir::new().unwrap();
+            let (trader, mut losses) = (trader(&folder), 0);
+            // $40 of ether and $10.
+            look(&trader, seen(1_600.0, 10_000_000), &mut losses);
+            let before = trader.view().start;
+            trader.book().note_sent(&bought(8.0)).unwrap();
+            let sent = trader.book().waiting().unwrap().unwrap();
+            (trader.book().settle(&sent, end, 0.0, 9, None)).unwrap();
+            // It did buy something, and that is worth less by now.
+            look(&trader, seen(1_600.0, 6_800_000), &mut losses);
+            let view = trader.view();
+            assert!(
+                (before - 50.0).abs() < 0.01 && (view.start - start).abs() < 0.01,
+                "{view:?}"
+            );
+            assert_eq!(view.drawdown > 0.06, start == 50.0, "{view:?}");
+            // Later ones are counted as before.
+            look(&trader, seen(1_600.0, 5_800_000), &mut losses);
+            assert!(
+                (trader.view().start - start + 1.0).abs() < 0.05,
+                "{:?}",
+                trader.view()
+            );
+        }
     }
 
     #[test]
@@ -1797,7 +2094,9 @@ mod tests {
         // Then a larger wish waits, without being done and without an error.
         let hour = "2026-12-27T05:00:00Z".parse().unwrap();
         trader.book().decide(hour, &[("ETH", 1.0)]).unwrap();
-        let next = trader.towards_targets(&seen(1_600.0, 900_000_000)).await;
+        let next = trader
+            .towards_targets(&seen(1_600.0, 900_000_000), None)
+            .await;
         assert!(next.unwrap().is_none());
         assert!(!trader.book().targets().unwrap()[0].done);
     }

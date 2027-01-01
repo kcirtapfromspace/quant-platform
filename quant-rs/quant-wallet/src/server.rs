@@ -25,7 +25,7 @@ use tracing::error;
 use crate::{
     book::{State as Is, StopReason},
     chain::keccak,
-    gmx::{Change, Kind},
+    gmx::Change,
     trader::{
         leverage::{Leverage, MOST},
         moments::No,
@@ -199,10 +199,7 @@ fn figures(view: &View) -> String {
     ];
     // Before the first look there would be a false zero, and an alert would end too early.
     if let Some(positions) = &view.positions {
-        let bare = (positions.iter()).filter(|position| {
-            let mut orders = position.orders.iter();
-            !orders.any(|order| order.kind == Kind::Stop && !order.leaves)
-        });
+        let bare = (positions.iter()).filter(|position| position.is_bare());
         figures.push(("positions_open", positions.len() as f64));
         let bets = positions.iter().filter(|position| position.by_rule).count();
         figures.push(("shorts_open", bets as f64));

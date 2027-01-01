@@ -52,13 +52,15 @@ const ALL: Word = [0xff; 32];
 /// How much worse than expected a close or a take-profit may be. GMX's own page allows as much.
 const WORST_PRICE: f64 = 0.01;
 /// The same for an opening. That can wait for an hour with a calmer price.
-const WORST_PRICE_TO_OPEN: f64 = 0.005;
+pub const WORST_PRICE_TO_OPEN: f64 = 0.005;
 /// GMX's number for an order that opens a position, or adds to one, at the price of now.
 const OPENS: u128 = 2;
 /// A keeper's fee is this many times what it costs now. GMX gives back what is left of it. An order
 /// can wait for weeks, and networks are expensive when prices fall. Without enough, GMX may leave
 /// the order alone.
 const SPARE_FEE: u128 = 3;
+/// More work than any of the changes is for the network.
+pub const MOST_WORK: u128 = 3_500_000;
 /// In seconds. After five minutes GMX lets the owner cancel a close. A little more, because a keeper
 /// may be at it.
 const CLOSE_EXPIRES: u128 = 330;
@@ -292,6 +294,18 @@ pub struct Terms {
     changer: Address,
 }
 
+/// What orders cost now, in the smallest unit of ether.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Costs {
+    /// For an order that opens a position, for its stop and for its end, with what the network takes
+    /// for all three.
+    pub purse: u128,
+    /// For its stop or its end, with the network's part.
+    pub one: u128,
+    /// The keepers' part of that.
+    pub keepers: u128,
+}
+
 impl Terms {
     /// Fails when GMX has replaced the router. The orders that are there are still executed then.
     pub async fn read(node: &Node) -> Result<Self> {
@@ -345,6 +359,16 @@ impl Terms {
     /// The fee for an order that makes a position smaller, in the smallest unit of ether.
     pub fn fee(self, base_fee: u128) -> u128 {
         self.work * base_fee * SPARE_FEE
+    }
+
+    pub fn costs(self, base_fee: u128) -> Costs {
+        let (keepers, network) = (self.fee(base_fee), MOST_WORK * base_fee * 2);
+        let one = keepers + network;
+        Costs {
+            purse: self.fee_to_open(base_fee) + network + 2 * one,
+            one,
+            keepers,
+        }
     }
 
     fn fee_to_open(self, base_fee: u128) -> u128 {
@@ -746,15 +770,33 @@ impl Position {
     /// can say now. While one is being changed, nobody can.
     pub fn needs_a_stop(&self, limit: f64) -> bool {
         let mut stops = self.orders_of(Kind::Stop);
-        // A tenth of the way to a near one is as little as a hundredth of the price to a far one.
-        let little = ((limit / self.entry() - 1.0).abs() / 10.0).min(0.01);
-        let is_near =
-            |price: f64| !self.loses(limit, price) || (price / limit - 1.0).abs() < little;
         self.whole
             && !stops.any(|order| {
-                order.pending.is_some()
-                    || (order.share == 1.0 && !order.frozen && is_near(order.price))
+                let is_near = self.is_near_enough(limit, order.price);
+                order.pending.is_some() || (order.share == 1.0 && !order.frozen && is_near)
             })
+    }
+
+    /// Whether nothing that is at GMX now closes all of it at this price or earlier. A stop that is taken
+    /// back does not count, nor one that GMX has frozen.
+    pub fn is_bare(&self, limit: f64) -> bool {
+        let is_near = |price: f64| self.is_near_enough(limit, price);
+        let holds = |order: &Order| {
+            let is_right = match order.pending {
+                None => is_near(order.price),
+                Some(Pending::Move(to)) => is_near(order.price) || is_near(to),
+                Some(Pending::Remove | Pending::Other) => false,
+            };
+            is_right && order.share == 1.0 && !order.frozen
+        };
+        self.whole && !self.orders_of(Kind::Stop).any(holds)
+    }
+
+    /// Whether a stop at this price comes before the limit, or as good as there.
+    fn is_near_enough(&self, limit: f64, price: f64) -> bool {
+        // A tenth of the way to a near one is as little as a hundredth of the price to a far one.
+        let little = ((limit / self.entry() - 1.0).abs() / 10.0).min(0.01);
+        !self.loses(limit, price) || (price / limit - 1.0).abs() < little
     }
 
     /// A stop that is a normal day away from the entry, or from the price if that is already past
@@ -1693,6 +1735,49 @@ pub(crate) mod tests {
             assert_eq!(words[5], worst);
             assert_eq!(words[6], uint(FEE));
             assert_eq!(words[14], uint(1), "it ends with the position");
+        }
+    }
+
+    #[test]
+    fn a_position_is_bare_without_a_stop_that_works() {
+        let mut position = position(true, &USDC);
+        assert!(position.is_bare(1_600.0) && position.needs_a_stop(1_600.0));
+        let stop = order(Kind::Stop, 1_600.0);
+        let with = |change: fn(&mut Order)| {
+            let mut stop = order(Kind::Stop, 1_600.0);
+            change(&mut stop);
+            stop
+        };
+        for (stop, is_bare, needs_one) in [
+            (stop, false, false),
+            (with(|stop| stop.price = 1_500.0), true, true),
+            (with(|stop| stop.frozen = true), true, true),
+            (with(|stop| stop.share = 0.9), true, true),
+            // While GMX changes it, no other one is sent. But it protects only as long as it stays.
+            (
+                with(|stop| stop.pending = Some(Pending::Remove)),
+                true,
+                false,
+            ),
+            (
+                with(|stop| stop.pending = Some(Pending::Other)),
+                true,
+                false,
+            ),
+            (
+                with(|stop| stop.pending = Some(Pending::Move(1_200.0))),
+                false,
+                false,
+            ),
+            (
+                with(|stop| (stop.price, stop.pending) = (1_500.0, Some(Pending::Move(1_600.0)))),
+                false,
+                false,
+            ),
+        ] {
+            position.orders = vec![stop];
+            assert_eq!(position.is_bare(1_600.0), is_bare, "{:?}", position.orders);
+            assert_eq!(position.needs_a_stop(1_600.0), needs_one);
         }
     }
 

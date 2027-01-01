@@ -436,7 +436,7 @@ impl Node {
         };
         // Only a real one says that another one has the number.
         let hash = found["hash"].as_str().unwrap_or_default();
-        let is_real = from_hex(hash).is_ok_and(|hash| hash.len() == 32);
+        let is_real = hash.starts_with("0x") && from_hex(hash).is_ok_and(|hash| hash.len() == 32);
         ensure!(is_real, "the node sent a transaction without its name");
         Ok(Some((hash.to_owned(), after)))
     }

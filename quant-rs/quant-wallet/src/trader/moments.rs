@@ -447,6 +447,9 @@ mod tests {
         let units = match asked["method"].as_str().unwrap() {
             "eth_blockNumber" => return Json(json!({ "result": "0x9" })),
             "eth_getBalance" => return Json(json!({ "result": format!("{LOW_ETHER:#x}") })),
+            "eth_getBlockByNumber" => {
+                return Json(json!({ "result": { "baseFeePerGas": "0x1312d00" } }))
+            }
             _ if contract == WETH.address.to_string() => RULE,
             _ if contract == USDC.address.to_string() => CASH,
             _ => 0,
@@ -721,8 +724,9 @@ mod tests {
             trader.set_apart(&mut seen).unwrap();
             trader.prepare(&seen).map(|step| step.why)
         };
-        assert!(step(UNITS + KEEP_ETHER).unwrap().contains("fill up"));
-        assert_eq!(step(UNITS + KEEP_ETHER - 1), None);
+        // A part of what is missing is better than nothing.
+        assert!(step(UNITS + LOW_ETHER / 4).unwrap().contains("fill up"));
+        assert_eq!(step(UNITS + LOW_ETHER / 4 - 1), None);
     }
 
     #[tokio::test]
@@ -735,9 +739,9 @@ mod tests {
             trader.book().decide(hour, &[("ETH", share)]).unwrap();
             let mut seen = seen(PRICE, RULE + UNITS);
             trader.set_apart(&mut seen).unwrap();
-            match trader.towards_targets(&seen).await {
+            match trader.towards_targets(&seen, None).await {
                 Err(error) => format!("{error:#}"),
-                Ok(step) => step.map(|step| step.why).unwrap_or_default(),
+                Ok(done) => done.map(|_| "done".into()).unwrap_or_default(),
             }
         };
         // It asks for the price of a swap, and nobody answers. So it wants to sell.

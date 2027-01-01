@@ -348,8 +348,19 @@ see below.
   two. Until it has, the program does nothing else, so nothing can come later that nobody knows of.
 - If the chain has used the number, the program looks up by what: also the owner can have sent
   something at the same moment. If no node can say it for an hour, the program goes on. Then it opens
-  nothing for a day, and whatever appears there is still its own.
-- Ether for the fees of GMX is bought on top of those limits, for a few dollars.
+  nothing for a day, and whatever appears there is still its own. What is missing then counts as a loss.
+- Ether for the fees of GMX is bought on top of those limits, for a few dollars. When the rule wants a
+  new position, the wallet first gets the ether for its opening, its stop and its end, at twice what the
+  network takes then. Only with that, and with what is left then, the opening is decided. What was
+  fetched stays ether for an hour. If nobody knows what GMX's orders cost, or if its stop would cost more
+  than $1.50, nothing is opened, and the rest goes on.
+- A stop or a close is sent as soon as there is enough ether for it alone. If GMX's keepers would cost
+  more than $2, it waits for the next look. That does not count as a failure.
+- Each close or stop that GMX refuses costs a fee. After 9 of them for a coin within an hour, or 18
+  within six hours, the program waits. An order that no keeper tried does not count.
+- Below the ether for two sales, which follows what the network takes, it is filled up before anything
+  is sold. Of the coins, ether is sold last, because the others need some of it.
+- After three failures only coins are sold whose own transactions did not fail.
 - The dashboard can tell it "to cash", "trade again", "allow shorts" or not, how much leverage it may
   use, "buy this breakout" and "change this position on GMX", and nothing else.
   `quant-api` needs `WALLET_TRADER_URL` and `WALLET_TRADER_TOKEN` for that.
@@ -382,7 +393,11 @@ since 2024.
   as lost.
 - An opening gets at most 0.5% less than the price, or GMX refuses it and the dollars come back. The
   rule then waits for the next hour. If no keeper does it, the program takes the order back.
-- "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that.
+- "To cash", the loss limit and "no more shorts" close them. The wallet is in cash only after that. A
+  part that the owner wanted to close gives way to that, and what it left is closed too.
+- While a position of the program has no stop at GMX, or GMX has frozen it, nothing else is done for ten
+  minutes, except a sale that the rule wants anyway and that can pay for the stop. Nothing else is opened
+  until it has one, however long that takes.
 
 "Leverage" says how many times as large as the wallet its positions may be together, from 1 to 25.
 It is 1 in a new wallet, and then nothing is borrowed. **In our test with past prices only 1.5
@@ -402,9 +417,10 @@ $300 the fees of GMX eat what leverage brings, and with higher fees above that t
 - A position that borrows much more than the owner allows now is closed. So less leverage counts
   within minutes, and 1 closes all that was ever opened or made larger with borrowed money, if it is
   still over 5% larger than what is behind it. In the next hour the rule opens what it wants without.
-- Nothing is opened that makes all positions together larger than that multiple. They can become a
-  little larger when prices move, or while one is not far enough off to be worth a change. Nothing is
-  added to a position while its stop is missing. A breakout that the owner buys comes on top.
+- Nothing is opened that makes all positions together larger than that multiple, after what the opening
+  and its stop cost at the fees of that moment, and also if GMX opens it at the worst price that the
+  order allows. They can become a little larger when prices move, or while one is not far enough off to
+  be worth a change. Nothing is added to a position while its stop is missing. A breakout that the owner buys comes on top.
 - The limits for buying count the dollars that go behind a position, not its size.
 
 A breakout of BTC or ETH upwards can be bought with the wallet for two hours, next to that rule
