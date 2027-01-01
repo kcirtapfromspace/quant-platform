@@ -32,7 +32,7 @@ use tokio::{sync::Notify, time::timeout};
 use tracing::{info, warn};
 
 use crate::{
-    book::{Book, End, Fill, Order, Sent, State, Stop, StopReason, Target, Trade},
+    book::{Book, End, Fill, Instead, Order, Sent, State, Stop, StopReason, Target, Trade},
     chain::{address_of, Action, Address, Node, Receipt, Transaction, ARBITRUM},
     gmx,
     prices::Coinbase,
@@ -73,10 +73,19 @@ const WORST_PRICE_OUT: f64 = 0.02;
 const WORST_SLIP: f64 = 0.003;
 /// In seconds. After this a swap that is still on its way changes nothing.
 const DEADLINE: i64 = 300;
-/// In milliseconds. After this a transaction without a receipt is given up, unless its number is
-/// used. Then it is most likely in the chain, and the node needs longer to find it.
+/// In milliseconds. So long it waits for a transaction before it takes it back. The chain normally has it
+/// within a second or two.
+const LASTS: i64 = 20_000;
+/// So long it tries to send one to a node that is busy.
+const TRIES_FOR: i64 = 6_000;
+/// After this it is a problem that a transaction still waits.
 const PATIENCE: i64 = (DEADLINE + 60) * 1000;
+/// If its number is used, it is most likely in the chain, and the node needs longer to find it.
 const PATIENCE_IF_USED: i64 = 3_600_000;
+/// Finding something out in the chain holds up nothing for longer.
+const NOTES_FOR: Duration = Duration::from_secs(10);
+/// Some ten minutes. By then a node that answers knows of everything that happened.
+const SOME_BLOCKS: u64 = 2_500;
 /// So long it asks again what a bet brought, before it counts all that is missing as a loss.
 const ASKS_FOR: Duration = Duration::from_secs(600);
 /// A little less than Arbitrum makes. Public nodes search so many at once.
@@ -86,7 +95,12 @@ const DAY_OF_BLOCKS: u64 = 250_000;
 const MOST_FAILURES: u32 = 3;
 const FAILURES_WITHIN: i64 = 6 * 3_600_000;
 const FAILURES_WITHIN_OUT: i64 = 5 * 60_000;
+/// What did not even arrive says less about what it was for. But taking it back costs a fee.
+pub const TAKEN_BACK_WITHIN: i64 = 30 * 60_000;
 const DAY: i64 = 24 * 3_600_000;
+
+/// So long a purchase counts. It can happen some minutes after it was written down.
+const DAY_OF_BUYS: i64 = DAY + PATIENCE;
 /// A single wrong price must not sell everything, so a loss has to be seen this often in a row.
 const LOSS_SEEN: u32 = 3;
 /// The pause between these looks, and while a moment is open, instead of [`LATER`].
@@ -161,7 +175,7 @@ pub struct View {
 }
 
 /// What the wallet has, in the smallest units.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Balances {
     ether: u128,
     coins: [u128; COINS.len()],
@@ -494,25 +508,33 @@ impl Trader {
             return Ok(SOON);
         }
         let mut seen = self.look(block).await?;
+
         // From here on an older block is no news. In it, a bet that is there would be missing.
         self.book().note("block", block)?;
         let before = doubt.before(seen.prices);
         let look = gmx::look(&self.node, self.me, &seen.prices, block).await;
         let counted = self.count(&mut seen, &look, before, block, doubt).await?;
         self.set_apart(&mut seen)?;
-        if self
-            .tend_positions(&mut seen, block, look, counted.is_ok() && doubt.is_calm())
-            .await
-        {
+        // Before anything is sent, or a stop that was hit in two looks would be forgotten.
+        let stop = self.book().stopped()?;
+        let stopped = stop.is_some();
+        let hit = if stopped {
+            [0; COINS.len()]
+        } else {
+            self.stops(&seen, before)?
+        };
+
+        let knows = counted.is_ok() && doubt.is_calm();
+        let sent = self.tend_positions(&mut seen, block, look, knows).await;
+        // What has just been opened needs its stop before anything else is done or asked for.
+        if sent || std::mem::take(&mut self.known().has_opened) {
             return Ok(SOON);
         }
 
-        let stopped = self.book().stopped()?.is_some();
         let ways = if stopped {
             self.drop_asked()?;
             self.ways_out(&seen)?
         } else {
-            let hit = self.stops(&seen, before)?;
             self.sales(&seen, hit, 0.0)?
         };
         let no_bets = counted.is_ok() && seen.bets.is_empty();
@@ -528,7 +550,13 @@ impl Trader {
         if !leaving && !no_bets && self.decide().await? {
             return Ok(SOON);
         }
-        let failures = self.book().failed_since(now() - within)?;
+        // What failed before it had to leave says nothing about its sales.
+        let since = match stop {
+            Some(stop) => stop.at,
+            None if leaving => self.book().first_hit()?.unwrap_or(0),
+            None => 0,
+        };
+        let failures = (self.book()).failed_since((now() - within).max(since), leaving)?;
         ensure!(
             failures < MOST_FAILURES,
             "{failures} transactions failed within {} minutes, so it waits",
@@ -726,7 +754,8 @@ impl Trader {
         block: u64,
         doubt: &mut Doubt,
     ) -> Result<Result<()>> {
-        let counted = self.count_bets(seen, look);
+        let smaller = self.who_made_smaller(look, block).await;
+        let counted = self.count_bets(seen, look, &smaller, block);
         let paid = self.paid_for_ended(seen, counted.is_ok(), block).await;
         let counted = counted.and_then(|()| doubt.about(&paid));
         if counted.is_ok() {
@@ -809,7 +838,18 @@ impl Trader {
                 action: unwrap(KEEP_ETHER - has.ether),
             });
         }
-        let spare = has.ether.saturating_sub(KEEP_ETHER);
+        // An order on GMX may need more, and what was made ready for it is not taken away again. The
+        // owner's positions count too: each change of theirs is such an order.
+        let changes = self.book().asked_changes();
+        let has_any = (self.view().positions).is_some_and(|positions| !positions.is_empty());
+        let needs_none =
+            !has_any && seen.bets.is_empty() && changes.is_ok_and(|asked| asked.is_empty());
+        let keeps = if needs_none {
+            KEEP_ETHER
+        } else {
+            3 * KEEP_ETHER
+        };
+        let spare = has.ether.saturating_sub(keeps);
         (WETH.amount(spare) * seen.prices[ETHER] >= SMALLEST).then(|| Step {
             why: "make its ether ready to trade".into(),
             trade: None,
@@ -845,12 +885,14 @@ impl Trader {
 
     /// Everything that is not in dollars yet, in the order to try it.
     fn ways_out(&self, seen: &Seen) -> Result<Vec<WayOut>> {
-        let mut ways: Vec<_> = self
-            .prepare(seen)
-            .map(WayOut::Prepare)
-            .into_iter()
-            .collect();
-        ways.extend(self.sales(seen, seen.has.coins, SMALLEST)?);
+        let mut ways = self.sales(seen, seen.has.coins, SMALLEST)?;
+        if let Some(step) = self.prepare(seen) {
+            // What did not work before holds up no sale. But without ether for fees there is none.
+            let can_wait = seen.has.ether >= LOW_ETHER;
+            let failed = self.book().failed_with(&step.why, now() - DAY)? > 0;
+            let at = if failed && can_wait { ways.len() } else { 0 };
+            ways.insert(at, WayOut::Prepare(step));
+        }
         if OLD_USDC.amount(seen.has.old_cash) >= SMALLEST {
             ways.push(WayOut::Exchange(seen.has.old_cash));
         }
@@ -886,7 +928,7 @@ impl Trader {
 
     /// Dollars that may still go into a coin now.
     fn room(&self) -> Result<f64> {
-        let today = self.book().bought_since(now() - DAY)?;
+        let today = self.book().bought_since(now() - DAY_OF_BUYS)?;
         let Limits {
             buy, buys_a_day, ..
         } = self.limits;
@@ -1055,18 +1097,13 @@ impl Trader {
             change,
             action,
         } = step;
-        let (work, base_fee, nonce) = tokio::try_join!(
-            self.node.work(self.me, &action),
-            self.node.base_fee(),
-            self.node.count(self.me),
-        )
-        .with_context(|| format!("could not {why}"))?;
+        let ((gas, max_fee), nonce) =
+            tokio::try_join!(self.fee_for(&action), self.node.count(self.me))
+                .with_context(|| format!("could not {why}"))?;
         ensure!(
             nonce >= self.book().next_nonce()?,
             "this machine of the Arbitrum node is behind"
         );
-        // Room for the network to get busier between now and then. Only what is used is paid.
-        let (gas, max_fee) = (work + work / 3, base_fee * 2);
         let most = u128::from(gas).saturating_mul(max_fee);
         let dollars = WETH.amount(most) * seen.prices[ETHER];
         let dearest = if leaving {
@@ -1099,12 +1136,21 @@ impl Trader {
             nonce,
             hash: signed.hash,
             raw: signed.raw,
+            instead: Vec::new(),
         };
         self.write_down(&sent, leaving)?;
         info!("sends {}: {}", sent.hash, sent.why);
-        // Whether it arrived shows in the chain, and `settle` sends it again if it did not.
-        if let Err(error) = self.node.send(&sent.raw).await {
+        // Whether it arrived shows in the chain. Public nodes are busy at times.
+        for pause in [1, 3, 0] {
+            let Err(error) = self.node.send(&sent.raw).await else {
+                break;
+            };
             warn!("sending {} did not work: {error:#}", sent.hash);
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            // A node can take long to say no.
+            if now() - sent.at > TRIES_FOR || !self.book().may_send(&sent)? {
+                break;
+            }
         }
         Ok(())
     }
@@ -1118,83 +1164,226 @@ impl Trader {
             "it was stopped in the meantime, so it does not {}",
             sent.why
         );
-        let is_allowed = match sent.change {
-            Some(change) => book.may_still(change)?,
-            None => true,
-        };
         ensure!(
-            is_allowed,
-            "it may not bet any more, so it does not {}",
+            book.may_send(sent)?,
+            "what it may do has changed, so it does not {}",
             sent.why
         );
         book.note_sent(sent)
     }
 
+    /// Finds out what became of the transaction that waits. Nothing is sent again: later the prices, the
+    /// limits and what the owner wants can be others. So one that does not arrive is taken back, and the
+    /// next look decides anew.
     async fn settle(&self, sent: &Sent) -> Result<()> {
-        let Some(receipt) = self.node.receipt(&sent.hash).await? else {
-            let age = now() - sent.at;
-            // It is in the chain already, but the node has lost the answer.
-            if age > PATIENCE {
-                let (used, block) = tokio::try_join!(self.node.count(self.me), self.node.block())?;
-                // GMX's own notes say whether a change got there. If one that opens a position was
-                // given up, nobody would look after that position.
-                if used > sent.nonce && sent.change.is_some() {
-                    // It was sent right after the last look, so it is not far from there.
-                    let from = self.book().fact("block")?.unwrap_or(block).min(block);
-                    let blocks = (from, block.min(from + DAY_OF_BLOCKS));
-                    match gmx::order_from(&self.node, self.me, &sent.hash, blocks).await {
-                        Ok(Some((order, at))) => {
-                            let end = End::Changed(order);
-                            return self.book().settle(sent, end, 0.0, at, None);
-                        }
-                        Ok(None) => {}
-                        // Nothing holds up everything else for ever.
-                        Err(error) if age > PATIENCE_IF_USED => warn!("{error:#}"),
-                        Err(error) => return Err(error),
-                    }
+        let mut trouble = None;
+        // All with its number, whatever the node says about the others.
+        let others = sent.instead.iter().map(|other| &other.hash);
+        for hash in std::iter::once(&sent.hash).chain(others) {
+            match self.node.receipt(hash).await {
+                Ok(Some(receipt)) if self.says_all(sent, hash, &receipt) => {
+                    return self.note_receipt(sent, hash, &receipt).await;
                 }
+                Ok(_) => {}
+                Err(error) => {
+                    trouble.get_or_insert(error);
+                }
+            }
+        }
+        let (used, block) = tokio::try_join!(self.node.count(self.me), self.node.block())?;
+        if used <= sent.nonce {
+            let age = now() - sent.at;
+            // After a crash nobody knows whether it ever got out. So while it only watches, this could be
+            // the first time.
+            let is_over = age > LASTS || !sent.instead.is_empty();
+            if self.live && (is_over || !self.book().may_send(sent)?) {
+                self.take_back(sent, block).await?;
+            }
+            ensure!(
+                age <= PATIENCE,
+                "{} waits, and nothing takes it back. Until then nothing else can be done",
+                sent.hash
+            );
+            return Ok(());
+        }
+        // One of them is in the chain already, but the node has lost the answer.
+        let waited = now() - self.used_since(sent.id);
+        if waited > LASTS {
+            let found = self.find(sent, block).await;
+            match found {
+                Ok(Some((end, at))) => return self.book().settle(sent, end, 0.0, at, None),
+                Ok(None) => {}
+                Err(error) => {
+                    trouble.get_or_insert(error);
+                }
+            }
+        }
+        if waited <= PATIENCE_IF_USED {
+            trouble.map_or(Ok(()), Err)?;
+            ensure!(
+                waited <= PATIENCE,
+                "the Arbitrum node has no receipt for {} yet",
+                sent.hash
+            );
+            return Ok(());
+        }
+        // Nothing holds up everything else for ever.
+        warn!("nobody knows what became of {}: {}", sent.hash, sent.why);
+        self.book().settle(sent, End::Lost, 0.0, block, None)
+    }
+
+    /// What became of a transaction without a receipt whose number is used, if the chain says so.
+    async fn find(&self, sent: &Sent, block: u64) -> Result<Option<(End, u64)>> {
+        // It was sent right after the last look, so it is not far from there.
+        let from = self.book().fact("block")?.unwrap_or(block).min(block);
+        let search = self.node.sent_by(self.me, sent.nonce, (from, block));
+        let found = timeout(NOTES_FOR, search).await;
+        let found = found.context("the node takes too long to find a transaction");
+        let found = found.and_then(|found| found);
+        if let Ok(Some((hash, at))) = &found {
+            // The owner can have sent one at the same moment.
+            if !hash.eq_ignore_ascii_case(&sent.hash) {
+                info!("{hash} has the number of {}: {}", sent.hash, sent.why);
+                return Ok(Some((End::TakenBack, *at)));
+            }
+        }
+        if sent.change.is_some() {
+            let blocks = (from, block.min(from + DAY_OF_BLOCKS));
+            let order = gmx::order_from(&self.node, self.me, &sent.hash, blocks).await?;
+            if let Some((order, at)) = order {
+                return Ok(Some((End::Changed(order), at)));
+            }
+        }
+        found.map(|_| None)
+    }
+
+    /// Since when it knows that the number of this transaction is used.
+    fn used_since(&self, id: i64) -> i64 {
+        let mut known = self.known();
+        let first = known.used.filter(|(used, _)| *used == id);
+        known.used.insert(first.unwrap_or((id, now()))).1
+    }
+
+    /// Whether a receipt has all that is needed of it. What a node left out can still come.
+    fn says_all(&self, sent: &Sent, hash: &str, receipt: &Receipt) -> bool {
+        // What is left has to be known after all of them.
+        if Balances::default().after(receipt, self.me).is_err() {
+            return false;
+        }
+        if !receipt.worked || hash != sent.hash {
+            return true;
+        }
+        match &sent.trade {
+            Some(trade) => self.fill_of(trade, receipt).is_ok(),
+            None if sent.change.is_some() => gmx::order_in(receipt, self.me).is_some(),
+            None => !receipt.logs().is_empty(),
+        }
+    }
+
+    /// Sends another transaction with the same number, which does nothing. The chain takes only one of
+    /// the two, and until it has, nobody can know which. So nothing is ever given up that can still come.
+    async fn take_back(&self, sent: &Sent, block: u64) -> Result<()> {
+        let action = Action {
+            to: self.me,
+            value: 0,
+            data: Vec::new(),
+        };
+        let ((gas, max_fee), ether) =
+            tokio::try_join!(self.fee_for(&action), self.node.ether(self.me, block))?;
+        // The last one does as long as the network asks for no more than it offers, and the wallet has
+        // what it offers.
+        let last = sent.instead.last().filter(|last| {
+            gas / 4 * 3 <= last.gas
+                && max_fee / 2 <= last.max_fee
+                && u128::from(last.gas).saturating_mul(last.max_fee) <= ether
+        });
+        let raw = match last {
+            Some(last) => last.raw.clone(),
+            None => {
+                let has = ether / u128::from(gas);
                 ensure!(
-                    used <= sent.nonce || age > PATIENCE_IF_USED,
-                    "the Arbitrum node has no receipt for {} yet",
+                    has >= max_fee / 2,
+                    "the wallet has too little ether to take back {}",
                     sent.hash
                 );
-                // A swap is past its deadline now, and of all transactions with this number the
-                // chain takes only one.
-                warn!("{} did not get into the chain: {}", sent.hash, sent.why);
-                return self.book().settle(sent, End::Lost, 0.0, block, None);
+                let max_fee = max_fee.min(has);
+                let price = self.coinbase.now().await?[ETHER];
+                let dollars = WETH.amount(u128::from(gas).saturating_mul(max_fee)) * price;
+                ensure!(
+                    dollars <= DEAREST_FEE_OUT,
+                    "the network fee would be up to ${dollars:.2}, so it waits to take back {}",
+                    sent.hash
+                );
+                let transaction = Transaction {
+                    nonce: sent.nonce,
+                    gas,
+                    max_fee,
+                    action,
+                };
+                let signed = transaction.sign(&self.key)?;
+                info!(
+                    "takes back {} with {}: {}",
+                    sent.hash, signed.hash, sent.why
+                );
+                let instead = Instead {
+                    hash: signed.hash,
+                    raw: signed.raw.clone(),
+                    gas,
+                    max_fee,
+                };
+                self.book().note_instead(sent, instead)?;
+                signed.raw
             }
-            // After a crash nobody knows whether it ever got out, so while it only watches this
-            // could be the first time. It then looks for the receipt, and sends nothing.
-            if self.live {
-                // The node may know it already, and says so with an error.
-                let _ = self.node.send(&sent.raw).await;
-            }
-            return Ok(());
         };
-        let ether = self.coinbase.now().await?[ETHER];
-        let fee = WETH.amount(receipt.fee) * ether;
+        // The node may know it already, and says so with an error.
+        if let Err(error) = self.node.send(&raw).await {
+            tracing::debug!("taking back {}: {error:#}", sent.hash);
+        }
+        Ok(())
+    }
+
+    /// The gas for an action, and the most that it may cost for each. There is room for the network to
+    /// get busier between now and then. Only what is used is paid.
+    async fn fee_for(&self, action: &Action) -> Result<(u64, u128)> {
+        let (work, base_fee) =
+            tokio::try_join!(self.node.work(self.me, action), self.node.base_fee())?;
+        Ok((work + work / 3, base_fee * 2))
+    }
+
+    /// What a transaction took, in dollars, and what the wallet has after it, if that is known.
+    async fn costs(&self, receipt: &Receipt, moves_more: bool) -> Result<(f64, Option<String>)> {
+        let fee = WETH.amount(receipt.fee) * self.coinbase.now().await?[ETHER];
+        if moves_more {
+            return Ok((fee, None));
+        }
+        let known: Option<String> = self.book().fact("balances")?;
+        let after = known.and_then(|text| Balances::read(&text));
+        let after = after.map(|has| has.after(receipt, self.me)).transpose()?;
+        Ok((fee, after.map(|has| has.write())))
+    }
+
+    async fn note_receipt(&self, sent: &Sent, hash: &str, receipt: &Receipt) -> Result<()> {
+        if hash != sent.hash {
+            info!("{} never comes any more: {}", sent.hash, sent.why);
+            let (fee, after) = self.costs(receipt, false).await?;
+            let mut book = self.book();
+            return book.settle(sent, End::TakenBack, fee, receipt.block, after);
+        }
         // What a change of a position takes, and what GMX pays later, is money that the owner moves,
         // or that goes into a bet and comes back. The next look has to see both sides of it at once.
         // One that failed took its fee and nothing else.
-        let touches_gmx = sent.change.is_some() || gmx::is_in(&receipt);
-        let known: Option<String> = if receipt.worked && touches_gmx {
-            None
-        } else {
-            self.book().fact("balances")?
-        };
-        let after = known.and_then(|text| Balances::read(&text));
-        let after = after.map(|has| has.after(&receipt, self.me)).transpose()?;
-        let after = after.map(|has| has.write());
+        let touches_gmx = sent.change.is_some() || gmx::is_in(receipt);
+        let (fee, after) = self.costs(receipt, receipt.worked && touches_gmx).await?;
         if !receipt.worked {
             warn!("{} failed: {}", sent.hash, sent.why);
             let mut book = self.book();
             return book.settle(sent, End::Failed, fee, receipt.block, after);
         }
         let end = match &sent.trade {
-            Some(trade) => End::Worked(Some(self.fill_of(trade, &receipt)?)),
+            Some(trade) => End::Worked(Some(self.fill_of(trade, receipt)?)),
             // One that names no order did nothing.
             None if sent.change.is_some() => {
-                gmx::order_in(&receipt, self.me).map_or(End::Failed, End::Changed)
+                gmx::order_in(receipt, self.me).map_or(End::Failed, End::Changed)
             }
             None => End::Worked(None),
         };
@@ -1208,12 +1397,21 @@ impl Trader {
         let token = TOKENS[coin_of(&trade.symbol)?];
         // The dollars that it bought for are in the note of the trade.
         let (units, dollars) = if trade.bought {
+            let paid = USDC.amount(receipt.sent(USDC.address, self.me)?);
+            ensure!(
+                paid > trade.value * 0.99,
+                "the receipt does not say what was paid"
+            );
             (receipt.received(token.address, self.me)?, trade.value)
         } else {
             let dollars = USDC.amount(receipt.received(USDC.address, self.me)?);
             (receipt.sent(token.address, self.me)?, dollars)
         };
-        let price = dollars / token.amount(units).max(f64::MIN_POSITIVE);
+        ensure!(
+            units > 0 && dollars > 0.0,
+            "the receipt does not say what was traded"
+        );
+        let price = dollars / token.amount(units);
         Ok(Fill { price, units })
     }
 }
@@ -1438,6 +1636,39 @@ mod tests {
         ] {
             assert_eq!(before.after(&receipt(logs), me).unwrap().write(), after);
         }
+
+        // One that leaves out a part of it is not the last word.
+        let folder = tempfile::TempDir::new().unwrap();
+        let trader = trader(&folder);
+        let me = trader.me;
+        let arrived = log(&WBTC, pool, me, 3);
+        let mut left = log(&USDC, me, pool, 1_000_000);
+        let says_all = |left: &serde_json::Value| {
+            let receipt = receipt(vec![arrived.clone(), left.clone()]);
+            trader.says_all(&bought(1.0), "", &receipt)
+        };
+        assert!(says_all(&left));
+        left["data"] = "0x".into();
+        assert!(!says_all(&left));
+        assert!(!says_all(&log(&USDC, pool, pool, 1_000_000)));
+        // Nor is one that says what was paid, but not what came for it.
+        let paid = log(&USDC, me, pool, 1_000_000);
+        let trades = |logs: Vec<serde_json::Value>, bought_it: bool| {
+            let mut sent = bought(1.0);
+            sent.trade.as_mut().unwrap().bought = bought_it;
+            trader.says_all(&sent, "", &receipt(logs))
+        };
+        assert!(!trades(vec![paid.clone()], true));
+        assert!(!trades(vec![log(&WBTC, me, pool, 3)], false));
+        assert!(trades(
+            vec![log(&WBTC, me, pool, 3), log(&USDC, pool, me, 9)],
+            false
+        ));
+        // And one that is no trade has to be readable too.
+        let mut allows = bought(1.0);
+        allows.trade = None;
+        assert!(trader.says_all(&allows, "", &receipt(vec![paid.clone()])));
+        assert!(!trader.says_all(&allows, "", &receipt(vec![paid, left.clone()])));
     }
 
     #[test]
@@ -1471,6 +1702,7 @@ mod tests {
             nonce: 7,
             hash: String::new(),
             raw: String::new(),
+            instead: Vec::new(),
         }
     }
 
@@ -1498,6 +1730,35 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_made_ready_holds_up_no_sale_but_fees_come_first() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let trader = trader(&folder);
+        let mut seen = seen(1_600.0, 0);
+        for (nonce, ether, is_first) in [(8, 0, true), (9, 2 * KEEP_ETHER, false)] {
+            seen.has.ether = ether;
+            let is_ready_first = || {
+                let ways = trader.ways_out(&seen).unwrap();
+                assert_eq!(ways.len(), 2);
+                matches!(ways[0], WayOut::Prepare(_))
+            };
+            assert!(is_ready_first());
+            let mut prepares = bought(1.0);
+            (prepares.trade, prepares.nonce) = (None, nonce);
+            prepares.why = trader.prepare(&seen).unwrap().why;
+            trader.book().note_sent(&prepares).unwrap();
+            let sent = trader.book().waiting().unwrap().unwrap();
+            (trader.book().settle(&sent, End::TakenBack, 0.0, 9, None)).unwrap();
+            assert_eq!(is_ready_first(), is_first);
+        }
+        // What GMX needs for an order is not taken away again.
+        assert!(trader.prepare(&seen).is_some());
+        seen.bets = bets::Bets::read("0 0 0 0 1 false 1 30 1600 -0.01875").unwrap();
+        assert!(trader.prepare(&seen).is_none());
+        seen.has.ether = 4 * KEEP_ETHER;
+        assert!(trader.prepare(&seen).is_some());
+    }
+
+    #[test]
     fn a_stop_in_the_last_moment_is_heard() {
         let folder = tempfile::TempDir::new().unwrap();
         let trader = trader(&folder);
@@ -1505,7 +1766,11 @@ mod tests {
         let late = trader.write_down(&bought(5.0), false).unwrap_err();
         assert!(late.to_string().contains("stopped in the meantime"));
         assert_eq!(trader.book().waiting().unwrap(), None);
-        trader.write_down(&bought(5.0), true).unwrap();
+        // It still sells, but buys nothing on the way out either.
+        assert!(trader.write_down(&bought(5.0), true).is_err());
+        let mut sale = bought(5.0);
+        sale.trade.as_mut().unwrap().bought = false;
+        trader.write_down(&sale, true).unwrap();
         assert!(trader.book().waiting().unwrap().is_some());
     }
 

@@ -583,6 +583,12 @@ fn read_order(position: &Position, info: Answer, time: u128) -> Result<Option<Or
     }))
 }
 
+/// Whether GMX is changing an order, or taking it back. Both take it some seconds.
+pub async fn is_changing(node: &Node, order: Word) -> Result<bool> {
+    let ask = call_data("getPendingOrderChange(bytes32)", &[order]);
+    Ok(node.read(CHANGES, &ask, None).await? != 0)
+}
+
 async fn pending(
     node: &Node,
     position: &Position,
@@ -1097,10 +1103,16 @@ impl Order {
     }
 }
 
-/// The transaction that takes back an order. What waits there with it comes back to the wallet.
-pub fn take_back(order: Word) -> Action {
+/// The transaction that takes back the order for a change. What waits there with it comes back to the
+/// wallet. GMX takes back one that waits for a price in another contract.
+pub fn take_back(order: Word, change: Change, terms: Terms) -> Action {
     let cancel = call_data("cancelOrder(bytes32)", &[order]);
-    router_call(ROUTER, 0, vec![cancel])
+    let router = if change.waits() {
+        terms.changer
+    } else {
+        ROUTER
+    };
+    router_call(router, 0, vec![cancel])
 }
 
 /// The size of a part of a position, in GMX's units.
@@ -1279,8 +1291,58 @@ pub async fn paid(
     Ok(paid)
 }
 
+/// So many blocks are searched at once.
+const AT_ONCE: u64 = 250_000;
+
+/// Whether nobody but GMX itself and these orders made a position smaller between two blocks. Missing
+/// if its notes show nothing of it.
+///
+/// For what it does by itself, when a market has too much to pay, GMX makes an order and carries it
+/// out in one transaction. An order of a person is always there before.
+pub async fn was_by_gmx(
+    node: &Node,
+    me: Address,
+    position: Word,
+    own: &[Word],
+    (from, to): (u64, u64),
+) -> Result<Option<bool>> {
+    let topics = [None, Some(keccak(b"PositionDecrease")), Some(me.word())];
+    let mut is_by_gmx = None;
+
+    for from in (from..=to).step_by(AT_ONCE as usize) {
+        let blocks = (from, to.min(from + AT_ONCE - 1));
+        for note in node.notes(EVENTS, &topics, blocks).await? {
+            let data = crate::chain::from_hex(note["data"].as_str().unwrap_or_default())?;
+            if !data.chunks(32).any(|word| word == position) {
+                continue;
+            }
+            let number = |name| number_in(&data, name).with_context(|| format!("no {name}"));
+            if number("sizeInUsd")? == [0; 32] {
+                // It was over then, and somebody has opened another one in its place.
+                return Ok(Some(false));
+            }
+            is_by_gmx = Some(true);
+            let order = number("orderKey")?;
+            if own.contains(&order) {
+                continue;
+            }
+            let hash = note["transactionHash"].as_str();
+            let hash = hash.context("the node sent a note without its transaction")?;
+            let receipt = receipt(node, hash).await?;
+            let makes_it = |note: &Value| {
+                self::is_by_gmx(note) && named(note, "OrderCreated") && is(note, 2, order)
+            };
+            if !receipt.logs().iter().any(makes_it) {
+                return Ok(Some(false));
+            }
+        }
+    }
+    Ok(is_by_gmx)
+}
+
 async fn receipt(node: &Node, hash: &str) -> Result<Receipt> {
     let receipt = node.receipt(hash).await?;
+    let receipt = receipt.filter(|receipt| !receipt.logs().is_empty());
     receipt.context("the node has no receipt for what GMX did")
 }
 
@@ -1697,6 +1759,18 @@ pub(crate) mod tests {
         assert_eq!(position.check(Change::Close(1.0)), Ok(()));
         let calls = calls(&position.action(Change::Close(1.0), TERMS, BASE_FEE));
         assert_eq!(calls[2].0, named("cancelOrder(bytes32)"));
+    }
+
+    #[test]
+    fn an_order_is_taken_back_where_gmx_takes_such_a_one_back() {
+        for (change, router) in [
+            (Change::open(20.0), ROUTER),
+            (Change::Close(1.0), ROUTER),
+            (Change::Stop(1_900.0), CHANGER),
+            (Change::TakeProfit(1_900.0), CHANGER),
+        ] {
+            assert_eq!(take_back([5; 32], change, TERMS).to, router, "{change:?}");
+        }
     }
 
     #[test]

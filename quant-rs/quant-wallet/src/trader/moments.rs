@@ -261,23 +261,37 @@ impl Trader {
     /// Tells the coins of open moments from those of the rule. What comes into the wallet
     /// belongs to the rule. What the owner takes out is taken from the rule first.
     pub(super) fn set_apart(&self, seen: &mut Seen) -> Result<()> {
+        self.tell_apart(seen)?;
         let book = self.book();
         for moment in book.open_moments()? {
             let coin = coin_of(&moment.wish.symbol)?;
             let bought = moment.bought.context("an open moment without coins")?;
-            let units = bought.units.min(seen.has.coins[coin]);
-            if units < bought.units {
-                if TOKENS[coin].amount(units) * seen.prices[coin] < SMALLEST {
-                    info!("the coins of the moment in {} are gone", moment.wish.symbol);
-                    let why = "Its coins were taken out of the wallet";
-                    book.lose_moment(moment.id, why, now())?;
-                    continue;
-                }
+            let Some(open) = seen.moments[coin] else {
+                info!("the coins of the moment in {} are gone", moment.wish.symbol);
+                let why = "Its coins were taken out of the wallet";
+                book.lose_moment(moment.id, why, now())?;
+                continue;
+            };
+            if open.units < bought.units {
                 info!(
                     "the owner took coins of the moment in {}",
                     moment.wish.symbol
                 );
-                book.shrink_moment(moment.id, bought.units, units)?;
+                book.shrink_moment(moment.id, bought.units, open.units)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The same, and writes nothing down. While a sale is on its way its coins can be gone already.
+    pub(super) fn tell_apart(&self, seen: &mut Seen) -> Result<()> {
+        for moment in self.book().open_moments()? {
+            let coin = coin_of(&moment.wish.symbol)?;
+            let bought = moment.bought.context("an open moment without coins")?;
+            let units = bought.units.min(seen.has.coins[coin]);
+            let is_little = TOKENS[coin].amount(units) * seen.prices[coin] < SMALLEST;
+            if units < bought.units && is_little {
+                continue;
             }
             seen.moments[coin] = Some(Open {
                 id: moment.id,
@@ -534,6 +548,17 @@ mod tests {
         id
     }
 
+    #[tokio::test]
+    async fn a_wish_about_a_position_does_not_end_a_moment_whose_sale_is_on_its_way() {
+        // Its coins are gone already, and the program does not know yet why.
+        let wallet = crate::trader::positions::tests::pretend(true).await;
+        open(&wallet.trader);
+        wallet.ask(crate::gmx::Change::Close(1.0)).await.unwrap();
+        assert_eq!(wallet.trader.book().open_moments().unwrap().len(), 1);
+        wallet.trader.set_apart(&mut seen(PRICE, 0)).unwrap();
+        assert!(wallet.trader.book().open_moments().unwrap().is_empty());
+    }
+
     fn done(trader: &Trader, id: i64, bought: bool, price: f64) {
         let sent = Sent {
             id: 0,
@@ -549,6 +574,7 @@ mod tests {
             nonce: 7,
             hash: String::new(),
             raw: String::new(),
+            instead: Vec::new(),
         };
         let mut book = trader.book();
         book.note_sent(&sent).unwrap();
@@ -601,6 +627,40 @@ mod tests {
         // A restart does not forget that.
         let after = looks(&started(&folder), &mut Doubt::default(), &[1_700.0]);
         assert_eq!(after, [UNITS]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_is_hit_is_remembered_also_when_something_else_goes_first() {
+        let wallet = crate::trader::positions::tests::pretend(true).await;
+        open(&wallet.trader);
+        wallet.chain().coins = RULE + UNITS;
+        (wallet.trader.book()).run("UPDATE moments SET stop = ?1", "2100.0");
+        // The purchase has an earlier number than what comes now.
+        (wallet.trader.book()).run("UPDATE sent SET nonce = ?1", "1");
+        wallet.ask(crate::gmx::Change::Close(1.0)).await.unwrap();
+        let mut doubt = Doubt {
+            last: Some((
+                Instant::now().checked_sub(APART * 2).unwrap(),
+                [50_000.0, 2_000.0],
+            )),
+            ..Doubt::default()
+        };
+        wallet.trader.step(&mut doubt).await.unwrap();
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        assert!(waits.change.is_some());
+        let open = wallet.trader.book().open_moments().unwrap();
+        assert!(open[0].bought.unwrap().hit_at.is_some());
+
+        // What failed before that holds up no sale.
+        (wallet.trader.book()).run("UPDATE changes SET state = ?1", "done");
+        (wallet.trader.book()).run("UPDATE sent SET state = ?1", "worked");
+        for _ in 0..3 {
+            let sent = "INSERT INTO sent (at, why, value, nonce, hash, raw, state)
+                        VALUES (?1, 'let Uniswap take the USDC', 0, 0, '', '', 'replaced')";
+            (wallet.trader.book()).run(sent, &(now() - 60_000).to_string());
+        }
+        let why = wallet.trader.step(&mut doubt).await.unwrap_err();
+        assert!(why.to_string().contains("Uniswap pays"), "{why}");
     }
 
     #[test]

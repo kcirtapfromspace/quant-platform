@@ -218,6 +218,8 @@ export interface WalletPosition {
   key: string;
   /** The rule opened it and closes it again. All others are the owner's, opened by hand. */
   by_rule?: boolean;
+  /** And the rule has borrowed something for it. Missing when the program is of an older version. */
+  borrows?: boolean;
   symbol: string;
   long: boolean;
   size: number;

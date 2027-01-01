@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::{
-    book::{Asked, OwnBet},
+    book::{Asked, OwnBet, Progress},
     chain::{hex, Word},
     gmx::{Change, Look, Opening, Payout, Position},
     trader::leverage::{Leverage, Wanted},
@@ -21,8 +21,7 @@ use crate::{
 const STOP: f64 = 0.2;
 /// Or this far on the way from the entry to where GMX closes it, if that is nearer.
 const STOP_BEFORE_THE_END: f64 = 0.6;
-/// Finding out what a bet brought holds up nothing for longer.
-const NOTES_FOR: Duration = Duration::from_secs(10);
+
 /// The size, in dollars. For less the fees of GMX's keepers are too large a part.
 pub(super) const SMALLEST_BET: f64 = 5.0;
 /// In dollars. This much stays free, to buy ether for the orders that end a bet.
@@ -93,6 +92,9 @@ pub(super) struct Bets {
     taken: [bool; COINS.len()],
     /// The rule wants something else of the bet on this coin than there is.
     pub is_off: [bool; COINS.len()],
+    /// GMX can have got an order for more, and nobody could say so for a long time. So nothing else is
+    /// opened for a day.
+    unsure: bool,
 }
 
 impl Bets {
@@ -284,6 +286,12 @@ fn is_as_left(position: &Position, bet: &OwnBet) -> bool {
         && bet.sizes.contains(&position.units)
 }
 
+/// Whether some of a position is gone since the program left it, and nothing was added to it.
+fn is_smaller(position: &Position, bet: &OwnBet) -> bool {
+    (bet.entered_at.is_none_or(|at| at == position.entered_at))
+        && bet.sizes.iter().any(|size| position.units < *size)
+}
+
 /// To a cent, as a person would set it.
 fn stop_of(position: &Position) -> f64 {
     let (up, entry) = (if position.long { 1.0 } else { -1.0 }, position.entry());
@@ -344,7 +352,13 @@ impl Trader {
     /// Tells the positions of the program from those of the owner. Fails while one of them cannot be
     /// seen: then nobody knows what the wallet is worth. Those that can be seen are counted anyway,
     /// so that they can still be made safer.
-    pub(super) fn count_bets(&self, seen: &mut Seen, look: &Result<Look>) -> Result<()> {
+    pub(super) fn count_bets(
+        &self,
+        seen: &mut Seen,
+        look: &Result<Look>,
+        smaller: &[(String, Result<bool>)],
+        block: u64,
+    ) -> Result<()> {
         let book = self.book();
         let (known, asked) = (book.bets()?, book.asked_changes()?);
         let placed: Vec<Asked> = (book.placed_changes()?.into_iter())
@@ -357,6 +371,9 @@ impl Trader {
         for order in placed.iter().filter(|order| !order.change.waits()) {
             bets.busy[coin_of(&order.symbol)?] = true;
         }
+
+        let unsure = book.unsure_since(now() - DAY_OF_BUYS)?;
+        bets.unsure = !unsure.is_empty();
         let taken: String = book.fact("taken")?.unwrap_or_default();
         for symbol in taken.split_whitespace() {
             bets.taken[coin_of(symbol)?] = true;
@@ -376,13 +393,14 @@ impl Trader {
             let is_for_it = |order: &Asked| order.position == *key;
             let mut orders = placed.iter().filter(|order| is_for_it(order));
             let on_its_way = orders.any(|order| !order.change.waits());
+            let can_grow = unsure.contains(key);
             let mut positions = look.positions.iter();
             let Some(position) = positions.find(|position| hex(&position.key) == *key) else {
                 if let Some(why) = &look.trouble {
                     trouble = Some(anyhow::anyhow!("it cannot see its bets on GMX: {why}"));
                     continue;
                 }
-                if !on_its_way && !asked.iter().any(is_for_it) {
+                if !on_its_way && !can_grow && !asked.iter().any(is_for_it) {
                     info!("the bet on {symbol} is over");
                     book.forget_bet(key)?;
                 }
@@ -390,13 +408,28 @@ impl Trader {
             };
             if !on_its_way {
                 if !is_as_left(position, &bet) {
-                    warn!("the position in {symbol} is not as the program left it, so it is the owner's");
-                    book.give_bet_away(key, symbol)?;
-                    bets.taken[coin] = true;
-                    continue;
+                    match smaller.iter().find(|(position, _)| position == key) {
+                        Some((_, Ok(true))) => info!("GMX made the bet on {symbol} smaller"),
+                        Some((_, Err(error))) => {
+                            // Until then it can be made safer and closed, like one that is its own.
+                            let why = "it cannot tell who made its bet smaller";
+                            trouble = Some(anyhow::anyhow!("{why}: {error:#}"));
+                            bets.held[coin] = Some(Bet::of(position));
+                            continue;
+                        }
+                        _ => {
+                            warn!("the position in {symbol} is not as the program left it, so it is the owner's");
+                            book.give_bet_away(key, symbol)?;
+                            bets.taken[coin] = true;
+                            continue;
+                        }
+                    }
                 }
-                let (units, at) = (position.units, position.entered_at);
-                book.count_bet(key, units, at, position.deposit)?;
+                // While it can still grow, it can have either size at the next look.
+                if !can_grow || !is_smaller(position, &bet) {
+                    let how = (position.entered_at, position.deposit);
+                    book.count_bet(key, position.units, how, block)?;
+                }
             }
             bets.held[coin] = Some(Bet::of(position));
         }
@@ -417,6 +450,67 @@ impl Trader {
         }
         seen.bets = bets;
         trouble.map_or(Ok(()), Err)
+    }
+
+    /// For each position of the program that is smaller than it left it: whether GMX did that by itself
+    /// or for one of its orders. Otherwise it was the owner. After a day of errors it is left to them too.
+    pub(super) async fn who_made_smaller(
+        &self,
+        look: &Result<Look>,
+        block: u64,
+    ) -> Vec<(String, Result<bool>)> {
+        let (Ok(look), Ok(bets)) = (look, self.book().bets()) else {
+            return Vec::new();
+        };
+        let mut smaller = Vec::new();
+        for bet in bets {
+            let mut positions = look.positions.iter();
+            let position = positions.find(|position| hex(&position.key) == bet.position);
+            let position = position.filter(|now| !is_as_left(now, &bet) && is_smaller(now, &bet));
+            let name = format!("unclear {}", bet.position);
+            let unclear: Option<u64> = self.book().fact(&name).ok().flatten();
+            let by_gmx = match position {
+                Some(position) => {
+                    let since = unclear.unwrap_or(block);
+                    Some(self.was_by_gmx(position.key, &bet, block, since).await)
+                }
+                None => None,
+            };
+            let noted = match (unclear, &by_gmx) {
+                (None, Some(Err(_))) => self.book().note(&name, block),
+                (Some(_), None | Some(Ok(_))) => self.book().forget(&name),
+                _ => Ok(()),
+            };
+            if let Err(error) = noted {
+                warn!("{error:#}");
+            }
+            smaller.extend(by_gmx.map(|by_gmx| (bet.position, by_gmx)));
+        }
+        smaller
+    }
+
+    /// `since` is the block in which this was first asked without an answer.
+    async fn was_by_gmx(&self, key: Word, bet: &OwnBet, block: u64, since: u64) -> Result<bool> {
+        let (own, counted) = {
+            let book = self.book();
+            (book.orders_for(&bet.position)?, book.fact("counted_at")?)
+        };
+        let last = bet.block.or(counted);
+        let last = last.unwrap_or(block.saturating_sub(DAY_OF_BLOCKS));
+        let blocks = ((last + 1).min(block), block);
+        let search = gmx::was_by_gmx(&self.node, self.me, key, &own, blocks);
+        let found = timeout(NOTES_FOR, search).await;
+        let found = found.context("the node takes too long to find out");
+        // One that the program has never seen can also be the owner's, in the place of its own.
+        let is_new = bet.entered_at.is_none();
+        let asked_for = block.saturating_sub(since);
+        match found.flatten() {
+            Ok(Some(by_gmx)) => Ok(by_gmx),
+            Ok(None) if is_new && asked_for > SOME_BLOCKS => Ok(false),
+            _ if asked_for > DAY_OF_BLOCKS => Ok(false),
+            Ok(None) => anyhow::bail!("GMX's notes do not show it yet"),
+            Err(error) => Err(error),
+        }
     }
 
     /// What the bets brought that are over since the last count, by GMX's own notes. While GMX does
@@ -559,10 +653,29 @@ impl Trader {
         if !self.live || (!may_bet && seen.bets.is_empty()) {
             return Ok(());
         }
-        let (asked, placed) = (book.asked_changes()?, book.placed_changes()?);
+        let (mut asked, placed) = (book.asked_changes()?, book.placed_changes()?);
         let is_stopped = book.stopped()?.is_some();
+        for position in &look.positions {
+            // An order for more does not hold up what makes it safer, and its stop not its end.
+            let key = hex(&position.key);
+            let ends = is_stopped || is_at_its_stop(position);
+            let is_urgent = ends || position.needs_a_stop(stop_of(position));
+            let gives_way = |order: &Asked| {
+                let gives_way = match order.change {
+                    Change::Open { .. } => is_urgent,
+                    Change::Stop(_) => ends,
+                    _ => false,
+                };
+                order.by_rule && order.position == key && gives_way
+            };
+            if let Some(at) = asked.iter().position(gives_way) {
+                let why = Some("What is there has to be made safer first");
+                book.end_change(asked.remove(at).id, Progress::Failed, why, None, now())?;
+            }
+        }
         let targets = book.targets()?;
         let wants = seen.wants(&book)?;
+        let own = book.bets()?;
         // After a night without the program its last decision is an old one.
         let hour = last_hour()?;
         let is_new = book.decided()?.is_some_and(|decided| decided >= hour);
@@ -585,13 +698,15 @@ impl Trader {
             let share = if may_open { share } else { 0.0 };
             let (wanted, done) = (wants[coin], done || !wants[coin].bet_is_off);
             // What an order costs makes the next part smaller. That may not go on and on.
-            let closes_parts = !leverage.borrows() || !book.has_closed_a_part(symbol)?;
+            let closes_parts = !book.has_closed_a_part(symbol)?;
             let wish = match seen.bets.held[coin] {
                 Some(bet) => {
                     let mut positions = look.positions.iter();
                     let position = positions.find(|position| position.key == bet.key);
                     let position = position.context("a bet without its position")?;
-                    let how = (leverage, room);
+                    let key = hex(&position.key);
+                    let borrowed = own.iter().any(|own| own.position == key && own.borrowed);
+                    let how = (leverage, borrowed, room);
                     self.for_a_bet(position, share, wanted, done || !counted, how)
                         .filter(|change| {
                             closes_parts || !matches!(change, Change::Close(part) if *part < 1.0)
@@ -620,12 +735,17 @@ impl Trader {
         wishes.sort_by_key(Wish::opens);
         // One that opens is for the money that everything else brings, also the sales of coins.
         let mut may_open = !seen.bets.is_busy()
+            && !seen.bets.unsure
             && !asked.iter().any(|order| order.by_rule)
             && !self.sells(&targets, &wants, seen);
         let mut trouble = None;
         for wish in wishes {
-            // The owner is changing something there. That goes first.
-            let is_there = |order: &Asked| order.position == wish.key;
+            // The owner is changing something there. That goes first, but what it changes of a stop
+            // holds up no end of everything.
+            let ends = wish.change == Change::Close(1.0);
+            let moves =
+                |order: &Asked| matches!(order.change, Change::Close(_) | Change::Open { .. });
+            let is_there = |order: &Asked| order.position == wish.key && (!ends || moves(order));
             let waits = |order: &Asked| {
                 let at_gmx = order.order.is_some_and(|order| look.waits(&order));
                 at_gmx && !order.change.waits()
@@ -636,6 +756,7 @@ impl Trader {
                 continue;
             }
             may_open = false;
+
             let within = if wish.opens() {
                 FAILURES_WITHIN
             } else {
@@ -649,6 +770,11 @@ impl Trader {
                     within / 60_000
                 ));
                 continue;
+            }
+            if let Some(other) = asked.iter().find(|order| order.position == wish.key) {
+                // Only one can be asked for at a time, and there is nothing left to change then.
+                let why = Some("All of the position is closed instead");
+                book.end_change(other.id, Progress::Failed, why, None, now())?;
             }
             let of = (wish.key.as_str(), COINS[wish.coin], wish.long);
             book.ask_by_rule(of, wish.change, now())?;
@@ -677,14 +803,24 @@ impl Trader {
             Some(position) if is_at_its_stop(position) => {
                 return Ok(Some("The price has reached the stop"));
             }
+            Some(position) if position.orders.iter().any(|order| order.pending.is_some()) => {
+                return Ok(Some("An order for what is there is changing"));
+            }
             _ => {}
         }
         let leverage = book.leverage()?;
         let wanted = seen.wants(&book)?[coin_of(&asked.symbol)?];
-        let wanted = wanted.may_become(if asked.long { 1.0 } else { -1.0 });
-        let has = position.map_or(0.0, |position| position.tokens * position.price);
-        if has + size > wanted * 1.02 + 1.0 || leverage.is_too_little(dollars, size) {
+        let goal = (wanted.bet * if asked.long { 1.0 } else { -1.0 }).max(0.0);
+        let becomes = size + position.map_or(0.0, |position| position.tokens * position.price);
+        let is_too_large = becomes > goal * 1.02 + 1.0 || becomes > wanted.most;
+        if is_too_large || leverage.is_too_little(dollars, size) {
             return Ok(Some("The rule wants less by now"));
+        }
+        // This one counts already. Others, or the owner, can have come first.
+        let bought = book.bought_since(now() - DAY_OF_BUYS)?;
+        let (buy, buys_a_day) = (self.limits.buy, self.limits.buys_a_day);
+        if dollars > buy + 0.01 || bought > buys_a_day + 0.01 {
+            return Ok(Some("It would buy for more than it may"));
         }
         if USDC.units(dollars) > seen.has.cash {
             return Ok(Some("The wallet does not have the dollars any more"));
@@ -711,15 +847,14 @@ impl Trader {
         share: f64,
         wanted: Wanted,
         done: bool,
-        (leverage, room): (Leverage, f64),
+        (leverage, borrowed, room): (Leverage, bool, f64),
     ) -> Option<Change> {
         let up = if position.long { 1.0 } else { -1.0 };
         if share * up <= 0.0 {
             return Some(Change::Close(1.0));
         }
         let stop = stop_of(position);
-        let borrows_too_much = leverage.is_too_little(position.behind(), position.size);
-        if is_at_its_stop(position) || borrows_too_much {
+        if is_at_its_stop(position) || !leverage.lets_stay(position, borrowed) {
             return Some(Change::Close(1.0));
         }
         // After it was added to, the old stop can be too far from the new entry.
@@ -740,7 +875,7 @@ impl Trader {
         } else {
             1.0 - wanted / size
         };
-        (part * size >= SMALLEST || !leverage.borrows()).then_some(Change::Close(part))
+        (part == 1.0 || part * size >= SMALLEST).then_some(Change::Close(part))
     }
 
     fn for_a_new_bet(
@@ -785,32 +920,27 @@ impl Trader {
     }
 
     /// An order of the rule that no keeper did. The dollars of an opening wait there until somebody
-    /// takes it back. A close whose position is over would wait for the next one.
-    pub(super) fn forgotten_order(&self, look: &Look) -> Result<Option<Step>> {
+    /// takes it back. A close or a stop whose position is over would wait for the next one. GMX removes
+    /// the stop itself, but not if it came only after the end.
+    pub(super) fn forgotten_orders(&self, look: &Look) -> Result<Vec<(Word, Change)>> {
         let placed = self.book().placed_changes()?;
-        let forgotten = placed.into_iter().find_map(|placed| {
+        let forgotten = placed.into_iter().filter_map(|placed| {
             let has_position = || {
                 let mut positions = look.positions.iter();
                 positions.any(|position| hex(&position.key) == placed.position)
             };
             // Closing again takes the old order back, if there is still something to close.
-            let is_ours = placed.by_rule
-                && match placed.change {
-                    Change::Open { .. } => true,
-                    Change::Close(_) => look.trouble.is_none() && !has_position(),
-                    _ => false,
-                };
-            placed
-                .order
-                .filter(|order| is_ours && look.is_expired(order))
+            let order = placed.order.filter(|_| placed.by_rule)?;
+            let is_over = || look.trouble.is_none() && !has_position();
+            let is_forgotten = match placed.change {
+                Change::Open { .. } => look.is_expired(&order),
+                Change::Close(_) => look.is_expired(&order) && is_over(),
+                Change::Stop(_) | Change::TakeProfit(_) => look.waits(&order) && is_over(),
+                _ => false,
+            };
+            is_forgotten.then_some((order, placed.change))
         });
-        Ok(forgotten.map(|order| Step {
-            why: "take back an order that GMX did not do".into(),
-            trade: None,
-            moment: None,
-            change: None,
-            action: gmx::take_back(order),
-        }))
+        Ok(forgotten.collect())
     }
 
     /// The next step to have enough ether for an order of the program, from the wallet's dollars.
@@ -878,6 +1008,7 @@ mod tests {
         let left = uint(left * 10u128.pow(30));
         let key: Word = key.try_into().unwrap();
         [
+            named("orderKey", [8; 32]),
             named("sizeInUsd", left),
             named("sizeDeltaUsd", uint(7)),
             named("positionKey", key),
@@ -1121,7 +1252,9 @@ mod tests {
         look.positions.clear();
         look.trouble = Some("the node does not answer".into());
         let look = Ok(look);
-        assert!(wallet.trader.count_bets(&mut seen, &look).is_err());
+        assert!((wallet.trader)
+            .count_bets(&mut seen, &look, &[], 9)
+            .is_err());
         assert!(
             !wallet
                 .trader
@@ -1147,7 +1280,7 @@ mod tests {
             (book.ask_by_rule(("0xbb", "BTC", false), Change::open(9.0), now())).unwrap();
             let id = book.changes(1).unwrap()[0].id;
             (book.end_change(id, Progress::Failed, None, None, now())).unwrap();
-            book.count_bet("0xbb", 9, 60, 9).unwrap();
+            book.count_bet("0xbb", 9, (60, 9), 9).unwrap();
         }
         let look = async || {
             let mut seen = wallet.trader.look(9).await.unwrap();
@@ -1155,7 +1288,7 @@ mod tests {
             let mut look = look.unwrap();
             look.trouble = Some("the node does not answer".into());
             let look = Ok(look);
-            let counted = wallet.trader.count_bets(&mut seen, &look).is_ok();
+            let counted = wallet.trader.count_bets(&mut seen, &look, &[], 9).is_ok();
             assert!(!counted);
             (wallet.trader)
                 .tend_positions(&mut seen, 9, look, counted)
@@ -1252,14 +1385,40 @@ mod tests {
             (chain.bet, chain.cash) = (Some(35), 15_000_000);
             (chain.block, chain.is_busy) = (chain.block + 1, true);
         }
+        // Its size says what became of it, so its stop waits for no note.
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.last().state, Progress::Done);
+        assert!(wallet.problem().contains("could not find out"));
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Stop(2_400.0));
+        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(35.0)]);
+
+        // While the node answers, its notes say who opened what is there. So the search goes on.
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        assert!(wallet.tend().await);
+        wallet.mined();
+        {
+            let mut chain = wallet.chain();
+            (chain.bet, chain.cash) = (Some(35), 15_000_000);
+            chain.block += 9 * DAY_OF_BLOCKS;
+        }
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.last().state, Progress::Placed);
+
+        // One of another size says nothing, and nobody asks for ever.
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        assert!(wallet.tend().await);
+        wallet.mined();
+        {
+            let mut chain = wallet.chain();
+            (chain.bet, chain.cash) = (Some(20), 15_000_000);
+            (chain.block, chain.is_busy) = (chain.block + 1, true);
+        }
         assert!(!wallet.tend().await);
         assert_eq!(wallet.last().state, Progress::Placed);
         wallet.asked_for_long();
         assert!(!wallet.tend().await);
         assert_eq!(wallet.last().state, Progress::Ended);
-        assert!(wallet.tend().await, "{}", wallet.problem());
-        assert_eq!(wallet.last().change, Change::Stop(2_400.0));
-        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(35.0)]);
     }
 
     #[tokio::test]
@@ -1270,12 +1429,11 @@ mod tests {
         wallet.asks(&key, Change::open(12.0));
         // Opened at $1,600, so its stop at $1,920 is behind.
         wallet.chain().entry = 1_600;
-        let sent = wallet.chain().sent.len();
-        assert!(!wallet.tend().await);
-        assert!(wallet.last().why.unwrap().contains("reached the stop"));
-        assert_eq!(wallet.chain().sent.len(), sent);
         assert!(wallet.tend().await, "{}", wallet.problem());
         assert_eq!(wallet.last().change, Change::Close(1.0));
+        let before = wallet.trader.book().changes(2).unwrap().remove(1);
+        assert_eq!(before.state, Progress::Failed);
+        assert!(before.why.unwrap().contains("made safer first"));
         wallet.mined();
         {
             let mut chain = wallet.chain();
@@ -1373,8 +1531,9 @@ mod tests {
         assert!(wallet.tend().await);
         wallet.chain().mines = false;
         let mut sent = wallet.trader.book().waiting().unwrap().unwrap();
-        // Some minutes ago, and its number is used.
-        (sent.at, sent.nonce) = (now() - PATIENCE - 1_000, 0);
+        // Its number is used for some minutes.
+        sent.nonce = 0;
+        wallet.trader.known().used = Some((sent.id, now() - PATIENCE - 1_000));
         wallet.trader.book().note("block", 9).unwrap();
         assert!(wallet.trader.settle(&sent).await.is_err());
         assert_eq!(wallet.last().state, Progress::Asked);
@@ -1393,7 +1552,8 @@ mod tests {
         assert!(wallet.tend().await);
         (wallet.chain().mines, wallet.chain().block) = (false, 12);
         let mut sent = wallet.trader.book().waiting().unwrap().unwrap();
-        (sent.at, sent.nonce) = (now() - 2 * PATIENCE_IF_USED, 0);
+        sent.nonce = 0;
+        wallet.trader.known().used = Some((sent.id, now() - PATIENCE_IF_USED - 1_000));
         wallet.trader.book().note("block", 15).unwrap();
         wallet.trader.settle(&sent).await.unwrap();
         assert_eq!(wallet.last().state, Progress::Failed);
@@ -1599,7 +1759,9 @@ mod tests {
         assert!(wallet.tend().await);
         wallet.mined();
         assert_eq!(wallet.bets().len(), 1);
+        made_smaller(&wallet, [3; 32], [8; 32]).await;
         wallet.chain().bet = Some(30);
+        wallet.chain().cash -= 15_000_000;
         wallet.wants(0.0);
         assert!(!wallet.tend().await);
         assert!(wallet.bets().is_empty());
@@ -1637,7 +1799,10 @@ mod tests {
         wallet.trader.allow_bets(false).unwrap();
         (sent.nonce, sent.hash) = (9, "0xbb".into());
         let late = wallet.trader.write_down(&sent, false).unwrap_err();
-        assert!(late.to_string().contains("may not bet any more"), "{late}");
+        assert!(
+            late.to_string().contains("what it may do has changed"),
+            "{late}"
+        );
         assert_eq!(wallet.trader.book().waiting().unwrap(), None);
         // The same when it may borrow less than the order does.
         let wallet = Pretend::for_bets(true, -1.0).await;
@@ -1667,7 +1832,7 @@ mod tests {
         let block = wallet.chain().block;
         let mut seen = trader.look(block).await.unwrap();
         let blind = Err(anyhow::anyhow!("GMX does not answer"));
-        assert!(trader.count_bets(&mut seen, &blind).is_err());
+        assert!(trader.count_bets(&mut seen, &blind, &[], 9).is_err());
         let look = |seen: &Seen| {
             let mut losses = 2;
             trader.book().note("highest", 80.0).unwrap();
@@ -1712,7 +1877,7 @@ mod tests {
         let block = wallet.chain().block;
         let mut seen = trader.look(block).await.unwrap();
         seen.prices[ETHER] = 3_600.0;
-        assert!(trader.count_bets(&mut seen, &blind).is_err());
+        assert!(trader.count_bets(&mut seen, &blind, &[], 9).is_err());
         let paid = trader.paid_for_ended(&seen, false, block).await.unwrap();
         assert_eq!(paid, [None, brought(28.0)]);
         assert!(!look(&seen, Ok(paid)));
@@ -2099,15 +2264,12 @@ mod tests {
         let wallet = Pretend::with_a_bet_and_its_stop(35).await;
         assert!(!wallet.tend().await, "{}", wallet.problem());
         // GMX pays $15 for a part of it, and says that $20 are left.
+        let key = from_hex(&wallet.bet_key().await).unwrap();
         wallet.ended(15).await;
         {
             let mut chain = wallet.chain();
             (chain.bet, chain.orders) = (Some(20), vec![(ORDER, true)]);
-            let key = chain.notes.last().unwrap()["data"].clone();
-            let was = hex(&uint(0));
-            let left = hex(&uint(20 * 10u128.pow(30)));
-            let data = key.as_str().unwrap().replacen(&was[2..], &left[2..], 1);
-            chain.notes.last_mut().unwrap()["data"] = data.into();
+            chain.notes.last_mut().unwrap()["data"] = hex(&gmx_position(&key, 20)).into();
         }
         wallet.tend().await;
         assert!(wallet.doubt.lock().unwrap().unsure.is_none());
@@ -2264,8 +2426,8 @@ mod tests {
             chain.stop = 1_889;
         }
         // GMX's size is a whole number here.
-        let whole = gmx::units_of_size(size as u128 as f64).to_string();
-        let changes = "UPDATE changes SET size = ?1 / 1e30";
+        let whole = (size as u128).to_string();
+        let changes = "UPDATE changes SET size = CAST(?1 AS REAL)";
         let book = wallet.trader.book();
         book.run(changes, &whole);
         drop(book);
@@ -2275,28 +2437,29 @@ mod tests {
     #[tokio::test]
     async fn more_than_the_wallet_is_a_long_with_little_behind_it_and_a_near_stop() {
         let wallet = with_a_long(1.5).await;
+        assert!(wallet.bets()[0].borrowed);
         let Change::Open { dollars, size } = wallet.last().change else {
             panic!("no opening")
         };
         assert!(
-            (dollars - 5.333).abs() < 0.001 && size == 43.0,
+            (dollars - 5.24).abs() < 0.01 && size == 42.0,
             "{dollars} {size}"
         );
         assert!(!wallet.tend().await, "{}", wallet.problem());
         assert_eq!(wallet.last().state, Progress::Done);
-        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(43.0)]);
-        // GMX closes it at 1,799.85. The stop is at 60% of the way there, and not at 1,600.
+        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(42.0)]);
+        // GMX closes it at 1,795.7. The stop is at 60% of the way there, and not at 1,600.
         assert!(wallet.tend().await, "{}", wallet.problem());
         let Change::Stop(stop) = wallet.last().change else {
             panic!("no stop")
         };
-        assert!((stop - 1_880.0).abs() < 1.0, "{stop}");
+        assert!((stop - 1_878.9).abs() < 1.0, "{stop}");
         assert_eq!(wallet.trader.view().leverage, 1.5);
         // Its value is what is behind it, and the rest of the wallet.
         assert!((wallet.trader.view().value - 70.0).abs() < 0.01);
         let held = &wallet.trader.view().held[ETHER];
         assert!(
-            (held.share - (20.0 + 43.0) / 70.0).abs() < 0.001,
+            (held.share - (20.0 + 42.0) / 70.0).abs() < 0.001,
             "{held:?}"
         );
     }
@@ -2328,12 +2491,10 @@ mod tests {
         let Change::Open { dollars, size } = asked.change else {
             panic!("{asked:?}")
         };
-        // $47 of the $50 are free. They carry 27.5 times as much, without the one that stays.
+        // $47 of the $50 are free, and carry all that it may: 25 times $53, less what it costs.
         assert!(!asked.long && dollars <= 47.0, "{asked:?}");
-        assert!(
-            (size - 46.0 * 27.5).abs() < 1.0 || (size - 53.0 * 25.0).abs() < 1.0,
-            "{size}"
-        );
+        let most = 53.0 * 25.0;
+        assert!(size > most * 0.95 && size < most * 0.98, "{size}");
     }
 
     #[tokio::test]
@@ -2356,7 +2517,7 @@ mod tests {
             let key = wallet.bets()[0].position.clone();
             let size = gmx::units_of_size(35.0);
             let mut book = wallet.trader.book();
-            book.count_bet(&key, size, 70, behind).unwrap();
+            book.count_bet(&key, size, (70, behind), 9).unwrap();
             book.decide(last_hour().unwrap(), &[("ETH", -0.25)])
                 .unwrap();
         };
@@ -2368,6 +2529,815 @@ mod tests {
         of(4_500_000);
         assert!(wallet.tend().await, "{}", wallet.problem());
         assert_eq!(wallet.last().change, Change::Close(1.0));
+    }
+
+    #[tokio::test]
+    async fn back_at_one_time_nothing_stays_borrowed() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await);
+        wallet.wants(-0.5);
+        wallet.trader.book().note_done("ETH").unwrap();
+        // What it costs to hold, for one that never borrowed.
+        let of = |behind: u128| {
+            wallet.chain().behind = Some(behind);
+            let (key, size) = (wallet.bets()[0].position.clone(), gmx::units_of_size(35.0));
+            let book = wallet.trader.book();
+            book.count_bet(&key, size, (70, behind), 9).unwrap();
+        };
+        of(30_000_000);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        assert!(!wallet.bets()[0].borrowed);
+        assert!(!wallet.trader.view().positions.unwrap()[0].borrows);
+        let borrowed = "UPDATE changes SET size = amount + ?1 WHERE kind = 'open'";
+        wallet.trader.book().run(borrowed, "0.5");
+        of(34_000_000);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        of(30_000_000);
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Close(1.0));
+        assert!(wallet.trader.view().positions.unwrap()[0].borrows);
+    }
+
+    /// A wallet that wants a short of $35, whose transaction never got to the chain.
+    async fn with_a_lost_opening() -> Pretend {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        wallet.chain().loses = true;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::open(35.0));
+
+        assert!(wallet.chain().sent.is_empty() && wallet.chain().lost.len() == 3);
+        wallet.chain().loses = false;
+        wallet
+    }
+
+    impl Pretend {
+        /// What waits, after a look at what became of it.
+        async fn settles(&self) -> Option<Sent> {
+            let waits = self.trader.book().waiting().unwrap().expect("one");
+            self.trader.settle(&waits).await.unwrap();
+            self.trader.book().waiting().unwrap()
+        }
+
+        /// As if all that waits had been signed this long ago.
+        fn ages(&self, by: i64) {
+            let at = (now() - by).to_string();
+            self.trader.book().run("UPDATE sent SET at = ?1", &at);
+            let change = "UPDATE changes SET asked_at = ?1, ended_at = ended_at - ended_at + ?1";
+            self.trader.book().run(change, &at);
+        }
+
+        fn first_signed(&self) -> String {
+            let waits = self.trader.book().waiting().unwrap();
+            waits.expect("one").raw
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opening_that_the_owner_does_not_allow_any_more_is_taken_back() {
+        let wallet = with_a_lost_opening().await;
+        let opening = wallet.first_signed();
+        wallet.trader.allow_bets(false).unwrap();
+        let waits = wallet.settles().await.expect("both can still come");
+        // Only the one that does nothing is sent, with the same number.
+        assert_eq!(wallet.chain().sent, [waits.instead[0].raw.clone()]);
+        let me = wallet.trader.me;
+        let nothing = Transaction {
+            nonce: waits.nonce,
+            gas: 0x10_0000 + 0x10_0000 / 3,
+            max_fee: wallet.chain().base_fee * 2,
+            action: Action {
+                to: me,
+                value: 0,
+                data: Vec::new(),
+            },
+        };
+        let nothing = nothing.sign(&wallet.trader.key).unwrap();
+        assert_eq!(waits.instead[0].raw, nothing.raw);
+        assert_ne!(waits.instead[0].raw, opening);
+        assert!(wallet.trader.book().bought_since(0).unwrap() > 0.0);
+        assert!(wallet.settles().await.is_none());
+        let last = wallet.last();
+        assert_eq!(last.state, Progress::Failed);
+        assert!(last.why.unwrap().contains("never will"));
+        assert_eq!(wallet.trader.book().bought_since(0).unwrap(), 0.0);
+        assert_eq!(wallet.trader.book().next_nonce().unwrap(), waits.nonce + 1);
+        assert!(!wallet.tend().await);
+        assert!(wallet.bets().is_empty());
+        assert!((wallet.trader.view().start - 70.0).abs() < 0.01);
+        // What the owner opens there afterwards is theirs, also when it is as large.
+        wallet.chain().bet = Some(35);
+        wallet.chain().cash -= 35_000_000;
+        assert!(!wallet.tend().await);
+        assert!(!wallet.trader.view().positions.unwrap()[0].by_rule);
+    }
+
+    #[tokio::test]
+    async fn one_that_is_being_taken_back_is_not_sent_again_after_another_yes() {
+        let wallet = with_a_lost_opening().await;
+        let opening = wallet.first_signed();
+        wallet.trader.allow_bets(false).unwrap();
+        wallet.chain().loses = true;
+        assert!(wallet.settles().await.is_some());
+        wallet.chain().loses = false;
+        wallet.trader.allow_bets(true).unwrap();
+        wallet.wants(-0.5);
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        assert!(wallet.trader.book().may_send(&waits).unwrap());
+        wallet.settles().await;
+        assert!(!wallet.chain().sent.contains(&opening));
+        assert!(wallet.chain().sent.contains(&waits.instead[0].raw));
+    }
+
+    #[tokio::test]
+    async fn an_opening_is_sent_only_once() {
+        for (age, waits) in [(LASTS - 9_000, true), (LASTS + 1_000, false)] {
+            let wallet = with_a_lost_opening().await;
+            let opening = wallet.first_signed();
+            wallet.ages(age);
+            let sent = wallet.settles().await.unwrap();
+            assert!(!wallet.chain().sent.contains(&opening));
+            assert_eq!(sent.instead.is_empty(), waits);
+        }
+        // An order that makes a position safer is for the prices of then too.
+        for (age, waits) in [(LASTS - 9_000, true), (LASTS + 1_000, false)] {
+            let wallet = Pretend::with_a_bet(35).await;
+            wallet.chain().loses = true;
+            assert!(wallet.tend().await, "{}", wallet.problem());
+            wallet.chain().loses = false;
+            let (stop, before) = (wallet.first_signed(), wallet.chain().sent.len());
+            wallet.ages(age);
+            let sent = wallet.settles().await.unwrap();
+            assert!(!wallet.chain().sent[before..].contains(&stop));
+            assert_eq!(sent.instead.is_empty(), waits);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opening_that_was_faster_than_what_takes_it_back_is_looked_after() {
+        let mut wallet = with_a_lost_opening().await;
+        let opening = wallet.first_signed();
+        wallet.trader.to_cash().unwrap();
+        // What takes it back gets lost too, and the program comes back after a crash.
+        wallet.chain().loses = true;
+        assert!(wallet.settles().await.is_some());
+        wallet.restart(true);
+        assert!(wallet.chain().sent.is_empty());
+        {
+            let mut chain = wallet.chain();
+            (chain.sent, chain.makes_orders, chain.loses) = (vec![opening], true, false);
+        }
+        assert!(wallet.settles().await.is_none());
+        let last = wallet.last();
+        assert_eq!((last.state, last.order), (Progress::Placed, Some(ORDER)));
+        wallet.executed();
+        {
+            let mut chain = wallet.chain();
+            (chain.bet, chain.cash, chain.stop) = (Some(35), chain.cash - 35_000_000, 2_400);
+        }
+        // It knows it, and closes it, because the owner wants cash.
+        wallet.tend().await;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Close(1.0));
+        assert!(wallet.trader.view().positions.unwrap()[0].by_rule);
+    }
+
+    #[tokio::test]
+    async fn what_takes_one_back_is_signed_again_when_the_network_costs_more() {
+        let wallet = with_a_lost_opening().await;
+        wallet.trader.allow_bets(false).unwrap();
+        wallet.chain().loses = true;
+        let first = wallet.settles().await.unwrap().instead;
+
+        assert_eq!(wallet.settles().await.unwrap().instead, first);
+        wallet.chain().base_fee *= 2;
+        assert_eq!(wallet.settles().await.unwrap().instead, first);
+        // It offers twice as much as it costs, and now that is not enough any more.
+        wallet.chain().base_fee += 2;
+        let both = wallet.settles().await.unwrap().instead;
+        assert_eq!((both.len(), &both[0].hash), (2, &first[0].hash));
+        // Any of them will do.
+        wallet.chain().sent = vec![both[1].raw.clone()];
+        assert!(wallet.settles().await.is_none());
+        assert_eq!(wallet.last().state, Progress::Failed);
+    }
+
+    #[tokio::test]
+    async fn what_takes_one_back_offers_no_more_than_the_wallet_has() {
+        let wallet = with_a_lost_opening().await;
+        wallet.trader.allow_bets(false).unwrap();
+        wallet.chain().loses = true;
+        let first = wallet.settles().await.unwrap().instead;
+        let most = |one: &Instead| u128::from(one.gas) * one.max_fee;
+        // The network was dear when it was signed, and the chain would never take it now.
+        wallet.chain().ether = most(&first[0]) / 4 * 3;
+        let both = wallet.settles().await.unwrap().instead;
+        assert_eq!(both.len(), 2);
+        assert!(most(&both[1]) <= wallet.chain().ether);
+        assert!(both[1].max_fee >= wallet.chain().base_fee);
+        assert_eq!(wallet.settles().await.unwrap().instead, both);
+
+        wallet.chain().ether = most(&first[0]) / 3;
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        let error = wallet.trader.settle(&waits).await.unwrap_err();
+        assert!(error.to_string().contains("too little ether"), "{error}");
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        assert_eq!(waits.instead, both);
+    }
+
+    #[tokio::test]
+    async fn one_that_waits_for_long_is_a_problem_whatever_the_node_says() {
+        let wallet = with_a_lost_opening().await;
+        wallet.ages(PATIENCE + 1_000);
+        wallet.chain().mines = false;
+        // It takes what takes it back, and the chain never has it.
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        let count = wallet.chain().sent.len();
+        let error = wallet.trader.settle(&waits).await.unwrap_err();
+        assert!(
+            error.to_string().contains("nothing takes it back"),
+            "{error}"
+        );
+        assert_eq!(wallet.chain().sent.len(), count + 1);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_takes_long_gets_no_opening_later() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        {
+            let mut chain = wallet.chain();
+            (chain.loses, chain.slow) = (true, Duration::from_millis(TRIES_FOR as u64 - 500));
+        }
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.chain().lost.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_number_that_the_owner_has_used_holds_up_nothing() {
+        let wallet = with_a_lost_opening().await;
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        wallet.trader.book().note("block", 3).unwrap();
+        let uses = |hash: &str| {
+            let mut chain = wallet.chain();
+            chain.sent = vec!["0x00".into()];
+            chain.last = Some((7, hash.to_owned()));
+        };
+        uses(&hex(&[0xab; 32]));
+        assert!(wallet.settles().await.is_some());
+        wallet.trader.known().used = Some((waits.id, now() - LASTS - 1_000));
+        // If it was this one, the node will still find its receipt.
+        uses(&waits.hash);
+        assert!(wallet.settles().await.is_some());
+        // That says nothing at all.
+        uses("0xab");
+        let error = wallet.trader.settle(&waits).await.unwrap_err();
+        assert!(error.to_string().contains("without its name"), "{error}");
+        uses(&hex(&[0xab; 32]));
+        assert!(wallet.settles().await.is_none());
+        assert_eq!(wallet.last().state, Progress::Failed);
+        assert_eq!(wallet.trader.book().bought_since(0).unwrap(), 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_that_leaves_out_the_order_is_asked_for_again() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        // It says that dollars moved, and nothing of the order.
+        assert!(wallet.settles().await.is_some());
+        assert!(wallet.trader.book().bought_since(0).unwrap() > 0.0);
+        wallet.chain().makes_orders = true;
+        assert!(wallet.settles().await.is_none());
+        assert_eq!(wallet.last().state, Progress::Placed);
+    }
+
+    #[tokio::test]
+    async fn while_one_waits_a_program_that_only_watches_decides_nothing() {
+        let mut wallet = Pretend::for_bets(true, -0.5).await;
+        wallet.chain().mines = false;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        wallet.restart(false);
+        {
+            // The position is there already, and the node does not say by which transaction.
+            let mut chain = wallet.chain();
+            (chain.sent, chain.bet, chain.cash) = (Vec::new(), Some(35), 15_000_000);
+        }
+        for _ in 0..3 {
+            wallet.trader.step(&mut Doubt::default()).await.unwrap();
+        }
+        assert_eq!(wallet.bets().len(), 1);
+        assert_eq!(wallet.last().state, Progress::Asked);
+        assert!(wallet.chain().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_change_of_its_stop_holds_up_no_end() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        let key = wallet.bet_key().await;
+        wallet.placed_at(Change::RemoveStop, &key, 5);
+        // A part has to wait for it.
+        wallet.wants(-0.2);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        wallet.trader.to_cash().unwrap();
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Close(1.0));
+
+        // The same for one that was only asked for yet, by the owner or by the rule.
+        for (by_rule, change) in [
+            (false, Change::TakeProfit(1_500.0)),
+            (true, Change::Stop(2_400.0)),
+        ] {
+            let wallet = Pretend::with_a_bet(35).await;
+            let key = wallet.bet_key().await;
+            if by_rule {
+                wallet.asks(&key, change);
+            } else {
+                let book = wallet.trader.book();
+                let of = (key.as_str(), "ETH", false);
+                book.ask_change(of, change, now()).unwrap();
+            }
+            wallet.trader.to_cash().unwrap();
+            assert!(wallet.tend().await, "{}", wallet.problem());
+            assert_eq!(wallet.last().change, Change::Close(1.0));
+            let before = wallet.trader.book().changes(2).unwrap().remove(1);
+            assert_eq!((before.change, before.state), (change, Progress::Failed));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_one_gets_its_stop_before_anything_else_is_done() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        wallet.mined();
+        wallet.executed();
+        {
+            let mut chain = wallet.chain();
+            (chain.bet, chain.cash, chain.stop) = (Some(35), 15_000_000, 2_400);
+        }
+        let mut doubt = Doubt::default();
+        assert_eq!(wallet.trader.step(&mut doubt).await.unwrap(), SOON);
+        assert_eq!(wallet.last().state, Progress::Done);
+        assert_eq!(wallet.trader.step(&mut doubt).await.unwrap(), SOON);
+        assert_eq!(wallet.last().change, Change::Stop(2_400.0));
+    }
+
+    /// As if this had failed so many times in the last minute.
+    fn fails(wallet: &Pretend, times: usize, why: &str) {
+        for _ in 0..times {
+            let sent = "INSERT INTO sent (at, why, value, nonce, hash, raw, state)
+                        VALUES (?1, 'a test', 0, 0, '', '', 'replaced')";
+            (wallet.trader.book()).run(sent, &(now() - 60_000).to_string());
+            (wallet.trader.book()).run("UPDATE sent SET why = ?1 WHERE why = 'a test'", why);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_makes_an_order_ready_does_not_hold_up_everything_for_ever() {
+        let why = "get ether ready for a change on GMX";
+        for (times, is_sent) in [(2, true), (3, false)] {
+            let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+            assert!(!wallet.tend().await, "{}", wallet.problem());
+            {
+                let mut chain = wallet.chain();
+                (chain.ether, chain.coins) = (LOW_ETHER / 2, KEEP_ETHER * 2);
+            }
+            wallet.trader.to_cash().unwrap();
+            fails(&wallet, times, why);
+            assert_eq!(wallet.tend().await, is_sent, "{}", wallet.problem());
+            assert_eq!(wallet.problem().contains(why), !is_sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_an_order_may_need_is_kept_also_for_the_owners_positions() {
+        for (bet, is_kept) in [(None, false), (Some(35), true)] {
+            let wallet = Pretend::for_bets(false, 0.0).await;
+            (wallet.chain().bet, wallet.chain().ether) = (bet, 3 * KEEP_ETHER);
+            wallet.tend().await;
+            let positions = wallet.trader.view().positions.unwrap();
+            assert_eq!(positions.len(), bet.iter().len());
+            let seen = wallet.trader.look(9).await.unwrap();
+            assert!(seen.bets.is_empty());
+            assert_eq!(wallet.trader.prepare(&seen).is_none(), is_kept);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_failed_before_the_owner_wants_cash_holds_up_no_sale() {
+        let wallet = Pretend::for_bets(false, 0.0).await;
+        (wallet.chain().coins, wallet.chain().ether) = (20_000_000_000_000_000, KEEP_ETHER);
+        fails(&wallet, 3, "let Uniswap take the USDC of the next swap");
+        wallet.trader.to_cash().unwrap();
+        let fails_with = async || {
+            let step = wallet.trader.step(&mut Doubt::default()).await;
+            step.unwrap_err().to_string()
+        };
+        // It gets as far as Uniswap, which is not there.
+        let why = fails_with().await;
+        assert!(why.contains("Uniswap pays"), "{why}");
+        // One for GMX does not count either, and its own do.
+        (wallet.trader.book()).run("UPDATE facts SET value = ?1 WHERE name = 'stopped_at'", "1");
+        assert!(fails_with().await.contains("3 transactions failed"));
+        (wallet.trader.book()).run("UPDATE sent SET why = ?1", "let GMX take the dollars");
+        let why = fails_with().await;
+        assert!(why.contains("Uniswap pays"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_receipt_of_another_transaction_says_nothing() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        wallet.chain().makes_orders = true;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        wallet.chain().mixes_up = true;
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        let error = wallet.trader.settle(&waits).await.unwrap_err();
+        assert!(error.to_string().contains("another transaction"), "{error}");
+        wallet.chain().mixes_up = false;
+        assert!(wallet.settles().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_while_its_number_is_used_and_nobody_knows_by_what() {
+        let wallet = with_a_lost_opening().await;
+        wallet.trader.allow_bets(false).unwrap();
+        // The node counts something, and has no receipt.
+        wallet.chain().sent.push("0x00".into());
+        wallet.ages(2 * PATIENCE_IF_USED);
+        let waits = wallet.settles().await.expect("nobody knows");
+        assert!(waits.instead.is_empty() && wallet.chain().sent.len() == 1);
+        // That counts from when it was first seen, and not from when it was signed.
+        let waited = |by: i64| wallet.trader.known().used = Some((waits.id, now() - by));
+        waited(LASTS + 1_000);
+        // GMX's notes say after a minute that it was this one.
+        let mut note = gmx_note("OrderCreated", &[]);
+        note["transactionHash"] = waits.hash.clone().into();
+        wallet.chain().notes = vec![note];
+        wallet.trader.book().note("block", 7).unwrap();
+        assert!(wallet.settles().await.is_none());
+        assert_eq!(wallet.last().order, Some(ORDER));
+    }
+
+    /// GMX's notes that somebody made the bet smaller, with an order that was made in the transaction
+    /// with this number.
+    async fn made_smaller(wallet: &Pretend, made_in: [u8; 32], order: Word) {
+        let key = from_hex(&wallet.bet_key().await).unwrap();
+        let mut chain = wallet.chain();
+        chain.block += 1;
+        let data = hex(&gmx_position(&key, 20)).replacen(&hex(&[8; 32])[2..], &hex(&order)[2..], 1);
+        let mut smaller = gmx_note("PositionDecrease", &from_hex(&data).unwrap());
+        let mut made = gmx_note("OrderCreated", &[]);
+        made["transactionHash"] = hex(&made_in).into();
+        made["topics"][2] = hex(&order).into();
+        for note in [&mut smaller, &mut made] {
+            note["blockNumber"] = format!("{:#x}", chain.block).into();
+        }
+        chain.notes.extend([smaller, made]);
+        (chain.bet, chain.behind) = (Some(20), Some(20_000_000));
+        chain.cash += 15_000_000;
+    }
+
+    #[tokio::test]
+    async fn one_that_gmx_makes_smaller_by_itself_stays_with_the_program() {
+        // GMX makes its own order in the transaction that carries it out. That of a person was there
+        // before, and one of the program is known.
+        for (made_in, order, is_own) in [
+            ([2; 32], [8; 32], true),
+            ([3; 32], [8; 32], false),
+            ([3; 32], ORDER, true),
+        ] {
+            let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+            assert!(!wallet.tend().await, "{}", wallet.problem());
+            made_smaller(&wallet, made_in, order).await;
+            wallet.tend().await;
+            assert_eq!(wallet.bets().len(), usize::from(is_own), "{order:?}");
+            let view = wallet.trader.view();
+            assert_eq!(view.positions.unwrap()[0].by_rule, is_own);
+            assert!((view.start - if is_own { 70.0 } else { 50.0 }).abs() < 1e-6);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_that_gmx_makes_smaller_before_anybody_has_seen_it_is_its_own_too() {
+        // And one that is not as it was opened, without any note of GMX, is the owner's after a while.
+        for has_note in [true, false] {
+            let wallet = Pretend::for_bets(true, -0.5).await;
+            assert!(wallet.tend().await);
+            wallet.mined();
+            wallet.executed();
+            wallet.chain().cash -= 35_000_000;
+            made_smaller(&wallet, [2; 32], [8; 32]).await;
+            if !has_note {
+                wallet.chain().notes.truncate(1);
+            }
+            // The first look finds out what became of the order, and comes after all of that.
+            assert!(!wallet.tend().await);
+            assert_eq!(wallet.last().state, Progress::Done);
+            wallet.chain().stop = 2_400;
+            assert!(wallet.tend().await, "{}", wallet.problem());
+            assert_eq!(wallet.last().change, Change::Stop(2_400.0));
+            assert_eq!(wallet.bets().len(), 1);
+            if has_note {
+                assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(20.0)]);
+                continue;
+            }
+            wallet.mined();
+            wallet.chain().orders = vec![(ORDER, true)];
+            wallet.chain().block += SOME_BLOCKS + 9;
+            assert!(!wallet.tend().await);
+            assert!(wallet.bets().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_opened_after_its_own_was_over_is_the_owners() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        // Its own stop closes it, and the owner opens a smaller one before the next look.
+        let key = from_hex(&wallet.bet_key().await).unwrap();
+        made_smaller(&wallet, [3; 32], ORDER).await;
+        let data = hex(&gmx_position(&key, 0));
+        let data = data.replacen(&hex(&[8; 32])[2..], &hex(&ORDER)[2..], 1);
+        for note in &mut wallet.chain().notes {
+            if note["topics"][1] == hex(&crate::chain::keccak(b"PositionDecrease")) {
+                note["data"] = data.clone().into();
+            }
+        }
+        wallet.tend().await;
+        assert!(wallet.bets().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmxs_notes_are_searched_from_where_it_was_last_as_it_should_be() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        // The program was down for four days, and it happened on the third.
+        wallet.chain().block += 2 * DAY_OF_BLOCKS + 9;
+        made_smaller(&wallet, [2; 32], [8; 32]).await;
+        wallet.chain().block += 2 * DAY_OF_BLOCKS;
+        wallet.tend().await;
+        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(20.0)]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_added_to_one_without_its_stop() {
+        let wallet = Pretend::with_a_bet_and_its_stop(25).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        wallet.wants(-0.5);
+        let key = wallet.bet_key().await;
+        wallet.asks(&key, Change::open(10.0));
+        // Also while nobody knows what the wallet has: then an opening only waits.
+        wallet.chain().orders.clear();
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert!(matches!(wallet.last().change, Change::Stop(_)));
+        let before = wallet.trader.book().changes(2).unwrap().remove(1);
+        assert_eq!(before.change, Change::open(10.0));
+        assert_eq!(before.state, Progress::Failed);
+    }
+
+    #[tokio::test]
+    async fn after_an_opening_that_nobody_knows_of_nothing_is_opened_for_a_day() {
+        let wallet = with_a_lost_opening().await;
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        wallet.chain().sent.push("0x00".into());
+        wallet.trader.known().used = Some((waits.id, now() - PATIENCE_IF_USED - 1_000));
+        assert!(wallet.settles().await.is_none());
+        // After ten minutes the wallet is counted again.
+        assert!(!wallet.tend().await);
+        let since = Instant::now().checked_sub(ASKS_FOR * 2).unwrap();
+        wallet.doubt.lock().unwrap().unsure = Some(since);
+        assert!(!wallet.tend().await);
+        wallet.wants(-0.5);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        assert!(wallet.doubt.lock().unwrap().unsure.is_none());
+        // GMX can have the order, so what comes of it is still its own.
+        let sizes = [0, gmx::units_of_size(35.0)];
+        assert_eq!(wallet.bets()[0].sizes, sizes);
+        // The day begins when it was given up, also if the program was away before.
+        let long_ago = (now() - DAY_OF_BUYS - 1_000).to_string();
+        (wallet.trader.book()).run("UPDATE sent SET at = ?1", &long_ago);
+        assert!(!wallet.tend().await);
+        assert_eq!(wallet.bets()[0].sizes, sizes);
+        wallet.ages(DAY_OF_BUYS + 1_000);
+        assert!(!wallet.tend().await);
+        assert!(wallet.bets().is_empty());
+        wallet.wants(-0.5);
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::open(35.0));
+        assert_eq!(wallet.trader.book().asked_changes().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_that_can_still_grow_keeps_both_sizes() {
+        let wallet = Pretend::with_a_bet_and_its_stop(25).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        wallet.wants(-0.9);
+        wallet.chain().loses = true;
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert!(matches!(wallet.last().change, Change::Open { .. }));
+        let waits = wallet.trader.book().waiting().unwrap().unwrap();
+        (wallet.trader.book().settle(&waits, End::Lost, 0.0, 9, None)).unwrap();
+        let sizes = wallet.bets()[0].sizes.clone();
+        assert!(sizes.len() > 1);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        assert_eq!(wallet.bets()[0].sizes, sizes);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_came_after_the_end_is_taken_back() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        (wallet.chain().bet, wallet.chain().cash) = (None, 50_000_000);
+        wallet.ended(35).await;
+        wallet.chain().orders = vec![(ORDER, true)];
+        // GMX needs some seconds for it, and asking again helps nobody.
+        wallet.chain().changes = vec![ORDER];
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        // Another one does not wait for that.
+        let other: Word = [6; 32];
+        let key = wallet.trader.book().changes(1).unwrap()[0].position.clone();
+        let renamed = "UPDATE changes SET gmx_order = ?1 WHERE kind = 'stop'";
+        (wallet.trader.book()).run(renamed, &hex(&other));
+        wallet.chain().orders.push((other, true));
+        wallet.chain().changes = vec![other];
+        wallet.placed_at(Change::TakeProfit(1_500.0), &key, 5);
+        let by_rule = "UPDATE changes SET by_rule = ?1 WHERE kind = 'take_profit'";
+        (wallet.trader.book()).run(by_rule, "1");
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.mined(), "take back an order that GMX did not do");
+        wallet.chain().orders.remove(0);
+        wallet.chain().changes.clear();
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.mined(), "take back an order that GMX did not do");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_added_while_an_order_for_it_changes() {
+        let wallet = Pretend::with_a_bet_and_its_stop(25).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        wallet.wants(-0.5);
+        let key = wallet.bet_key().await;
+        wallet.asks(&key, Change::open(10.0));
+        let asked = wallet.last();
+        let block = wallet.chain().block;
+        let seen = wallet.trader.look(block).await.unwrap();
+        let look = gmx::look(&wallet.trader.node, wallet.trader.me, &seen.prices, block);
+        let mut position = look.await.unwrap().positions.remove(0);
+        position.orders[0].pending = Some(gmx::Pending::Remove);
+        let trader = &wallet.trader;
+        let why = trader.is_no_longer_right(&asked, (10.0, 10.0), Some(&position), &seen);
+        assert!(why.unwrap().unwrap().contains("is changing"));
+    }
+
+    #[tokio::test]
+    async fn a_receipt_counts_whatever_the_node_says_about_the_number() {
+        let wallet = with_a_lost_opening().await;
+        wallet.trader.allow_bets(false).unwrap();
+        let mut waits = wallet.settles().await.expect("both can still come");
+        // This machine has the receipt, and counts like an hour ago. And it cannot say anything of the
+        // first one.
+        waits.nonce = 99;
+        wallet.chain().breaks_at = waits.hash.clone();
+        wallet.trader.settle(&waits).await.unwrap();
+        assert_eq!(wallet.last().state, Progress::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_receipt_that_leaves_something_out_is_none() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        assert!(wallet.tend().await);
+        wallet.chain().leaves_out = true;
+        let waits = wallet.settles().await.expect("no answer yet");
+        assert_eq!(wallet.last().state, Progress::Asked);
+        wallet.chain().leaves_out = false;
+        wallet.chain().makes_orders = true;
+        assert!(wallet.settles().await.is_none());
+        assert_eq!(wallet.last().state, Progress::Placed);
+
+        // A purchase has to say what arrived.
+        let receipt = serde_json::json!({
+            "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1", "blockNumber": "0x9",
+            "logs": [gmx_note("OrderCreated", &[])],
+        });
+        let mut without = receipt.clone();
+        without["logs"] = serde_json::json!([]);
+        let [receipt, without] = [receipt, without].map(|one| Receipt::read(&one).unwrap());
+        let mut sent = Sent {
+            trade: None,
+            change: None,
+            ..waits
+        };
+        let says_all = |sent: &Sent| wallet.trader.says_all(sent, &sent.hash, &receipt);
+        assert!(says_all(&sent));
+        // Also what only makes something ready leaves a note.
+        assert!(!wallet.trader.says_all(&sent, &sent.hash, &without));
+        sent.trade = Some(Trade {
+            symbol: "ETH".into(),
+            bought: true,
+            value: 20.0,
+        });
+        assert!(!says_all(&sent));
+    }
+
+    #[tokio::test]
+    async fn an_opening_is_not_tried_again_after_a_no() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        wallet.chain().loses = true;
+        let no = async {
+            while wallet.chain().lost.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            wallet.trader.allow_bets(false).unwrap();
+        };
+        let (sent, ()) = tokio::join!(wallet.tend(), no);
+        assert!(sent && wallet.chain().lost.len() == 1);
+    }
+
+    #[tokio::test]
+    async fn one_that_somebody_unknown_made_smaller_can_still_be_closed() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        made_smaller(&wallet, [2; 32], [8; 32]).await;
+        wallet.chain().is_busy = true;
+        // Nothing is added to it, but it ends with the yes of the owner.
+        wallet.wants(-0.72);
+        assert!(!wallet.tend().await, "{:?}", wallet.last());
+        assert!(wallet.trader.view().positions.unwrap()[0].by_rule);
+        wallet.trader.allow_bets(false).unwrap();
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert_eq!(wallet.last().change, Change::Close(1.0));
+    }
+
+    #[tokio::test]
+    async fn while_nobody_says_who_made_it_smaller_it_is_given_to_nobody() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await, "{}", wallet.problem());
+        made_smaller(&wallet, [2; 32], [8; 32]).await;
+        let notes = std::mem::take(&mut wallet.chain().notes);
+        wallet.wants(-0.72);
+        let count = async || {
+            let block = wallet.chain().block;
+            let mut seen = wallet.trader.look(block).await.unwrap();
+            let look = gmx::look(&wallet.trader.node, wallet.trader.me, &seen.prices, block).await;
+            let smaller = wallet.trader.who_made_smaller(&look, block).await;
+            (wallet.trader.count_bets(&mut seen, &look, &smaller, block)).is_ok()
+        };
+        assert!(!count().await);
+        assert_eq!(wallet.bets().len(), 1);
+        wallet.chain().notes = notes;
+        assert!(count().await);
+        assert_eq!(wallet.bets()[0].sizes, [gmx::units_of_size(20.0)]);
+        wallet.chain().block += DAY_OF_BLOCKS + 9;
+        assert!(count().await);
+        // What GMX did before the last look does not say who made it smaller again, also if another
+        // one was unclear since then.
+        wallet.trader.book().note("counted_at", 1).unwrap();
+        wallet.chain().bet = Some(10);
+        assert!(!count().await);
+        // After more than a day without an answer it is the owner's, also when the node gives none.
+        for note in &mut wallet.chain().notes {
+            note["data"] = hex(&from_hex(&wallet.bets()[0].position).unwrap()).into();
+        }
+        assert!(!count().await);
+        wallet.chain().notes.clear();
+        assert!(!count().await);
+        wallet.chain().is_busy = true;
+        assert!(!count().await);
+        wallet.chain().block += DAY_OF_BLOCKS + 9;
+        assert!(count().await);
+        assert!(wallet.bets().is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_that_has_become_larger_than_the_owner_allows() {
+        // All of it may be $43.33 by now. The rule itself would want a little more.
+        for (size, is_sent) in [(44.5, false), (43.0, true)] {
+            let wallet = Pretend::for_bets(false, 1.0).await;
+            wallet.trader.set_leverage(1.5).unwrap();
+            wallet.wants(1.0);
+            let key = long_key(&wallet).await;
+            let wish = Change::Open { dollars: 5.5, size };
+            {
+                let mut book = wallet.trader.book();
+                (book.ask_by_rule((&key, "ETH", true), wish, now())).unwrap();
+            }
+            assert_eq!(wallet.tend().await, is_sent, "{}", wallet.problem());
+            let last = wallet.last();
+            assert_eq!(last.state == Progress::Failed, !is_sent, "{last:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_limits_hold_also_when_something_else_was_bought_first() {
+        let wallet = Pretend::for_bets(true, -0.5).await;
+        let key = wallet.bet_key().await;
+        wallet.asks(&key, Change::open(35.0));
+        // Bought in between: with these $35 it is more than $100 in a day.
+        let bought = "INSERT INTO sent (at, why, symbol, bought, value, nonce, hash, raw, state)
+                      VALUES (?1, '', 'BTC', 1, 66.0, 1, '', '', 'worked')";
+        (wallet.trader.book()).run(bought, &(now() - DAY - 60_000).to_string());
+        assert!(!wallet.tend().await);
+        let last = wallet.last();
+        assert_eq!(last.state, Progress::Failed);
+        assert!(last.why.unwrap().contains("more than it may"));
     }
 
     #[tokio::test]
@@ -2387,7 +3357,7 @@ mod tests {
             let key = wallet.bets()[0].position.clone();
             let size = gmx::units_of_size(35.0);
             (wallet.trader.book())
-                .count_bet(&key, size, 70, 4_500_000)
+                .count_bet(&key, size, (70, 4_500_000), 9)
                 .unwrap();
         }
         let closes_a_part = || matches!(wallet.last().change, Change::Close(part) if part < 1.0);
@@ -2407,6 +3377,42 @@ mod tests {
             "{:?}",
             wallet.last()
         );
+    }
+
+    #[tokio::test]
+    async fn without_leverage_it_closes_one_part_for_a_decision_and_none_of_cents() {
+        let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+        assert!(!wallet.tend().await);
+        let closes_a_part = || matches!(wallet.last().change, Change::Close(part) if part < 1.0);
+        wallet.wants(-0.2);
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert!(closes_a_part(), "{:?}", wallet.last());
+        // GMX did it, and it is still as large. The next hour can make it smaller again.
+        let first = wallet.last().id;
+        let done = "UPDATE changes SET state = ?1 WHERE kind = 'close'";
+        wallet.mined();
+        wallet.trader.book().run(done, "done");
+        wallet.tend().await;
+        assert_eq!(wallet.last().id, first, "{:?}", wallet.last());
+        wallet.wants(-0.2);
+        assert!(wallet.tend().await, "{}", wallet.problem());
+        assert!(closes_a_part() && wallet.last().id > first);
+
+        let seen = wallet.trader.look(9).await.unwrap();
+        let look = gmx::look(&wallet.trader.node, wallet.trader.me, &seen.prices, 9).await;
+        let position = look.unwrap().positions.remove(0);
+        let part = |bet: f64| {
+            let wanted = Wanted {
+                bet,
+                most: f64::INFINITY,
+                ..Wanted::default()
+            };
+            let how = (Leverage::of(None), false, 50.0);
+            (wallet.trader).for_a_bet(&position, -0.5, wanted, false, how)
+        };
+        assert_eq!(part(-34.5), None);
+        assert!(matches!(part(-30.0), Some(Change::Close(part)) if part < 0.2));
+        assert_eq!(part(-0.0), Some(Change::Close(1.0)));
     }
 
     #[tokio::test]
@@ -2535,7 +3541,7 @@ mod tests {
         // It is counted at once, as a loss and not as money that the owner took.
         let view = wallet.trader.view();
         assert!(
-            (value - view.value - 4.333).abs() < 0.01,
+            (value - view.value - 4.24).abs() < 0.01,
             "{} {}",
             value,
             view.value

@@ -22,7 +22,7 @@ export function WalletTrader({ trader: { silence, report } }: { trader: Trader }
     <>
       <p>
         It trades on its own, by <a href={coinStrategyPath('wave')}>the wave</a>: only BTC and ETH
-        {borrows(report) || stillBorrows(report) ? '' : ', no loans'}.{' '}
+        {borrowsNothing(report) ? ', no loans' : ''}.{' '}
         {report?.may_bet
           ? 'When prices rise it holds plain coins. When they fall it opens shorts on GMX, half as large, each with a stop. '
           : 'It holds plain coins, and has no shorts. '}
@@ -102,13 +102,15 @@ const borrows = (report: WalletReport | null): report is WalletReport & { levera
 
 /** What its rule has on GMX that is larger than the dollars behind it, or about to be. */
 const stillBorrows = (report: WalletReport | null) =>
-  !!report?.positions?.some(
-    ({ by_rule, size, brings, gain }) => by_rule && size > 1.5 * (brings - gain),
-  ) ||
+  !!report?.positions?.some(({ borrows }) => borrows) ||
   !!report?.changes?.some(
     ({ by_rule, size, amount, state, gone }) =>
       by_rule && !gone && (state === 'asked' || state === 'placed') && (size ?? 0) > (amount ?? 0),
   );
+
+/** Only when it is known what it has on GMX. */
+const borrowsNothing = (report: WalletReport | null) =>
+  !!report?.positions && !report.positions_problem && !borrows(report) && !stillBorrows(report);
 
 function aim(part: number) {
   if (part === 0) return 'None';
@@ -226,7 +228,7 @@ function NoShorts({ report }: { report: WalletReport }) {
 const LEVELS: { times: number; year: number; fall: number; lost: number; after?: string }[] = [
   { times: 1, year: 0.25, fall: 0.13, lost: 0 },
   { times: 1.5, year: 0.33, fall: 0.18, lost: 0.1 },
-  { times: 2, year: 0.48, fall: 0.23, lost: 0.21 },
+  { times: 2, year: 0.45, fall: 0.23, lost: 0.21 },
   { times: 3, year: 0.44, fall: 0.48, lost: 0.92, after: 'about 5 months' },
   { times: 5, year: 0.45, fall: 0.54, lost: 1, after: 'about 2 months' },
   { times: 10, year: 0.33, fall: 0.85, lost: 1, after: 'about 2 weeks' },
@@ -275,7 +277,7 @@ function Leverage({ now, report }: { now: number; report: WalletReport }) {
       )}
       <p>
         This is real money. These are past prices, for a wallet of $5,000 with shorts. Below about
-        $300 the fees of GMX eat what leverage brings.
+        $300 the fees of GMX eat what leverage brings. Higher fees move that line up.
       </p>
       {wanted === PASSED && (
         <p>

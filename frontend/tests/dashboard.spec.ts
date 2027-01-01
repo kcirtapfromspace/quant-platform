@@ -1384,7 +1384,8 @@ test.describe('crypto', () => {
         { ...CHANGED, change: 'open', amount: 5.33, size: 43.33, by_rule: true, long: true },
       ],
     });
-    await open(page, '/crypto', { answers: { '/crypto': trader({ leverage: 1 }), [PATH]: borrowed } });
+    const nothing = trader({ leverage: 1, positions: [] });
+    await open(page, '/crypto', { answers: { '/crypto': nothing, [PATH]: borrowed } });
     const sent: unknown[] = [];
     page.on('request', (request) => {
       if (request.url().endsWith(PATH)) sent.push(request.postDataJSON());
@@ -1406,6 +1407,7 @@ test.describe('crypto', () => {
     await dialog.getByText('1.5x', { exact: true }).click();
     await expect(dialog).toContainText('but for one thing: GMX closed a small position');
     await dialog.getByText('2x', { exact: true }).click();
+    await expect(dialog).toContainText('2024 to 202645%');
     await expect(dialog).toContainText('It opens shorts only if you allow them too.');
     await dialog.getByRole('button', { name: 'Set 2x' }).click();
     await expect(dialog).toHaveCount(0);
@@ -1421,7 +1423,7 @@ test.describe('crypto', () => {
   });
 
   test('says that it still borrows until all of that is closed', async ({ page }) => {
-    const long = { ...ON_GMX, by_rule: true, size: 60, brings: 7, gain: 0, orders: [STOP] };
+    const long = { ...ON_GMX, by_rule: true, borrows: true, orders: [STOP] };
     const trader = (more: Partial<WalletReport>): Crypto => ({
       ...CRYPTO,
       trader: { silence: null, report: { ...WALLET_REPORT, leverage: 1, ...more } },
@@ -1431,9 +1433,14 @@ test.describe('crypto', () => {
     await expect(wallet).toContainText('it is closing what it still has borrowed on GMX');
     await expect(wallet).not.toContainText('no loans');
     // As much behind it as it is large is no loan.
-    const own = { ...long, size: 60, brings: 60 };
+    const own = { ...long, borrows: false };
     await open(page, '/crypto', { answers: { '/crypto': trader({ positions: [own] }) } });
     await expect(wallet).toContainText('no loans');
+    // While it cannot see what it has there, nobody knows.
+    for (const unseen of [{ positions: null }, { positions: [own], positions_problem: 'No answer' }]) {
+      await open(page, '/crypto', { answers: { '/crypto': trader(unseen) } });
+      await expect(wallet).toContainText('only BTC and ETH.');
+    }
     // With leverage, the end of its shorts is not the end of its positions there.
     const both = trader({ leverage: 2, may_bet: true });
     await open(page, '/crypto', { answers: { '/crypto': both } });

@@ -345,8 +345,12 @@ impl Node {
 
     /// The address of a node can hold a key, so errors do not repeat it.
     async fn ask(&self, method: &str, params: Value) -> Result<Value> {
+        self.ask_again_after(&[1, 3], method, params).await
+    }
+
+    async fn ask_again_after(&self, pauses: &[u64], method: &str, params: Value) -> Result<Value> {
         let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let mut pauses = [1, 3].into_iter();
+        let mut pauses = pauses.iter().copied();
         let answer = loop {
             let answer = self.http.post(&self.url).json(&request).send().await;
             let answer = (answer.map_err(reqwest::Error::without_url))
@@ -392,6 +396,51 @@ impl Node {
         Ok(quantity(&count)?.try_into()?)
     }
 
+    /// The transaction of an address with this number, and its block. Missing if it was not sent between
+    /// these two blocks.
+    pub async fn sent_by(
+        &self,
+        of: Address,
+        nonce: u64,
+        (mut before, mut after): (u64, u64),
+    ) -> Result<Option<(String, u64)>> {
+        let is_used = async |at: u64| -> Result<bool> {
+            let params = json!([of.to_string(), format!("{at:#x}")]);
+            let count = self.ask("eth_getTransactionCount", params).await?;
+            Ok(quantity(&count)? > nonce.into())
+        };
+        if is_used(before).await? || !is_used(after).await? {
+            return Ok(None);
+        }
+        while after - before > 1 {
+            let middle = before + (after - before) / 2;
+            if is_used(middle).await? {
+                after = middle;
+            } else {
+                before = middle;
+            }
+        }
+        let params = json!([format!("{after:#x}"), true]);
+        let block = self.ask("eth_getBlockByNumber", params).await?;
+        let all = block["transactions"].as_array();
+        let mut all = all
+            .context("the node sent a block without its transactions")?
+            .iter();
+        let found = all.find(|one| {
+            let by = one["from"].as_str().unwrap_or_default();
+            let is_it = quantity(&one["nonce"]).is_ok_and(|known| known == nonce.into());
+            is_it && by.eq_ignore_ascii_case(&of.to_string())
+        });
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        // Only a real one says that another one has the number.
+        let hash = found["hash"].as_str().unwrap_or_default();
+        let is_real = from_hex(hash).is_ok_and(|hash| hash.len() == 32);
+        ensure!(is_real, "the node sent a transaction without its name");
+        Ok(Some((hash.to_owned(), after)))
+    }
+
     /// Asks a contract without changing anything, and reads the first number of the answer.
     pub async fn read(&self, contract: Address, data: &[u8], at: Option<u64>) -> Result<u128> {
         number(&self.first_word(contract, data, at).await?)
@@ -430,7 +479,8 @@ impl Node {
             "fromBlock": format!("{from:#x}"), "toBlock": format!("{to:#x}"),
         }]);
         let notes = self.ask("eth_getLogs", params).await?;
-        Ok(notes.as_array().cloned().unwrap_or_default())
+        let notes = notes.as_array().cloned();
+        notes.context("the Arbitrum node sent no list of notes")
     }
 
     /// When a block was made, in seconds. This machine's clock may be wrong.
@@ -456,8 +506,10 @@ impl Node {
         Ok(quantity(&self.ask("eth_estimateGas", params).await?)?.try_into()?)
     }
 
+    /// Only once: before it is sent again somebody has to ask whether it still may be.
     pub async fn send(&self, raw: &str) -> Result<()> {
-        self.ask("eth_sendRawTransaction", json!([raw])).await?;
+        let send = "eth_sendRawTransaction";
+        self.ask_again_after(&[], send, json!([raw])).await?;
         Ok(())
     }
 
@@ -468,6 +520,11 @@ impl Node {
         if answer.is_null() || !answer["logs"].is_array() {
             return Ok(None);
         }
+        let of = answer["transactionHash"].as_str().unwrap_or_default();
+        ensure!(
+            of.eq_ignore_ascii_case(hash),
+            "the node sent the receipt of another transaction"
+        );
         Receipt::read(&answer).map(Some)
     }
 }

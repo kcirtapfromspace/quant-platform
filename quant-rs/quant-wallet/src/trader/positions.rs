@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use super::{moments::No, *};
+use super::{leverage::still_borrows, moments::No, *};
 use crate::{
-    book::{Asked, Progress},
+    book::{Asked, OwnBet, Progress},
     chain::hex,
     gmx::{Change, Kind, Look, Outcome, Pending, Position, Terms},
     prices::HOUR,
@@ -46,6 +46,11 @@ pub struct Known {
     /// By the number of the change: those whose order GMX does not have any more, until it is known
     /// what became of it. After a restart the search begins again.
     gone: HashMap<i64, Gone>,
+    /// The number of a transaction without a receipt, and when it was first known that the chain has it,
+    /// or another one in its place.
+    pub(super) used: Option<(i64, i64)>,
+    /// An opening of the rule was done since the last look.
+    pub(super) has_opened: bool,
 }
 
 struct Gone {
@@ -63,6 +68,8 @@ pub struct PositionView {
     pub key: String,
     /// It is a bet of the rule. All others are the owner's.
     pub by_rule: bool,
+    /// And the rule has borrowed something for it.
+    pub borrows: bool,
     pub symbol: String,
     pub long: bool,
     /// When it was opened, or added to for the last time, in milliseconds. The entry is the mean of
@@ -102,7 +109,7 @@ pub struct OrderView {
 }
 
 impl PositionView {
-    fn new(position: &Position, day: Option<f64>, by_rule: bool) -> Self {
+    fn new(position: &Position, day: Option<f64>, own: Option<&OwnBet>) -> Self {
         let order = |order: &gmx::Order| OrderView {
             kind: order.kind,
             price: order.price,
@@ -116,7 +123,8 @@ impl PositionView {
         };
         Self {
             key: hex(&position.key),
-            by_rule,
+            by_rule: own.is_some(),
+            borrows: own.is_some_and(|own| still_borrows(position, own.borrowed)),
             symbol: COINS[position.coin].into(),
             long: position.long,
             entered_at: position.entered_at * 1000,
@@ -246,7 +254,7 @@ impl Trader {
             return Ok(());
         }
         position.check(change).map_err(No::Refused)?;
-        self.set_apart(&mut seen)?;
+        self.tell_apart(&mut seen)?;
         let action = position.action(change, terms, base_fee);
         let ether = self.ether_for(&seen, action.value, base_fee);
         if let Ether::Short(why, _) | Ether::Dear(why) = ether {
@@ -350,7 +358,7 @@ impl Trader {
         match look {
             Ok(mut look) => {
                 troubles.push(self.note_orders(&look, block).err());
-                troubles.push(self.show_positions(&look).await.err());
+                troubles.push(self.show_positions(&look).err());
                 if may_send {
                     troubles.push(self.wish_for_bets(&look, seen, counted).err());
                     match self.next_change(&look, seen, counted).await {
@@ -361,7 +369,13 @@ impl Trader {
                 troubles.push(look.trouble.take().map(anyhow::Error::msg));
                 // The rest can wait for the next look, which comes soon then.
                 if !sent {
-                    troubles.push(self.follow_orders(seen).await.err());
+                    troubles.push(self.follow_orders(&look, seen).await.err());
+                    let learns = self.learn_normal_days(&look.positions);
+                    let is_urgent = self.known().has_opened;
+                    if !is_urgent && timeout(SEARCHES_FOR, learns).await.is_err() {
+                        warn!("the prices of the last days take too long");
+                    }
+                    troubles.push(self.show_positions(&look).err());
                 }
             }
             Err(error) => troubles.push(Some(error)),
@@ -406,14 +420,14 @@ impl Trader {
         }
     }
 
-    async fn show_positions(&self, look: &Look) -> Result<()> {
-        let days = self.normal_days(&look.positions).await;
+    fn show_positions(&self, look: &Look) -> Result<()> {
+        let days = self.known().days.map(|day| day.map(|(_, day)| day));
         let bets = self.book().bets()?;
         let shown = (look.positions.iter())
             .map(|position| {
                 let key = hex(&position.key);
-                let by_rule = bets.iter().any(|bet| bet.position == key);
-                PositionView::new(position, days[position.coin], by_rule)
+                let own = bets.iter().find(|bet| bet.position == key);
+                PositionView::new(position, days[position.coin], own)
             })
             .collect();
         self.change_view(|view| {
@@ -434,8 +448,8 @@ impl Trader {
         asked.retain(|asked| {
             counted || !asked.by_rule || !matches!(asked.change, Change::Open { .. })
         });
-        let forgotten = self.forgotten_order(look)?;
-        if look.positions.is_empty() && asked.is_empty() && forgotten.is_none() {
+        let forgotten = self.forgotten_orders(look)?;
+        if look.positions.is_empty() && asked.is_empty() && forgotten.is_empty() {
             return Ok(false);
         }
         let (terms, base_fee) = tokio::try_join!(self.terms(), self.node.base_fee())?;
@@ -455,7 +469,18 @@ impl Trader {
                 }
             }
         }
-        if let Some(step) = forgotten {
+        for (order, change) in forgotten {
+            // That takes GMX some seconds, or much longer if no keeper does it.
+            if change.waits() && gmx::is_changing(&self.node, order).await? {
+                continue;
+            }
+            let step = Step {
+                why: "take back an order that GMX did not do".into(),
+                trade: None,
+                moment: None,
+                change: None,
+                action: gmx::take_back(order, change, terms),
+            };
             self.send(step, seen, true).await?;
             return Ok(true);
         }
@@ -508,7 +533,7 @@ impl Trader {
                     self.fail(asked.id, why)?;
                     return Ok(false);
                 }
-                let failures = self.book().failed_since(now() - FAILURES_WITHIN)?;
+                let failures = self.book().failed_since(now() - FAILURES_WITHIN, false)?;
                 ensure!(
                     failures < MOST_FAILURES,
                     "{failures} transactions failed, so it opens nothing for some hours"
@@ -599,6 +624,17 @@ impl Trader {
         }
         // A wallet that is stopped, or on its way out, still closes a position.
         let leaving = !matches!(asked.change, Change::Open { .. });
+        if leaving && step.change.is_none() {
+            // What only makes it ready goes first each time, and could hold up the sales for ever.
+            let within = FAILURES_WITHIN_OUT;
+            let failures = self.book().failed_with(&step.why, now() - within)?;
+            ensure!(
+                failures < MOST_FAILURES,
+                "could not {} {failures} times within {} minutes, so it waits",
+                step.why,
+                within / 60_000
+            );
+        }
         self.send(step, seen, leaving).await?;
         Ok(true)
     }
@@ -638,8 +674,8 @@ impl Trader {
                     let why = "GMX's keepers did not do it within five minutes. Closing again \
                                takes the old order back";
                     // Until then a keeper can still do it.
-                    self.book().doubt_bet(placed.id)?;
-                    self.fail(placed.id, why)?;
+                    self.book()
+                        .end_in_doubt(placed.id, Progress::Failed, why, now())?;
                 }
             } else if block > placed.block {
                 let gone = || Gone {
@@ -653,9 +689,26 @@ impl Trader {
         Ok(())
     }
 
+    /// Whether the position has the size that this order gives it.
+    fn has_opened(&self, placed: &Asked, look: &Look) -> Result<bool> {
+        let Change::Open { size, .. } = placed.change else {
+            return Ok(false);
+        };
+        let bets = self.book().bets()?;
+        let bet = bets.iter().find(|bet| bet.position == placed.position);
+        let mut positions = look.positions.iter();
+        let position = positions.find(|position| hex(&position.key) == placed.position);
+        let Some((bet, position)) = bet.zip(position) else {
+            return Ok(false);
+        };
+        let more = gmx::units_of_size(size);
+        let is_new = (bet.sizes.iter()).any(|before| before + more == position.units);
+        Ok(placed.by_rule && is_new && !bet.sizes.contains(&position.units))
+    }
+
     /// Finds out what became of the orders that GMX does not have any more. The search goes on at
     /// the next look where it ends at this one.
-    async fn follow_orders(&self, seen: &Seen) -> Result<()> {
+    async fn follow_orders(&self, look: &Look, seen: &Seen) -> Result<()> {
         let placed = self.book().placed_changes()?;
         let mut gone: Vec<_> = {
             let known = self.known();
@@ -681,7 +734,19 @@ impl Trader {
             trouble.map_or(Ok(()), Err)
         };
         let done = timeout(SEARCHES_FOR, all).await;
-        done.context("the Arbitrum node takes too long to say what became of an order")?
+        let done = done.context("the Arbitrum node takes too long to say what became of an order");
+        let done = done.and_then(|done| done);
+        if done.is_err() {
+            // Without its stop a new position cannot wait until the node finds GMX's notes.
+            let placed = self.book().placed_changes()?;
+            for placed in placed {
+                let is_gone = self.known().gone.contains_key(&placed.id);
+                if is_gone && self.has_opened(&placed, look)? {
+                    self.note_end(&placed, Progress::Done, None, None)?;
+                }
+            }
+        }
+        done
     }
 
     /// Searches from the newest block back to the last one in which the order was seen.
@@ -744,8 +809,9 @@ impl Trader {
                 (Progress::Failed, Some(why), None)
             }
             None => {
-                self.book().doubt_bet(placed.id)?;
                 let why = "GMX does not have it any more. Its own page shows why";
+                self.book()
+                    .end_in_doubt(placed.id, Progress::Ended, why, now())?;
                 (Progress::Ended, Some(why.into()), None)
             }
         };
@@ -772,6 +838,8 @@ impl Trader {
         if placed.by_rule {
             // A new bet needs its stop now, and not at the next look.
             self.hurry.notify_one();
+            let opened = matches!(placed.change, Change::Open { .. }) && state == Progress::Done;
+            self.known().has_opened |= opened;
         }
         Ok(())
     }
@@ -805,7 +873,7 @@ impl Trader {
         }
     }
 
-    fn known(&self) -> MutexGuard<'_, Known> {
+    pub(super) fn known(&self) -> MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -821,7 +889,7 @@ impl Trader {
 
     /// How far each coin that has a position goes on a normal day. It changes slowly, so once in a
     /// day is enough. Without it there is no stop to suggest, and everything else works.
-    async fn normal_days(&self, positions: &[Position]) -> [Option<f64>; COINS.len()] {
+    async fn learn_normal_days(&self, positions: &[Position]) {
         let hour = now() / HOUR;
         for (coin, symbol) in COINS.into_iter().enumerate() {
             let known = self.known().days[coin];
@@ -837,7 +905,6 @@ impl Trader {
                 Err(error) => warn!("no normal day of {symbol}: {error:#}"),
             }
         }
-        self.known().days.map(|day| day.map(|(_, day)| day))
     }
 }
 
@@ -896,6 +963,22 @@ pub(in crate::trader) mod tests {
         refuses: u32,
         /// Transactions get into the chain.
         pub mines: bool,
+        /// They do not even get to it, and wait here.
+        pub loses: bool,
+        pub lost: Vec<String>,
+        /// So long it takes to take or to refuse one.
+        pub slow: Duration,
+        /// GMX is changing these orders.
+        pub changes: Vec<Word>,
+        /// It answers with the receipt of another transaction.
+        pub mixes_up: bool,
+        /// The transaction whose receipt it cannot give, and whether all receipts have no notes.
+        pub breaks_at: String,
+        pub leaves_out: bool,
+        /// The block of the last transaction of the wallet, and how it is called.
+        pub last: Option<(u64, String)>,
+        /// A transaction makes an order at GMX.
+        pub makes_orders: bool,
         pub ether: u128,
         /// In its smallest unit.
         pub cash: u128,
@@ -937,6 +1020,15 @@ pub(in crate::trader) mod tests {
             is_busy: false,
             refuses: 0,
             mines: true,
+            loses: false,
+            lost: Vec::new(),
+            slow: Duration::ZERO,
+            changes: Vec::new(),
+            mixes_up: false,
+            breaks_at: String::new(),
+            leaves_out: false,
+            last: None,
+            makes_orders: false,
             ether: 10_000_000_000_000_000,
             cash: 50_000_000,
             coins: 0,
@@ -980,11 +1072,32 @@ pub(in crate::trader) mod tests {
         let Ok(asked) = serde_json::from_slice::<Value>(&body.unwrap()) else {
             return fine(json!([]));
         };
+        if asked["method"] == "eth_sendRawTransaction" {
+            let slow = chain.lock().unwrap().slow;
+            tokio::time::sleep(slow).await;
+        }
         let mut chain = chain.lock().unwrap();
         let result = match asked["method"].as_str().unwrap() {
             "eth_blockNumber" => json!(format!("{:#x}", chain.block)),
             "eth_getBalance" => json!(format!("{:#x}", chain.ether)),
-            "eth_getTransactionCount" => json!(format!("{:#x}", 3 + chain.sent.len())),
+            "eth_getTransactionCount" => {
+                let at = asked["params"][1].as_str().unwrap();
+                let at = u64::from_str_radix(at.trim_start_matches("0x"), 16).ok();
+                let (at, last) = (at.unwrap_or(u64::MAX), chain.last.as_ref());
+                let is_later = last.is_some_and(|(block, _)| at < *block);
+                json!(format!(
+                    "{:#x}",
+                    3 + chain.sent.len() - usize::from(is_later)
+                ))
+            }
+            "eth_getBlockByNumber" if asked["params"][1] == true => {
+                let (block, hash) = chain.last.clone().unwrap();
+                assert_eq!(asked["params"][0], format!("{block:#x}"));
+                let nonce = format!("{:#x}", 2 + chain.sent.len());
+                let others = json!({ "from": MARKET.to_string(), "nonce": nonce, "hash": "0xee" });
+                let own = json!({ "from": me.to_string(), "nonce": nonce, "hash": hash });
+                json!({ "transactions": [others, own] })
+            }
             "eth_estimateGas" if chain.refuses > 0 => {
                 chain.refuses -= 1;
                 return fine(json!({ "error": { "message": "execution reverted" } }));
@@ -1013,18 +1126,46 @@ pub(in crate::trader) mod tests {
                 notes.retain(|note| (from..=to).contains(&of(&note["blockNumber"])));
                 json!(notes)
             }
-            "eth_getTransactionReceipt" if !chain.mines => Value::Null,
+            "eth_getTransactionReceipt" if asked["params"][0] == *chain.breaks_at => {
+                return fine(json!({ "error": { "message": "internal error" } }));
+            }
+            "eth_getTransactionReceipt" if !chain.mines || is_lost(&chain, &asked) => Value::Null,
+            "eth_getTransactionReceipt" if chain.mixes_up => json!({
+                "transactionHash": hex(&[0xee; 32]), "status": "0x0", "gasUsed": "0x1",
+                "effectiveGasPrice": "0x1", "blockNumber": "0x9", "logs": [],
+            }),
+            "eth_getTransactionReceipt" if chain.leaves_out => json!({
+                "transactionHash": asked["params"][0], "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1",
+                "blockNumber": "0x9", "logs": [],
+            }),
+            "eth_getTransactionReceipt" if chain.makes_orders => {
+                let mut note = gmx_note("OrderCreated", &[]);
+                note["topics"][3] = hex(&me.word()).into();
+                json!({
+                    "transactionHash": asked["params"][0],
+                    "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1",
+                    "blockNumber": "0x9", "logs": [note],
+                })
+            }
             "eth_getTransactionReceipt" => {
                 let transfer = hex(&keccak(b"Transfer(address,address,uint256)"));
+                let mut logs = vec![json!({
+                    "address": USDC.address.to_string(),
+                    "topics": [transfer, hex(&MARKET.word()), hex(&me.word())],
+                    "data": hex(&uint(chain.paid * 1_000_000)),
+                })];
+                let of_it = |note: &&Value| note["transactionHash"] == asked["params"][0];
+                logs.extend(chain.notes.iter().filter(of_it).cloned());
                 json!({
+                    "transactionHash": asked["params"][0],
                     "status": "0x1", "gasUsed": "0x1", "effectiveGasPrice": "0x1",
-                    "blockNumber": "0x9",
-                    "logs": [{
-                        "address": USDC.address.to_string(),
-                        "topics": [transfer, hex(&MARKET.word()), hex(&me.word())],
-                        "data": hex(&uint(chain.paid * 1_000_000)),
-                    }],
+                    "blockNumber": "0x9", "logs": logs,
                 })
+            }
+            "eth_sendRawTransaction" if chain.loses => {
+                let raw = asked["params"][0].as_str().unwrap().to_owned();
+                chain.lost.push(raw);
+                return fine(json!({ "error": { "code": 429, "message": "too many" } }));
             }
             "eth_sendRawTransaction" => {
                 let raw = asked["params"][0].as_str().unwrap().to_owned();
@@ -1038,6 +1179,13 @@ pub(in crate::trader) mod tests {
             }
         };
         fine(json!({ "result": result }))
+    }
+
+    /// Whether the transaction that is asked for never got to the chain.
+    fn is_lost(chain: &Chain, asked: &Value) -> bool {
+        let hash = |raw: &String| hex(&keccak(&from_hex(raw).unwrap()));
+        let mut lost = chain.lost.iter().filter(|raw| !chain.sent.contains(raw));
+        lost.any(|raw| asked["params"][0] == *hash(raw))
     }
 
     fn words(chain: &Chain, me: Address, to: &str, data: &[u8]) -> Vec<Word> {
@@ -1123,6 +1271,9 @@ pub(in crate::trader) mod tests {
             vec![uint(1)]
         } else if asks("router()") {
             vec![crate::gmx::TAKER.word()]
+        } else if asks("getPendingOrderChange(bytes32)") {
+            let changes = u128::from(chain.changes.iter().any(|order| data[4..36] == *order));
+            vec![uint(changes), uint(0), uint(0), uint(0), uint(0)]
         } else {
             vec![uint(0)]
         }
@@ -1144,7 +1295,7 @@ pub(in crate::trader) mod tests {
             hex(&look.await.unwrap().positions[0].key)
         }
 
-        async fn ask(&self, change: Change) -> Result<(), String> {
+        pub async fn ask(&self, change: Change) -> Result<(), String> {
             let key = self.key().await;
             match self.trader.change_position(&key, change).await {
                 Ok(()) => Ok(()),
@@ -1218,7 +1369,7 @@ pub(in crate::trader) mod tests {
             self.placed_at(change, "0xaa", 5);
         }
 
-        fn placed_at(&self, change: Change, position: &str, block: u64) {
+        pub fn placed_at(&self, change: Change, position: &str, block: u64) {
             let mut book = self.trader.book();
             book.ask_change((position, "ETH", true), change, now())
                 .unwrap();
@@ -1233,6 +1384,7 @@ pub(in crate::trader) mod tests {
                 nonce: 1,
                 hash: "0xaa".into(),
                 raw: "0x02".into(),
+                instead: Vec::new(),
             };
             book.note_sent(&sent).unwrap();
             let sent = book.waiting().unwrap().unwrap();
@@ -1249,6 +1401,7 @@ pub(in crate::trader) mod tests {
             [0; 32],
         ];
         json!({
+            "address": "0xc8ee91a54287db53897056e12d9819156d3822fb",
             "topics": topics.map(|topic| hex(&topic)),
             "data": hex(data),
             "transactionHash": hex(&[2; 32]),
@@ -1756,23 +1909,33 @@ pub(in crate::trader) mod tests {
     /// It was written down before a crash. Nobody knows whether it got out.
     #[tokio::test]
     async fn a_program_that_only_watches_follows_an_old_transaction_and_does_not_send_it() {
-        for (live, transactions) in [(true, 2), (false, 1)] {
+        for (live, transactions) in [(true, 1), (false, 0)] {
             let mut wallet = pretend(true).await;
-            wallet.chain().mines = false;
+            wallet.chain().loses = true;
             wallet.ask(Change::Close(1.0)).await.unwrap();
             assert!(wallet.tend().await);
-            assert_eq!(wallet.chain().sent.len(), 1);
+            assert!(wallet.chain().sent.is_empty());
 
+            wallet.chain().loses = false;
             wallet.restart(live);
             let sent = wallet.trader.book().waiting().unwrap().unwrap();
+            let long_ago = (now() - LASTS - 1_000).to_string();
+            (wallet.trader.book()).run("UPDATE sent SET at = ?1", &long_ago);
+            let sent = Sent {
+                at: now() - LASTS - 1_000,
+                ..sent
+            };
             wallet.trader.settle(&sent).await.unwrap();
             assert_eq!(wallet.chain().sent.len(), transactions, "live: {live}");
             assert!(wallet.trader.book().waiting().unwrap().is_some());
 
-            wallet.chain().mines = true;
+            {
+                let mut chain = wallet.chain();
+                (chain.sent, chain.makes_orders) = (vec![sent.raw.clone()], true);
+            }
             wallet.trader.settle(&sent).await.unwrap();
             assert!(wallet.trader.book().waiting().unwrap().is_none());
-            assert_eq!(wallet.chain().sent.len(), transactions);
+            assert_eq!(wallet.chain().sent.len(), 1);
         }
     }
 }

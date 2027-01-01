@@ -14,7 +14,7 @@ use quant_strategy::{
 };
 
 use super::{bets, Seen, Trader};
-use crate::book::Book;
+use crate::{book::Book, gmx::Position};
 
 /// GMX itself would allow more.
 pub const MOST: f64 = 25.0;
@@ -27,6 +27,15 @@ const TIMES_OF_ALL: f64 = 1.1;
 const ALWAYS_BEHIND: f64 = 1.0;
 /// A position with this many times more borrowed than the owner lets it now is closed.
 const TOO_MANY: f64 = 1.5;
+/// The same for one that was opened with borrowed money, once nothing may be borrowed any more. What
+/// it costs to open and to hold may be missing.
+const NOTHING_BORROWED: f64 = 1.05;
+/// What is opened stays this much below the largest that it may become, because prices move until
+/// GMX does it, and its keepers and the network want some ten cents for each order.
+const BELOW_THE_MOST: f64 = 0.98;
+/// GMX's fees to open and to close a position, of its size. The wallet's value loses both at once, and the
+/// more it may borrow, the more that makes of what is allowed.
+const FEES: f64 = 0.001;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Leverage(f64);
@@ -52,7 +61,7 @@ impl Wanted {
     /// How large a bet may be after an order that opens it or adds to it. `up` is 1 for a rising price
     /// and -1 for a falling one.
     pub fn may_become(&self, up: f64) -> f64 {
-        (self.bet * up).clamp(0.0, self.most)
+        (self.bet * up).clamp(0.0, self.most * BELOW_THE_MOST)
     }
 }
 
@@ -110,6 +119,12 @@ impl Leverage {
         size > behind * self.times() * TOO_MANY
     }
 
+    /// The same for a position that is there. `borrowed` says whether an order for it ever did.
+    pub fn lets_stay(self, position: &Position, borrowed: bool) -> bool {
+        let pays_back = !self.borrows() && still_borrows(position, borrowed);
+        !pays_back && !self.is_too_little(position.behind(), position.size)
+    }
+
     /// Splits what the rule wants into coins and bets. `shares` are of the wallet without borrowed
     /// money, and `free` is what the wallet has for them, in dollars.
     fn split(self, shares: [f64; COINS.len()], free: f64) -> [(f64, f64); COINS.len()] {
@@ -134,6 +149,12 @@ impl Leverage {
         let on_gmx = (on_gmx / rising).min(1.0 - in_coins);
         all_coins.map(|(rising, falling)| (rising * in_coins, rising * on_gmx + falling))
     }
+}
+
+/// Whether something is still borrowed for a position that an order with borrowed money opened or made
+/// larger.
+pub(super) fn still_borrows(position: &Position, borrowed: bool) -> bool {
+    borrowed && position.size > position.behind() * NOTHING_BORROWED
 }
 
 /// After the owner has changed the leverage it follows to this part of it, once.
@@ -165,6 +186,7 @@ impl Seen {
         let all = free * leverage.0;
         let held = |coin: usize| self.in_coin_by_the_rule(coin);
         let on_gmx = |coin: usize| self.bets.per_dollar(coin) * self.prices[coin];
+        let has_bets = (0..COINS.len()).any(|coin| on_gmx(coin) != 0.0);
         // All positions, with the coins that it will still buy.
         let altogether: f64 = (0..COINS.len())
             .map(|coin| held(coin).max(split[coin].0) + on_gmx(coin).abs())
@@ -174,14 +196,29 @@ impl Seen {
             let has = held + on_gmx;
             // A short that is too small to be opened in any other hour is not opened in this one.
             let is_small = on_gmx == 0.0 && shares[coin] < 0.0 && !wallet_is_far(shares[coin], 0.0);
-            let follows = adjusts && (shares[coin] - has / all).abs() > ADJUSTS_BY && !is_small;
+            // Less leverage does not leave them above the new limit for being near enough each.
+            let is_over = adjusts && leverage.borrows() && altogether > all * 1.02;
+            let (too_many, too_much) =
+                (is_over && held > coins, is_over && on_gmx.abs() > bet.abs());
+            let is_far = adjusts && (shares[coin] - has / all).abs() > ADJUSTS_BY;
+            let follows = (is_far || too_many || too_much) && !is_small;
             if !leverage.borrows() {
                 let (rising, falling) = (shares[coin].max(0.0), shares[coin].min(0.0));
+                // A short that has lost is larger than what is left of its dollars. Nothing is bought
+                // on top of that which makes all of them together more than the wallet.
+
+                let most = |has: f64| {
+                    if has_bets {
+                        (all - altogether + has).max(0.0)
+                    } else {
+                        f64::INFINITY
+                    }
+                };
                 return Wanted {
                     coin: coins,
                     bet,
-                    most: f64::INFINITY,
-                    most_coins: f64::INFINITY,
+                    most: most(on_gmx.abs()),
+                    most_coins: most(held.max(coins)),
                     coin_is_off: follows || wallet_is_off(rising, held / all),
                     bet_is_off: follows || wallet_is_off(falling, on_gmx / all),
                 };
@@ -195,10 +232,10 @@ impl Seen {
             Wanted {
                 coin: coins,
                 bet,
-                most: (all - altogether + on_gmx.abs()).max(0.0),
+                most: (all - altogether + on_gmx.abs()).max(0.0) / (1.0 + leverage.0 * FEES),
                 most_coins: (all - altogether + held.max(coins)).max(0.0),
-                coin_is_off: (is_off && !is_near(coins, held)) || coin_is_off,
-                bet_is_off: (is_off && !is_near(bet, on_gmx))
+                coin_is_off: (is_off && (too_many || !is_near(coins, held))) || coin_is_off,
+                bet_is_off: (is_off && (too_much || !is_near(bet, on_gmx)))
                     || wallet_is_far(bet / all, on_gmx / all),
             }
         }))
@@ -369,6 +406,63 @@ mod tests {
     }
 
     #[test]
+    fn less_leverage_makes_them_smaller_also_when_each_is_near_enough() {
+        // Two shorts of $80 in a wallet of $100, after the owner went from 2 to 1.5.
+        for (dollars, cash) in [(80.0, 82.0), (78.0, 82.0)] {
+            let has = ([0.0; 2], [-dollars, -dollars], cash);
+            let new = wants(1.5, true, [-0.5, -0.5], has);
+            assert!(new.iter().all(|wanted| wanted.bet_is_off), "{new:?}");
+            // In all other hours that is not worth an order.
+            let later = wants(1.5, false, [-0.5, -0.5], has);
+            assert!(!later.iter().any(|wanted| wanted.bet_is_off), "{later:?}");
+        }
+    }
+
+    #[test]
+    fn without_leverage_nothing_is_bought_on_top_of_a_short_that_has_lost() {
+        // The short is $29.50 by now, in a wallet of $45.50, and too near to what it should be to
+        // change. The coins may only fill up the rest.
+        let has = ([0.0, 2.4], [-29.5, 0.0], 13.6);
+        let wanted = wants(1.0, false, [-0.5, 0.5], has);
+        assert!(!wanted[0].bet_is_off && wanted[1].coin_is_off, "{wanted:?}");
+        assert!((wanted[1].most_coins - 16.0).abs() < 0.01, "{wanted:?}");
+        assert!(wanted[0].may_become(-1.0) < 29.5, "{wanted:?}");
+    }
+
+    #[test]
+    fn less_leverage_sells_coins_too() {
+        // $300, after the owner went from 2 to 1.5: $20 too much in coins, which is near enough.
+        let behind = Leverage(1.5).behind(225.0);
+        let has = (
+            [245.0, 2.4],
+            [0.0, -225.0],
+            (300.0 - 247.4 - behind).max(0.0),
+        );
+        let new = wants(1.5, true, [0.5, -0.5], has);
+        assert!(new[0].coin_is_off, "{new:?}");
+        let later = wants(1.5, false, [0.5, -0.5], has);
+        assert!(!later[0].coin_is_off, "{later:?}");
+    }
+
+    #[test]
+    fn a_little_stays_free_below_the_limit() {
+        let wanted = Wanted {
+            bet: -90.0,
+            most: 50.0,
+            ..Wanted::default()
+        };
+        assert_eq!(
+            (wanted.may_become(-1.0), wanted.may_become(1.0)),
+            (49.0, 0.0)
+        );
+        let wanted = Wanted {
+            most: f64::INFINITY,
+            ..wanted
+        };
+        assert_eq!(wanted.may_become(-1.0), 90.0);
+    }
+
+    #[test]
     fn what_an_order_costs_asks_for_no_other_order() {
         // Its long on GMX is there, and the coins are not. Fees made the wallet a little smaller.
         for (times, lost) in [(5.0, 0.3), (10.0, 0.3), (25.0, 0.5)] {
@@ -398,9 +492,12 @@ mod tests {
         assert!(wanted[1].bet > wanted[1].most, "{wanted:?}");
         // Neither do the coins that come after it.
         assert!(wanted[1].most_coins <= 250.0, "{wanted:?}");
-        let all = 250.0 + wanted[1].coin + wanted[1].most;
-        assert!((all - 500.0).abs() < 1e-6, "{all}");
-        assert_eq!(wanted[1].may_become(1.0), wanted[1].most);
+        // GMX's fees for it make the wallet smaller, and with it what is allowed.
+        let (coins, most) = (wanted[1].coin, wanted[1].most);
+        let all = 250.0 + coins + most;
+        let allowed = 5.0 * (100.0 - most * FEES);
+        assert!((all - allowed).abs() < 1e-6, "{all} {allowed}");
+        assert_eq!(wanted[1].may_become(1.0), wanted[1].most * BELOW_THE_MOST);
         assert_eq!(wanted[1].may_become(-1.0), 0.0);
         // All of what it wants of the other coin fits into the dollars, but not under the limit.
         let has = ([0.0, 2.4], [-45.0, 0.0], 52.1);
