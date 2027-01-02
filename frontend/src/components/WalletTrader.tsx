@@ -12,6 +12,7 @@ import { moment, money, share } from '../lib/format';
 import { coinStrategyPath } from '../pages';
 import { Choice } from './Choice';
 import { ConfirmButton } from './ConfirmButton';
+import { NewPositionOdds } from './Crowd';
 import { Gain } from './Gain';
 import { StaysOpen } from './WalletPositions';
 import { WarningIcon } from './WarningIcon';
@@ -275,9 +276,11 @@ function Leverage({ now, report }: { now: number; report: WalletReport }) {
           </div>
         </dl>
       )}
+      <NewPositionOdds leverage={wanted} report={report} />
       <p>
-        This is real money. These are past prices, for a wallet of $5,000 with shorts. Below about
-        $300 the fees of GMX eat what leverage brings. Higher fees move that line up.
+        This is real money. The growth and the falls are from past prices, for a wallet of $5,000
+        with shorts. Below about $300 the fees of GMX eat what leverage brings. Higher fees move that
+        line up.
       </p>
       {wanted === PASSED && (
         <p>

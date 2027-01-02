@@ -173,6 +173,7 @@ async function open(page: Page, path: string, answers: Record<string, Answer> = 
       '/dydx/preview': PREVIEW,
       '/crypto': NO_CRYPTO,
       '/crypto/stops': {},
+      '/crypto/odds': [],
       '/crypto/strategies/trades': {},
       '/crypto/balances/dydx': NO_BALANCES,
     };

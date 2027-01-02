@@ -323,6 +323,27 @@ a way around its rules on where people live. If dYdX refuses to answer, the page
 | `DYDX_START` | `5000` | Play money of a new account. |
 | `DYDX_MAX_LEVERAGE` | `10` | The highest leverage. A market can allow less. |
 
+### What the crowd expects
+
+Next to each position on GMX, and where the leverage of the real wallet is chosen, the Crypto page says
+how likely the price is to reach the stop and the price at which GMX closes the position before the
+month is over. These are the odds of the monthly questions "What price will Bitcoin hit?" and "What
+price will Ethereum hit?" at Polymarket, where people bet money on the answer.
+
+- Between two prices that one can bet on, the chance follows from how far a price without direction
+  gets in the time that is left. Beyond the last one the page says "below" its chance.
+- In the last three days of a month the questions about the next one are used, once there are any.
+- **How good they are:** 2,388 such odds from 26 months until November 2026 were about right. Of what
+  they called 9%, 22%, 39% and 80% likely, 8%, 18%, 44% and 76% came true. In the first four days of a
+  month they were somewhat too low: 60% came true in 70% of cases. Betting a simple formula against them
+  lost money, so they are no source of gains.
+- They are only shown. No program trades on them. A rule often closes a position sooner, so its own
+  chance to reach the stop is smaller.
+
+It is off until `CROWD_ODDS` is `direct`. `quant-api` then asks `gamma-api.polymarket.com` without any
+proxy, at most every two minutes, and only while somebody looks at the page. Odds older than an hour
+are not shown.
+
 ### A real wallet
 
 `quant-wallet` trades one wallet on Arbitrum with real money, by the rule `wallet_shares` in

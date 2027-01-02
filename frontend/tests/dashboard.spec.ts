@@ -21,6 +21,7 @@ import type {
   Worth,
 } from '../src/lib/crypto';
 import type { Dydx } from '../src/lib/dydx';
+import type { Odds } from '../src/lib/odds';
 import type { Bar, LivePrice, Quote, RiskSnapshot, Signal } from '../src/lib/queries';
 import type { Book, Strategy, StrategyResults } from '../src/lib/strategies';
 import { LOGGED_OUT } from './etradeData';
@@ -656,6 +657,8 @@ const ANSWERS: Record<string, unknown> = {
   '/crypto': CRYPTO,
   '/crypto/preview': PREVIEW,
   '/crypto/stops': {},
+  // A server that does not ask for them.
+  '/crypto/odds': null,
   '/crypto/strategies/trades': {},
   '/dydx': NO_DYDX,
   '/strategies': [],
@@ -1420,6 +1423,106 @@ test.describe('crypto', () => {
     );
     await wallet.getByRole('button', { name: 'Wallet to cash' }).click();
     await expect(dialog).toContainText('Positions that its rule has opened on GMX are closed too');
+  });
+
+  test.describe('what people bet', () => {
+    const ETH: Odds = {
+      symbol: 'ETH',
+      // Midnight in New York, when January is over.
+      ends: Date.UTC(2027, 1, 1, 5),
+      at: LAST_DAY,
+      up: [{ price: 1_800, chance: 0.4 }],
+      down: [
+        { price: 1_500, chance: 0.5 },
+        { price: 1_300, chance: 0.1 },
+      ],
+    };
+    const BTC: Odds = {
+      ...ETH,
+      symbol: 'BTC',
+      up: [
+        { price: 50_000, chance: 0.99 },
+        { price: 54_000, chance: 0.5 },
+        { price: 60_000, chance: 0.2 },
+      ],
+      down: [{ price: 46_000, chance: 0.3 }],
+    };
+    const wallet = (more: Partial<WalletReport>): Crypto => ({
+      ...CRYPTO,
+      trader: { silence: null, report: { ...WALLET_REPORT, ...more } },
+    });
+
+    test('says how likely a position is to reach its stop and its end', async ({ page }) => {
+      const long = { ...ON_GMX, by_rule: true, liquidation: 1_400, orders: [STOP] };
+      const stop = { ...STOP, price: 1_800 };
+      const positions = [
+        long,
+        { ...ON_GMX, key: '0xbb', long: false, liquidation: 1_900, orders: [stop] },
+        // The price has passed this stop, and only the nearest one that works counts.
+        {
+          ...ON_GMX,
+          key: '0xcc',
+          symbol: 'BTC',
+          price: 47_000,
+          liquidation: null,
+          orders: [
+            { ...STOP, price: 47_100 },
+            { ...STOP, price: 46_500 },
+          ],
+        },
+      ];
+      const answers = { '/crypto': wallet({ positions }), '/crypto/odds': [ETH, BTC] };
+      await open(page, '/crypto', { answers });
+      const of = (name: string) => page.getByRole('group', { name: `${name} on GMX` });
+      await expect(of('ETH long')).toContainText('Chance to reach the stop by 31 Jan74%');
+      await expect(of('ETH long')).toContainText('Chance to reach GMX’s limit by 31 Jan25%');
+      await expect(of('ETH short')).toContainText('Chance to reach the stop by 31 Jan40%');
+      // Nobody bets on a price that is so far away.
+      await expect(of('ETH short')).toContainText('GMX’s limit by 31 Janbelow 40%');
+      await expect(of('BTC long')).toContainText('by 31 JanIt is there now');
+      await expect(of('BTC long')).not.toContainText('GMX’s limit by');
+      await expect(page.getByText('the odds at Polymarket')).toContainText('The rule often closes');
+    });
+
+    test('says so when there are no odds, and nothing when nobody asks for them', async ({
+      page,
+    }) => {
+      const answers = { '/crypto': wallet({ positions: [{ ...ON_GMX, orders: [STOP] }] }) };
+      const position = page.getByRole('group', { name: 'ETH long on GMX' });
+      await open(page, '/crypto', { answers: { ...answers, '/crypto/odds': [BTC] } });
+      await expect(position).toContainText('Chance to reach the stopNo odds now');
+      await open(page, '/crypto', { answers });
+      await expect(position).toContainText('Take-profit');
+      await expect(page.getByRole('main')).not.toContainText(/Chance|Polymarket/);
+    });
+
+    test('shows the chances of a new position for each leverage', async ({ page }) => {
+      const answers = {
+        '/crypto': wallet({ leverage: 1, may_bet: true, positions: [] }),
+        '/crypto/odds': [BTC],
+      };
+      await open(page, '/crypto', { answers });
+      await page.locator('.account').getByRole('button', { name: 'Leverage: 1x' }).click();
+      const dialog = page.getByRole('dialog');
+      const table = dialog.getByRole('region', { name: 'Chances of a position' });
+      // Without borrowed money only shorts are on GMX. Their stop is 20% away.
+      await expect(table.getByRole('row')).toHaveText([
+        /Opened now.*Its stop.*GMX’s limit/,
+        'BTC shortbelow 20%at 60,360below 20%at 99,695',
+      ]);
+      await expect(dialog).toContainText('by 31 Jan. These are the odds at Polymarket');
+      await dialog.getByText('10x', { exact: true }).click();
+      await expect(table.getByRole('row')).toHaveText([
+        /Opened now/,
+        'BTC long53%at 47,673below 30%at 45,921',
+        'BTC short63%at 52,92746%at 54,679',
+      ]);
+      const { violations } = await new AxeBuilder({ page }).analyze();
+      expect(violations).toEqual([]);
+      await page.setViewportSize({ width: 390, height: 800 });
+      expect(await page.evaluate(() => document.body.scrollWidth <= innerWidth)).toBe(true);
+      expect(await table.evaluate((box) => box.scrollWidth <= box.clientWidth)).toBe(true);
+    });
   });
 
   test('says that it still borrows until all of that is closed', async ({ page }) => {

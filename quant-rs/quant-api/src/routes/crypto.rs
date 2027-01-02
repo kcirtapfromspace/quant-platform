@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     balances::{History, Range},
+    crowd::Odds,
     crypto::{guards::StopWish, AimWish, CryptoView, HourBar, OpenRequest, Plan, Preview, Records},
     error::{ApiError, ApiResult},
     gmx::Candle,
@@ -62,6 +63,12 @@ pub async fn get_balances(
 pub async fn get_stops(State(state): State<Arc<AppState>>) -> ApiResult<impl IntoResponse> {
     let read = move || state.balances.stops();
     Ok(Json(tokio::task::spawn_blocking(read).await??))
+}
+
+/// How likely BTC and ETH are to reach certain prices, by what people bet. Null when this server does
+/// not ask for that.
+pub async fn get_odds(State(state): State<Arc<AppState>>) -> Json<Option<Vec<Odds>>> {
+    Json(state.crowd.odds().await)
 }
 
 /// What a trade would get now. Changes nothing.

@@ -45,6 +45,13 @@ export const day = (value: string | number) =>
   shortDay.format(typeof value === 'number' ? value * 1000 : Date.parse(value));
 /** "Friday 27 March" */
 export const weekday = (date: string) => longDay.format(Date.parse(date));
+const newYorkDate = new Intl.DateTimeFormat('en-GB', {
+  day: 'numeric',
+  month: 'short',
+  timeZone: 'America/New_York',
+});
+/** The last day in New York before a moment in milliseconds: "31 Jan" */
+export const dayBefore = (time: number) => newYorkDate.format(time - 1);
 /** A moment in milliseconds, in local time: "1 Apr 2026, 20:36" and "1 Apr 2026" */
 export const moment = (time: number) => minute.format(time);
 export const dayOf = (time: number) => localDay.format(time);

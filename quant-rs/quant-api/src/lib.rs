@@ -14,6 +14,7 @@ pub mod alpaca;
 pub mod auth;
 pub mod balances;
 pub mod controls;
+pub mod crowd;
 pub mod crypto;
 pub mod dydx;
 pub mod error;
@@ -65,6 +66,8 @@ pub struct AppState {
     pub crypto: crypto::Crypto,
     /// The paper account at dYdX's prices. Empty unless [`dydx::start`] was called.
     pub dydx: dydx::Dydx,
+    /// What people bet that BTC and ETH will reach. Empty unless [`crowd::start`] was called.
+    pub crowd: crowd::Crowd,
     /// What the crypto accounts were worth. Empty unless [`balances::start`] was called.
     pub balances: balances::Balances,
     /// Chances for BTC and ETH, from before the outcome. Empty unless [`forecasts::start`] was called.
@@ -114,6 +117,7 @@ impl AppState {
             live: live::Live::default(),
             crypto: crypto::Crypto::default(),
             dydx: dydx::Dydx::default(),
+            crowd: crowd::Crowd::default(),
             balances: balances::Balances::default(),
             forecasts: forecasts::Forecasts::default(),
             controls: controls::Controls::default(),
@@ -183,6 +187,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/crypto/wallets/{id}/remove", post(routes::wallets::remove))
         .route("/crypto/stops", get(routes::crypto::get_stops))
         .route("/crypto/forecasts", get(routes::forecasts::get_forecasts))
+        .route("/crypto/odds", get(routes::crypto::get_odds))
         .route(
             "/crypto/moments/{id}/take",
             post(routes::crypto::take_moment),

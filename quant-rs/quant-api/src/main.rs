@@ -11,11 +11,11 @@ use anyhow::Context;
 use clap::{Parser, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
-/// Where the prices of dYdX come from.
+/// Where something comes from that this server may ask another one for.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum DydxMarketData {
+enum Source {
     Off,
-    /// From dYdX itself, without a proxy.
+    /// From there itself, without a proxy.
     Direct,
 }
 
@@ -94,7 +94,7 @@ struct Cli {
     /// "direct" starts the paper account at dYdX's prices, which asks dYdX directly and never through a
     /// proxy. Its file is dydx.db, next to the one of the paper account for crypto.
     #[arg(long, env = "DYDX_MARKET_DATA", value_enum, default_value = "off")]
-    dydx_market_data: DydxMarketData,
+    dydx_market_data: Source,
 
     /// Dollars of play money in a new account at dYdX's prices.
     #[arg(long, env = "DYDX_START", default_value = "5000")]
@@ -103,6 +103,11 @@ struct Cli {
     /// The highest leverage that the account at dYdX's prices allows.
     #[arg(long, env = "DYDX_MAX_LEVERAGE", default_value = "10")]
     dydx_max_leverage: f64,
+
+    /// "direct" shows what people bet at Polymarket that BTC and ETH will reach. It is asked directly
+    /// and never through a proxy.
+    #[arg(long, env = "CROWD_ODDS", value_enum, default_value = "off")]
+    crowd_odds: Source,
 
     /// Enable verbose (DEBUG) logging.
     #[arg(long)]
@@ -134,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
         None => tracing::info!("no Alpaca key: the paper account and live prices stay empty"),
     }
 
-    if cli.dydx_market_data == DydxMarketData::Direct {
+    if cli.dydx_market_data == Source::Direct {
         let path = cli.crypto_db.as_ref();
         let path =
             path.context("DYDX_MARKET_DATA needs CRYPTO_DB_PATH, to know where its file goes")?;
@@ -147,6 +152,9 @@ async fn main() -> anyhow::Result<()> {
                 max_leverage: cli.dydx_max_leverage,
             },
         )?;
+    }
+    if cli.crowd_odds == Source::Direct {
+        quant_api::crowd::start(&state.crowd)?;
     }
     let history = (cli.crypto_db.as_ref()).map(|path| path.with_file_name("history.db"));
     let forecasts = (cli.crypto_db.as_ref()).map(|path| path.with_file_name("forecasts.db"));

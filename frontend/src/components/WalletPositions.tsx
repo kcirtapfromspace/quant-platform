@@ -11,6 +11,7 @@ import {
 } from '../lib/crypto';
 import { gain, moment, money, price, share } from '../lib/format';
 import { ConfirmButton } from './ConfirmButton';
+import { OddsNote, PositionOdds } from './Crowd';
 import { DataTable, type Column } from './DataTable';
 import { Gain } from './Gain';
 import { WarningIcon } from './WarningIcon';
@@ -46,6 +47,9 @@ export function WalletPositions({ trader: { silence, report } }: { trader: Trade
       {positions?.map((p) => (
         <Position key={p.key} of={p} report={report} canAct={report.live && !silence} />
       ))}
+      {Boolean(positions?.length) && (
+        <OddsNote byRule={Boolean(positions?.some(({ by_rule }) => by_rule))} />
+      )}
       {Boolean(others) && (
         <p className="muted">
           {others === 1 ? 'One more position' : `${others} more positions`} on GMX can only be
@@ -112,6 +116,7 @@ function Position({ of: p, report, canAct }: PositionProps) {
         <Fact label="GMX closes it at">{p.liquidation ? price(p.liquidation) : 'No price'}</Fact>
         <Fact label="Stop">{told(p, stops)}</Fact>
         <Fact label="Take-profit">{told(p, profits)}</Fact>
+        <PositionOdds of={p} />
       </dl>
       {coming && <p role="status">{describe(coming)}: this happens now.</p>}
       {canAct && !coming && (

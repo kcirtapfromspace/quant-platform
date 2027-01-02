@@ -2764,6 +2764,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_waits_holds_up_no_close_after_less_leverage() {
+        for (by_rule, waits) in [
+            (true, Change::Close(0.3)),
+            (true, Change::Stop(2_000.0)),
+            (false, Change::Close(0.3)),
+        ] {
+            let wallet = Pretend::with_a_bet_and_its_stop(35).await;
+            wallet.trader.set_leverage(2.0).unwrap();
+            wallet.chain().behind = Some(4_500_000);
+            let key = wallet.bets()[0].position.clone();
+            {
+                let mut book = wallet.trader.book();
+                let size = gmx::units_of_size(35.0);
+                book.count_bet(&key, size, (70, 4_500_000), 9).unwrap();
+                book.decide(last_hour().unwrap(), &[("ETH", -0.25)])
+                    .unwrap();
+                let of = (key.as_str(), "ETH", false);
+                if by_rule {
+                    book.ask_by_rule(of, waits, now()).unwrap();
+                } else {
+                    book.ask_change(of, waits, now()).unwrap();
+                }
+            }
+            wallet.trader.set_leverage(1.0).unwrap();
+            assert!(wallet.tend().await, "{}", wallet.problem());
+            assert_eq!(wallet.last().change, Change::Close(1.0), "{waits:?}");
+            let before = wallet.trader.book().changes(2).unwrap().remove(1);
+            assert_eq!((before.change, before.state), (waits, Progress::Failed));
+        }
+    }
+
+    #[tokio::test]
     async fn back_at_one_time_nothing_stays_borrowed() {
         let wallet = Pretend::with_a_bet_and_its_stop(35).await;
         assert!(!wallet.tend().await);

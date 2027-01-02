@@ -610,6 +610,7 @@ export async function openCrypto(page: Page, path: string, answers: Record<strin
     '/crypto': CRYPTO,
     '/crypto/preview': PREVIEW,
     '/crypto/stops': STOPS,
+    '/crypto/odds': [],
     '/crypto/strategies/trades': RECORDS,
     '/dydx': DYDX,
     '/dydx/preview': DYDX_PREVIEW,
